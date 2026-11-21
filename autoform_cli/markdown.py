@@ -559,13 +559,23 @@ def _line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int,
     can put a link the site shows in a span; the block reading then finds it,
     marked wrapped. A block the site reads as a display formula shows none."""
 
+    return [(index, target) for index, _, target in _labelled_line_links(lines, references)]
+
+
+def _labelled_line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, str, str]]:
+    """``(index, label, target)`` for each link :func:`_line_links` reads, with its label as written between its
+    brackets, such as the locator a `## Sources` entry gives."""
+
     if _display_formula(lines):
         return []
-    found: list[tuple[int, str]] = []
+    found: list[tuple[int, str, str]] = []
     for index, line in enumerate(lines):
         code = [match.span() for match in _PAGE_CODE_OR_COMMENT.finditer(line) if match[1]]
+        # Brackets close as _links matches them, past code, math and escapes.
+        masked = _INLINE_MATH.sub(_blank, INLINE_CODE.sub(_blank_code, line))
+        closing = _closing_brackets(_BRACKET_ESCAPE.sub(_blank, masked))
         found.extend(
-            (index, target)
+            (index, line[start + 1 : closing[start]].strip(), target)
             for start, target in _links(line, references, INLINE_CODE, _INLINE_TARGET)
             if not any(begin <= start < end for begin, end in code)
         )

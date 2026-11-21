@@ -37,7 +37,7 @@ from .markdown import (
     _block_links,
     _definition_span,
     _is_hidden_path,
-    _line_links,
+    _labelled_line_links,
     content_lines,
     directory_path,
     first_unclosed_fence,
@@ -173,6 +173,9 @@ class Node:
     #: before, so they warn about a problem with one (#325), and nothing else
     #: reads them.
     wrapped_sources: tuple[str, ...] = ()
+    #: Each of ``sources`` with the label its first link gives it, as written between the brackets, such as
+    #: ``Theorem 5.17 (p. 121)``: the locator a source note's Cited by list shows beside the article.
+    source_labels: tuple[tuple[str, str], ...] = ()
     #: The warnings about headings the site reads otherwise than the loader,
     #: which check and render give unless the site shows the article as typed:
     #: one with no space after its ``#`` marks, which only the site reads as a
@@ -276,6 +279,7 @@ class _ParsedNode:
     #: before, so a problem with one warns (#325), and the sources such links add.
     wrapped_targets: frozenset[str] = frozenset()
     wrapped_sources: tuple[str, ...] = ()
+    source_labels: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,6 +516,7 @@ def load_graph(blueprint_dir: str | Path, *, frontmatter_facts: bool = False) ->
             origin=metadata.get("origin"),
             sources=tuple(dict.fromkeys(parsed_node.source_targets)),
             wrapped_sources=parsed_node.wrapped_sources,
+            source_labels=parsed_node.source_labels,
             site_heading_warnings=site_headings,
             parent=parents[parsed_node.id],
             depth=_article_depth(parsed_node.id, parents),
@@ -1158,6 +1163,7 @@ def _parse_node(node_id: str, path: Path, text: str) -> tuple[_ParsedNode | None
     # wrap across lines, and each section's lines one at a time too, as the
     # loader read them before.
     alone: dict[str, list[str]] = {section: [] for section in targets}
+    labels: dict[str, str] = {}
     for start, stop in text_blocks(body):
         block = "\n".join(body[start:stop])
         heading = _HEADING.match(block)
@@ -1211,7 +1217,11 @@ def _parse_node(node_id: str, path: Path, text: str) -> tuple[_ParsedNode | None
                     )
             continue
         if section is not None:
-            alone[section].extend(target for _, target in _line_links(body[start:stop], line_references))
+            read = _labelled_line_links(body[start:stop], line_references)
+            alone[section].extend(target for _, _, target in read)
+            if section == _SOURCES_SECTION:
+                for _, label, target in read:
+                    labels.setdefault(target, label)
             targets[section].extend(target for _, target in _block_links(body[start:stop], references))
 
     if title is None:
@@ -1250,6 +1260,7 @@ def _parse_node(node_id: str, path: Path, text: str) -> tuple[_ParsedNode | None
         tuple(heading_warnings),
         frozenset(wrapped_dependencies),
         tuple(dict.fromkeys(added[_SOURCES_SECTION])),
+        tuple(labels.items()),
     )
     return parsed, []
 
