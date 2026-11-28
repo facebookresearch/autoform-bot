@@ -61,23 +61,27 @@ _CHECK_REFUSES = frozenset(
         "generated-source-target",
     }
 )
-#: A heading's text as written, past quote markers, a list item's marker, ``#`` marks, closing marks and an
-#: attribute list.
+#: A heading's text as written, past quote markers, a list item's marker, ``#`` marks, closing marks (the second
+#: group) and an attribute list.
 _HEADING_TEXT = re.compile(
-    r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+(?=#))?(?:#{1,6}(?!#))?(.*?)(?:[ \t]+#+)?[ \t]*(?:\{[^{}]*\})?[ \t]*$"
+    r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*(?=#))?(?:#{1,6}(?!#))?(.*?)([ \t]+#+)?[ \t]*(?:\{[^{}]*\})?[ \t]*$"
 )
-#: An ATX heading's start, in a quote or a list item too.
-_ATX = re.compile(r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?#")
-#: A link's destination and title in parentheses, which may hold balanced parentheses two deep.
-_PARENTHESES = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
-#: An image in a heading, which the site leaves out of its name, a link, which it names by its text, and the
-#: emphasis and code marks it leaves out.
-_IMAGE_MARKUP = re.compile(rf"!\[[^\]]*\](?:{_PARENTHESES}|\[[^\]]*\])?")
+#: An ATX heading's start, in a quote or a list item too, where the site reads one: not indented by one to three blanks.
+_ATX = re.compile(r"^(?![ ]{1,3}#)[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)?#")
+#: A link's destination and title in parentheses: a destination in angle brackets, a quoted title, an escape, or
+#: balanced parentheses three deep. Each part is read once, so a line that holds none fails fast.
+_PART = r"<[^<>\n]*>|\"[^\"\n]*\"|'[^'\n]*'|\\.|[^()\\]"
+_PARENTHESES = rf"\((?>{_PART})*\)"
+for _ in range(3):
+    _PARENTHESES = rf"\((?>{_PART}|{_PARENTHESES})*\)"
+#: An image in a heading, which the site leaves out of its name, its text holding brackets too, a link, which it names
+#: by its text, and the emphasis and code marks it leaves out.
+_IMAGE_MARKUP = re.compile(rf"!\[(?:[^\[\]]|\[[^\[\]]*\])*\](?:{_PARENTHESES}|\[[^\]]*\])?")
 _LINK_MARKUP = re.compile(rf"\[([^\]]*)\](?:{_PARENTHESES}|\[[^\]]*\])?")
 _EMPHASIS = re.compile(r"[*_`]+")
 _SETEXT = re.compile(r"^[ \t>]*(?:-+|=+)[ \t]*$")
 _SETEXT_H1 = re.compile(r"^[ \t>]*=+[ \t]*$")
-_H1 = re.compile(r"^[ \t>]*#(?!#)")
+_H1 = re.compile(r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)?#(?!#)")
 
 
 def read(text: str) -> list[SiteLink] | SiteReadingError:
@@ -187,7 +191,7 @@ def warnings(
         refused: set[tuple[int, str | None, str | None]] = set()
         for change in changes:
             change = _with_cycle(change, article, nodes[node_id], graph, blueprint, canonical_ids)
-            moved = _moved(change, article, links)
+            moved = _moved(change, article, links, blueprint, canonical_ids)
             if moved is not None and change.problem is not None:
                 if moved[1] in _SECTIONS:
                     refused.add((moved[0], moved[1], change.href))
@@ -235,6 +239,7 @@ def _changes(
     changes: list[_Change] = []
     # Where each of the site's links stands: a link the loader reads there otherwise is that link, read otherwise.
     standing = {(section, link.line, link.column): link.href for section in _SECTIONS for link in site[section]}
+    read_places = {(line, column) for _, line, column, _ in article.read_links}
     # Each loader-only change for a dependency, by its index, and the targets the site counts as informal uses.
     dropped: list[tuple[int, str]] = []
     informal_shown: set[str] = set()
@@ -258,7 +263,8 @@ def _changes(
         shown: set[str] = set()
         # What the site links in the section, counted or not: the loader's reading of it does not vanish.
         present = {link.href for link in site[section]}
-        for link in site[section]:
+        # A target's one change goes to a link the loader reads too, under another heading, where there is one.
+        for link in sorted(site[section], key=lambda link: (link.line, link.column) not in read_places):
             dependency, issue = _resolve_target(article, link.href, blueprint, canonical_ids, label)
             if issue is None:
                 present.add(dependency)
@@ -292,6 +298,8 @@ def _changes(
             if target in present or known(target):
                 continue
             dependency, issue = _resolve_target(article, target, blueprint, canonical_ids, label)
+            if informally and dependency in node.dependencies:
+                continue  # today's informal uses leave it out, as the site's will
             if issue is None and dependency in counted and dependency not in present:
                 counted.discard(dependency)  # one warning for each, at its first link
                 if not informally:
@@ -493,9 +501,18 @@ def _loader_section(article: _ParsedNode, line: int) -> tuple[str | None, tuple[
     return (opening[2] if opening else None), opening
 
 
-def _moved(change: _Change, article: _ParsedNode, links: list[SiteLink]) -> tuple[int, str | None, str | None] | None:
-    """``(line, loader's section, site's section)`` where both readers read *change*'s link, the same address at the
-    same place, under different headings, or None where they part on the link itself."""
+def _moved(
+    change: _Change, article: _ParsedNode, links: list[SiteLink], blueprint: Path, canonical_ids: Mapping[Path, str]
+) -> tuple[int, str | None, str | None] | None:
+    """``(line, loader's section, site's section)`` where both readers read *change*'s link at the same place, under
+    different headings, or None where they part on the link itself. The two may spell its address otherwise, where
+    both name one article."""
+
+    def same(href: str, target: str) -> bool:
+        if href == target:
+            return True
+        dependency, issue = _resolve_target(article, href, blueprint, canonical_ids)
+        return issue is None and _resolve_target(article, target, blueprint, canonical_ids) == (dependency, None)
 
     if change.href is not None:
         if change.line is None or change.target is not None:
@@ -504,14 +521,17 @@ def _moved(change: _Change, article: _ParsedNode, links: list[SiteLink]) -> tupl
         if loader == change.section:
             return None
         # Under one of the four sections the loader reads every link it sees, so there it must read this one.
-        if loader in _SECTIONS and (loader, change.line, change.column, change.href) not in article.read_links:
+        place = (loader, change.line, change.column)
+        if loader in _SECTIONS and not any(
+            read[:3] == place and same(change.href, read[3]) for read in article.read_links
+        ):
             return None
         return change.line, loader, change.section
     for link in links:
         # A site link where the loader reads the target in this section is the same link, under another heading.
         site = section_key(link.section)
-        if link.href == change.target and site != change.section:
-            if (change.section, link.line, link.column, link.href) in article.read_links:
+        if site != change.section and (change.section, link.line, link.column, change.target) in article.read_links:
+            if same(link.href, change.target):
                 return link.line, change.section, site
     return None
 
@@ -570,7 +590,10 @@ def _heading(
 def _heading_name(text: str) -> str:
     """The name the site gives the heading on the line *text*: its text, past the markup it leaves out."""
 
-    named = _LINK_MARKUP.sub(lambda found: found[1], _IMAGE_MARKUP.sub("", _HEADING_TEXT.match(text)[1]))
+    heading = _HEADING_TEXT.match(text)
+    # A setext heading's text keeps the '#'s it ends with, which close no ATX heading.
+    written = heading[1] if _ATX.match(text) else heading[1] + (heading[2] or "")
+    named = _LINK_MARKUP.sub(lambda found: found[1], _IMAGE_MARKUP.sub("", written))
     return _EMPHASIS.sub("", named)
 
 

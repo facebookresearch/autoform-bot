@@ -282,19 +282,29 @@ def strip_line_comments(line: str, in_comment: bool, *, spans: bool = True) -> t
     span could otherwise pair with one inside a comment.
     """
 
-    output: list[str] = []
+    if not in_comment and "<!--" not in line:
+        return line, False
+    kept, in_comment = _comment_cuts(line, in_comment, spans)
+    return "".join(line[begin:end] for begin, end in kept), in_comment
+
+
+def _comment_cuts(line: str, in_comment: bool, spans: bool) -> tuple[list[tuple[int, int]], bool]:
+    """The ``(start, end)`` of each part of *line* that :func:`strip_line_comments` keeps, and whether a comment is
+    still open when the line ends."""
+
+    output: list[tuple[int, int]] = []
     index = 0
     while index < len(line):
         if in_comment:
             end = line.find("-->", index)
             if end < 0:
-                return "".join(output), True
+                return output, True
             index = end + 3
             in_comment = False
             continue
         start = line.find("<!--", index)
         if start < 0:
-            output.append(line[index:])
+            output.append((index, len(line)))
             break
         # A span or comment that starts before the `<!--` can only be a code span, and needs a backtick before it.
         # Backslash escapes are read past as the page reads them.
@@ -305,13 +315,13 @@ def strip_line_comments(line: str, in_comment: bool, *, spans: bool = True) -> t
             else None
         )
         if span is not None and span.start() < start:
-            output.append(line[index : span.end()])
+            output.append((index, span.end()))
             index = span.end()
             continue
-        output.append(line[index:start])
+        output.append((index, start))
         index = start + 4
         in_comment = True
-    return "".join(output), in_comment
+    return output, in_comment
 
 
 def _leaves_a_span_open(line: str, opened_in_comment: bool, in_comment: bool) -> bool:
@@ -1050,24 +1060,16 @@ def _written_column(written: str, shown: str, column: int) -> int:
 
     if written == shown:
         return column
-    # A comment opened on an earlier line may close on this one; the rest are cut whole, from '<!--' to '-->'.
-    for opened in (False, True):
-        index = written.find("-->") + 3 if opened else 0
-        if opened and index < 3:
-            break
-        kept: list[tuple[int, int]] = []
-        while (start := written.find("<!--", index)) >= 0:
-            kept.append((index, start))
-            end = written.find("-->", start + 4)
-            index = len(written) if end < 0 else end + 3
-        kept.append((index, len(written)))
+    # A comment opened on an earlier line may close on this one, and a '<!--' in a code span may stay: the cut that
+    # gives the line as shown says where each of its parts stands.
+    for opened, spans in ((False, True), (False, False), (True, True), (True, False)):
+        kept, _ = _comment_cuts(written, opened, spans)
         if "".join(written[begin:end] for begin, end in kept) == shown:
             left = column
             for begin, end in kept:
                 if left < end - begin:
                     return begin + left
                 left -= end - begin
-    # A '<!--' in a code span stays, which this cut does not know: the column is left as read.
     return column
 
 
@@ -2174,11 +2176,11 @@ class SiteLink:
     #: The text of the H2 heading the site shows the link under (or in), or None before the first and after an H1.
     section: str | None
     #: The line of the page's text the page shows the link on: where its text starts, after the ``[``, for an inline
-    #: or a reference link alike, or where its destination stands for an autolink or a reference link whose text is
-    #: ``[]``; None for a link no mark placed.
+    #: or a reference link alike, or where its destination stands for an autolink or a link whose ``[`` takes no
+    #: mark (a ``[]`` right after a ``]``); None for a link no mark placed.
     line: int | None
     #: Where on that line the link stands, in code points of the line as written: its ``[``, an autolink's ``<``, or
-    #: the destination of a reference link whose text is ``[]``; None for a link no mark placed.
+    #: the destination of a link whose ``[`` takes no mark; None for a link no mark placed.
     column: int | None
     #: Where in the page's text the address stands, ``(start, end)``, when the text there is the address itself.
     span: tuple[int, int] | None
@@ -2197,9 +2199,10 @@ _AUTOLINK = re.compile(f"{AUTOLINK_RE}|{AUTOMAIL_RE}", re.DOTALL)
 _AMP_REFERENCE = re.compile(re.escape(AMP_SUBSTITUTE) + r"#(\d+);")
 #: Where an inline link's or image's destination could stand, maybe on the next line, past its quote markers.
 _INLINE_DESTINATION = re.compile(r"\]\([ \t]*(?:\n[ \t>]*)?(?:<([^<>\n]+)>|([^)\s]+))")
-#: A '[' that may open a link's text: no backslash escapes it, as one in ``\[`` would open display math, it opens
-#: no image, and it is not ``[]``, which a mark would turn from ``[text][]`` into a full reference.
-_LINK_TEXT = re.compile(r"(?<![\\!])(?:\\\\)*\[(?!\])")
+#: A '[' that may open a link's text: no backslash escapes it, as one in ``\[`` would open display math, and it opens
+#: no image, though one after an escaped ``!`` does open a link. A ``[]`` right after a ``]`` takes no mark, which
+#: would turn ``[text][]`` into a full reference. The lookahead lets the scan skip every other character fast.
+_LINK_TEXT = re.compile(r"(?=[\\\[])(?<!\\)(?:\\\\)*(?:\\!|(?<!!))(?:\[(?!\])|(?<!\])(?<!\]\s)\[)")
 
 
 def site_links(text: str) -> list[SiteLink]:
@@ -2280,8 +2283,6 @@ def site_links(text: str) -> list[SiteLink]:
                 column = _spot(starts, text.rfind("<", 0, at))[1]
         if (shown_at := text_marks.starts.get(element)) is not None:
             line, column = _spot(starts, texts[shown_at] - 1)
-        elif kind == "inline" and (opened := _empty_text(text, at)) is not None:
-            line, column = _spot(starts, opened)
         title = None if title is None else mark.sub("", title)
         links.append(SiteLink(address, title, kind, section, line, column, span))
     return links
@@ -2289,15 +2290,6 @@ def site_links(text: str) -> list[SiteLink]:
 
 #: A line's quote markers and the blanks around them, from its start.
 _QUOTE_PREFIX = re.compile(r"[ \t>]*")
-
-
-def _empty_text(text: str, at: int) -> int | None:
-    """Where the ``[`` stands of an inline link written ``[](...)``, whose destination starts at *at* in *text*: such
-    a link's text takes no mark, as ``[]`` opens no text. None where no such link's destination starts there."""
-
-    opened = text.rfind("[](", 0, at)
-    found = _INLINE_DESTINATION.match(text, opened + 1) if opened >= 0 else None
-    return opened if found is not None and found.start(found.lastindex) == at else None
 
 
 def _may_link(text: str) -> bool:

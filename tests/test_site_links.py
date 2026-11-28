@@ -77,13 +77,13 @@ def test_a_reference_link_stands_where_its_text_starts_and_spans_its_definition_
 
 
 def test_a_link_stands_on_the_line_its_text_starts_on() -> None:
-    # As the loader numbers a link. A link whose text is [] takes its destination's line, and so does an autolink.
+    # As the loader numbers a link, one whose text is [] too. An autolink takes its destination's line.
     text = "See [the base\ntheorem][base], [Base\n  theorem](base.md),\n[][base] and [base][], <https://x.org/a>.\n\n[base]: base.md\n"
 
     assert [(link.kind, link.line) for link in site_links(text)] == [
         ("reference", 1),
         ("inline", 2),
-        ("reference", 6),
+        ("reference", 4),
         ("reference", 4),
         ("autolink", 4),
     ]

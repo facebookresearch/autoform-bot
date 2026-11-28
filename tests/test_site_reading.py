@@ -133,6 +133,20 @@ def test_an_address_the_site_reads_whole_warns_where_today_s_reading_fails(tmp_p
     ]
 
 
+@pytest.mark.parametrize(
+    "written",
+    ["See \\![a](missing.md#a(b))", "`<!--` <!-- c --> [a](missing.md#a(b))"],
+    ids=["escaped-bang", "comment"],
+)
+def test_a_sources_link_read_otherwise_past_an_escaped_bang_or_a_comment_warns_once(
+    tmp_path: Path, written: str
+) -> None:
+    assert _warnings(_vault(tmp_path, f"## Sources\n\n{written}\n")) == [
+        "top: line 7: the site links 'missing.md#a(b)', autoform reads 'missing.md#a(b'; from 0.9.0 autoform reads it "
+        "as the site does, and it is an error: source link does not resolve to a file"
+    ]
+
+
 def test_a_sources_link_only_the_site_shows_warns_only_where_check_or_audit_judges_it(tmp_path: Path) -> None:
     sources = "## Sources\n\n- See [p].\n- [p]: missing.md\n- <a@b.org>\n- <https://example.org/y>\n"
     blueprint = _vault(tmp_path, sources)
@@ -343,6 +357,14 @@ def test_both_readers_place_a_link_at_its_bracket_on_the_line_as_written() -> No
     assert [(line, column) for line, column, _, _ in markdown_links(text)] == [(3, 8), (5, 2), (5, 23), (8, 6), (8, 20)]
 
 
+def test_both_readers_place_a_link_at_its_bracket_past_an_escaped_bang_an_empty_text_or_a_comment_in_code() -> None:
+    # A '[' after an escaped '!' opens a link, '[]' a reference link's text, and a '<!--' in a code span is text.
+    text = "# T\n\nSee \\![a](a.md) and [][r] and `<!--` <!-- c --> [C](c.md)\n\n[r]: b.md\n"
+
+    assert [(link.line, link.column) for link in site_links(text)] == [(3, 6), (3, 20), (3, 48)]
+    assert [(line, column) for line, column, _, _ in markdown_links(text)] == [(3, 6), (3, 20), (3, 48)]
+
+
 def test_a_reference_link_the_loader_takes_from_another_definition_names_both_targets(tmp_path: Path) -> None:
     # The site takes the later definition, in a list item, to a target the page counts elsewhere too.
     top = "## Depends on\n\nSee [a].\n\n[Base](base.md)\n\n[a]: lemma.md\n\n- [a]: base.md\n"
@@ -368,6 +390,16 @@ def test_a_dependency_wrapped_in_one_section_warns_where_only_the_site_shows_it_
 def test_an_informal_link_to_a_dependency_warns_nothing(tmp_path: Path) -> None:
     # An article's informal uses leave out its dependencies, on either reading.
     top = "## Depends on\n\n[Base](base.md)\n\n## Informally uses\n\n- See [b].\n- [b]: base.md\n"
+
+    assert _warnings(_vault(tmp_path, top)) == []
+
+
+@pytest.mark.parametrize("section", ["Depends on", "Proof depends on"], ids=["dependency", "proof"])
+def test_an_informal_link_to_a_dependency_under_a_heading_only_autoform_reads_warns_nothing(
+    tmp_path: Path, section: str
+) -> None:
+    # The site reads both links under the dependency's section; neither reader counts base as an informal use.
+    top = f"## {section}\n\n[Base](base.md)\n\n  ## Informally uses\n\n[Base](base.md)\n"
 
     assert _warnings(_vault(tmp_path, top)) == []
 
@@ -430,8 +462,18 @@ def test_a_link_today_s_check_names_as_in_an_unpublished_folder_warns_nothing_ne
             "# Coverage\n\n- See [a] and `[M][m] and\n  more`\n- [a]: ../roadmap/base.md\n\n[m]: missing.md\n",
             f"line 3: the site shows no link here, so from 0.9.0 'missing.md' stops counting; {STOPS}",
         ),
+        (
+            "# Coverage\n\nSee \\![a](missing.md#a(b))\n",
+            "line 3: the site links 'missing.md#a(b)', autoform reads 'missing.md#a(b'; from 0.9.0 autoform reads it as "
+            "the site does, and audit reports it: coverage link does not resolve to a file",
+        ),
+        (
+            "# Coverage\n\n`<!--` <!-- c --> [a](missing.md#a(b))\n",
+            "line 3: the site links 'missing.md#a(b)', autoform reads 'missing.md#a(b'; from 0.9.0 autoform reads it as "
+            "the site does, and audit reports it: coverage link does not resolve to a file",
+        ),
     ],
-    ids=["two-definitions", "code-beside", "code-beside-reference"],
+    ids=["two-definitions", "code-beside", "code-beside-reference", "escaped-bang", "comment-in-code"],
 )
 def test_a_coverage_link_the_site_reads_otherwise_on_a_line_warns_in_audit(
     tmp_path: Path, page: str, warning: str
@@ -480,6 +522,16 @@ def test_an_indented_heading_only_autoform_reads_warns_once_for_the_links_below_
     assert _warnings(blueprint) == [
         "top: line 7: autoform reads '   ## Depends on' as a heading and the site does not, as it is indented; from "
         "0.9.0 its links stop counting as dependencies"
+    ]
+
+
+def test_an_indented_heading_named_as_the_section_above_it_is_one_only_autoform_reads(tmp_path: Path) -> None:
+    # Past the image the indented line has the name of the section the site reads its links under.
+    top = "## Depends on\n\n[Lemma](lemma.md)\n\n   ## ![i](i.png) Depends on\n\n[Base](base.md)\n"
+
+    assert _warnings(_vault(tmp_path, top)) == [
+        "top: line 9: autoform reads '   ## ![i](i.png) Depends on' as a heading and the site does not, as it is "
+        "indented; from 0.9.0 its links count as dependencies"
     ]
 
 
@@ -605,6 +657,46 @@ def test_a_reference_link_to_the_same_target_elsewhere_names_no_other_cause(
     assert _warnings(_vault(tmp_path, top)) == [f"top: {warning}"]
 
 
+def test_a_link_a_heading_moves_pairs_only_with_the_site_s_link_where_it_stands(tmp_path: Path) -> None:
+    # base.md on line 7 names the same article and moves too, under the indented heading, but it is another link.
+    top = "  ## Sources\n\n[B](base.md)\n\nNotes\n---\n\n[X](base.md#x)\n\n## Sources\n\n[C](base.md)\n"
+
+    assert _warnings(_vault(tmp_path, top)) == [
+        "top: line 9: the site reads 'Notes' over '---' as a heading and autoform does not; from 0.9.0 sections follow "
+        "the site's headings, so the links below it leave '## Sources'"
+    ]
+
+
+@pytest.mark.parametrize(
+    "top",
+    [
+        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee \\![X](base.md) now\n",
+        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee [][b] now\n\n[b]: base.md\n",
+        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee [][b] now\n\n## Notes\n\n[b]: base.md\n",
+        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\n`<!--` x <!-- c --> [B](base.md)\n",
+        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\n[X](base.md#a(b))\n",
+        "## Depends on\n\n[Base](base.md)\n\nProof depends on\n---\n\n- See [X][l] and [L](lemma.md)\n- [l]: lemma.md\n",
+    ],
+    ids=[
+        "escaped-bang",
+        "empty-text",
+        "empty-text-defined-below",
+        "comment-in-code",
+        "spelled-otherwise",
+        "site-first",
+    ],
+)
+def test_a_link_a_heading_moves_pairs_by_where_it_stands_and_warns_once_for_the_heading(
+    tmp_path: Path, top: str
+) -> None:
+    # Both readers read the moved link at its '[', the loader's address cut at the first ')' in one case; in the last,
+    # a link only the site reads, to the same target, stands before it on its line.
+    assert _warnings(_vault(tmp_path, top)) == [
+        "top: line 9: the site reads 'Proof depends on' over '---' as a heading and autoform does not; from 0.9.0 "
+        "sections follow the site's headings, so the links below it move from '## Depends on' to '## Proof depends on'"
+    ]
+
+
 def test_links_only_one_reader_reads_name_no_heading_even_under_one_it_reads_otherwise(tmp_path: Path) -> None:
     # The loader reads base.md only in the code span; the site, only in the item whose definition is in a list.
     top = (
@@ -700,6 +792,27 @@ def test_a_heading_in_a_list_item_is_named(tmp_path: Path, item: str, effect: st
 
 
 @pytest.mark.parametrize(
+    ("heading", "written", "effect"),
+    [
+        ("Proof depends on #\n---", "'Proof depends on #' over '---'", "leave '## Depends on'"),
+        ("- # Mid", "'- # Mid'", "leave '## Depends on'"),
+        ("- > ## Proof depends on", "'- > ## Proof depends on'", "move from '## Depends on' to '## Proof depends on'"),
+    ],
+    ids=["setext-hashes", "h1-in-item", "quote-in-item"],
+)
+def test_a_heading_only_the_site_reads_is_named_past_hashes_and_list_markers(
+    tmp_path: Path, heading: str, written: str, effect: str
+) -> None:
+    # A setext heading keeps the '#'s it ends with; an item can hold an H1, or a quote holding a heading.
+    top = f"## Depends on\n\n[Lemma](lemma.md)\n\n{heading}\n\n[Base](base.md)\n"
+
+    assert _warnings(_vault(tmp_path, top)) == [
+        f"top: line 9: the site reads {written} as a heading and autoform does not; from 0.9.0 sections follow the "
+        f"site's headings, so the links below it {effect}"
+    ]
+
+
+@pytest.mark.parametrize(
     ("top", "line", "written", "name"),
     [
         (
@@ -719,8 +832,31 @@ def test_a_heading_in_a_list_item_is_named(tmp_path: Path, item: str, effect: st
         ),
         ("## [Depends on](lemma.md#a(b))\n\n", 5, "## [Depends on](lemma.md#a(b))", "Depends on"),
         ('## [Depends on](lemma.md "a (b)")\n\n', 5, '## [Depends on](lemma.md "a (b)")', "Depends on"),
+        ("## [Depends on](<lemma.md#a(b>)\n\n", 5, "## [Depends on](<lemma.md#a(b>)", "Depends on"),
+        ("## [Depends on](lemma.md#a\\(b)\n\n", 5, "## [Depends on](lemma.md#a\\(b)", "Depends on"),
+        ('## [Depends on](lemma.md "a)")\n\n', 5, '## [Depends on](lemma.md "a)")', "Depends on"),
+        ("## [Depends on](lemma.md#a(b(c(d))))\n\n", 5, "## [Depends on](lemma.md#a(b(c(d))))", "Depends on"),
+        (
+            "## Depends on\n\n[Lemma](lemma.md)\n\n## ![a [b] c](<i(.png>) Proof depends on\n\n",
+            9,
+            "## ![a [b] c](<i(.png>) Proof depends on",
+            "Proof depends on",
+        ),
     ],
-    ids=["strong", "code", "emphasis", "link", "image", "link-parentheses", "title-parentheses"],
+    ids=[
+        "strong",
+        "code",
+        "emphasis",
+        "link",
+        "image",
+        "link-parentheses",
+        "title-parentheses",
+        "angle-destination",
+        "escaped-parenthesis",
+        "title-lone-parenthesis",
+        "three-deep",
+        "image-brackets",
+    ],
 )
 def test_a_heading_whose_markup_the_site_leaves_out_warns_once_that_the_site_names_it_otherwise(
     tmp_path: Path, top: str, line: int, written: str, name: str
