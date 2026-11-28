@@ -5,4 +5,4 @@
   faint, as the map does around a selected result, so its solid links are the
   ones the map draws. A link used only in a proof no longer stands in for a
   statement's link, so the map now draws every link a statement needs unless a
-  chain of statement links implies it.
+  chain of statement links implies it (#886).
