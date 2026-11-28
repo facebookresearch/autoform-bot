@@ -692,16 +692,17 @@
     if (!text) return shown > 0;
     var selected = state.selected && model.results.get(state.selected) && model.results.get(state.selected).home === record.id ? state.selected : null;
     function titleOf(id) { var entry = model.results.get(id); return plain(entry ? entry.row.title : id); }
+    // The selected result's implied links are faint, as in its local graph.
     view.routes.concat(selected ? view.implied.filter(function (route) { return route.from === selected || route.to === selected; }) : [])
-      .forEach(function (route) {
+      .forEach(function (route, index) {
         if (!route.points || !routeVisible(route.points)) return;
-        var involved = selected && (route.from === selected || route.to === selected);
+        var involved = selected && (route.from === selected || route.to === selected), implied = index >= view.routes.length;
         var path = keep(cardRouteLayer, "croute:" + route.from + ">" + route.to, "path", {
           d: routePath(route.points, route.radius),
-          class: "pm-route pm-card-route" + (route.kind === "proof" ? " pm-proof" : "") + (involved ? " pm-involved" : "") + (selected && !involved ? " pm-dimmed" : ""),
+          class: "pm-route pm-card-route" + (route.kind === "proof" ? " pm-proof" : "") + (involved ? " pm-involved" : "") + (implied ? " pm-implied" : "") + (selected && !involved ? " pm-dimmed" : ""),
           "stroke-width": involved ? 2 : 1.25, "marker-end": arrow(involved), "marker-start": route.both ? arrow(involved) : "none"});
-        setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf));
-        if (involved && !route.both) keep(cardRouteLayer, "cflow:" + route.from + ">" + route.to, "path", {d: path.getAttribute("d"), class: "pm-route pm-involved pm-flowing"});
+        setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf) + (implied ? LEFT_OUT : ""));
+        if (involved && !route.both && !implied) keep(cardRouteLayer, "cflow:" + route.from + ">" + route.to, "path", {d: path.getAttribute("d"), class: "pm-route pm-involved pm-flowing"});
       });
     return shown > 0;
   }
@@ -1298,11 +1299,26 @@
     var lines = wholeTitle(title, LG.constants.FOCUS_W * k).length + (hasMath(title) ? 1 : 0);
     var focusH = Math.max(cardTextHeight(lines, true) / k, L.sideFor(into, gap), L.sideFor(view.feeds.length, gap));
     var layout = LG.layout(view, focusH), routes = [];
-    view.edges.forEach(function (edge) { routes.push({key: "lr:" + edge[0] + ">" + edge[1], from: String(edge[1]), to: String(edge[0]), rest: edge[0] === view.focus || edge[1] === view.focus}); });
+    layout.leftOut = leftOut(view);
+    view.edges.forEach(function (edge) { routes.push({key: localKey(layout, edge), from: String(edge[1]), to: String(edge[0]), rest: edge[0] === view.focus || edge[1] === view.focus}); });
     view.via.forEach(function (edge) { routes.push({key: "lv:" + edge[0] + ">" + edge[1], from: String(edge[1]), to: String(edge[0])}); });
     layout.routes = new Map(L.routeColumns(routes, layout.boxes).map(function (route) { return [route.key, route]; }));
     return layout;
   }
+  // The focus's links that the map of its part leaves out, since other links there imply them, as "user>used" rows.
+  // The local graph draws them faint under "li:" keys, so its "lr:" links are the ones the map draws.
+  function leftOut(view) {
+    var out = new Set(), rows = model.search.rows, entry = model.results.get(rows[view.focus][3]);
+    var record = entry && part(entry.home), implied = record && record.view ? record.view.impliedLinks : [];
+    if (!implied.length) return out;
+    var pairs = new Set(implied.map(function (edge) { return edge[0] + "\n" + edge[1]; }));
+    view.edges.forEach(function (edge) {
+      if ((edge[0] === view.focus || edge[1] === view.focus) && pairs.has(rows[edge[0]][3] + "\n" + rows[edge[1]][3])) out.add(edge[0] + ">" + edge[1]);
+    });
+    return out;
+  }
+  function localKey(layout, edge) { return (layout.leftOut.has(edge[0] + ">" + edge[1]) ? "li:" : "lr:") + edge[0] + ">" + edge[1]; }
+  var LEFT_OUT = "; other links imply it, so the map leaves it out";
   // The level is named only where the panel offers levels.
   function localWords() {
     var v = state.local.view, adds = state.local.levels.adds;
@@ -1396,7 +1412,8 @@
   }
   // Drawn instead of the map while open: the focus, what it builds on to its left in columns by depth, and what it
   // feeds into to its right in a column for each step forward, as cards in the map's status colours. Arrows run from
-  // what is used to what uses it, and a dotted "via n" edge stands for n results between that are not drawn.
+  // what is used to what uses it, and a dotted "via n" edge stands for n results between that are not drawn. A link of
+  // the focus that the map of its part leaves out, since other links imply it, is faint.
   var NO_STUBS = {stubs: {}};
   function drawLocal() {
     var local = state.local, v = local.view, text = LG.constants.CARD_W * camera.k >= CARD_TEXT_W, g = model.graph;
@@ -1407,9 +1424,9 @@
         box: local.layout.boxes[row]}, NO_STUBS, text, row === v.focus);
     });
     v.edges.forEach(function (edge) {
-      var on = edge[0] === v.focus || edge[1] === v.focus;
-      localLink("lr:" + edge[0] + ">" + edge[1], edge, "pm-route pm-card-route" + (edge[2] ? " pm-proof" : "") + (on ? " pm-involved" : " pm-background-route"), on,
-        plain(localTitle(edge[0])) + " uses " + plain(localTitle(edge[1])) + (edge[2] ? " in its proof" : ""));
+      var on = edge[0] === v.focus || edge[1] === v.focus, implied = local.layout.leftOut.has(edge[0] + ">" + edge[1]);
+      localLink(localKey(local.layout, edge), edge, "pm-route pm-card-route" + (edge[2] ? " pm-proof" : "") + (on ? " pm-involved" : " pm-background-route") + (implied ? " pm-implied" : ""), on,
+        plain(localTitle(edge[0])) + " uses " + plain(localTitle(edge[1])) + (edge[2] ? " in its proof" : "") + (implied ? LEFT_OUT : ""));
     });
     v.via.forEach(function (edge) {
       var off = edge[0] !== v.focus && edge[1] !== v.focus;
@@ -1556,9 +1573,10 @@
     }
     // The links the map draws: a picked part's arrows to its neighbours, and the routes between a part's results.
     var key = el("div", "pm-edge-key");
-    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route", 1.25, "a result, to what uses it"], ["pm-route pm-proof", 1.25, "used only in proofs"]].forEach(function (row) {
+    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route", 1.25, "a result, to what uses it"], ["pm-route pm-proof", 1.25, "used only in proofs"],
+      ["pm-route pm-involved pm-implied", 1.25, "implied by other links"]].forEach(function (row) {
       var item = el("span"), sample = svg("svg", {width: 30, height: 10, "aria-hidden": "true"});
-      sample.appendChild(svg("path", {d: "M2,5H24", class: row[0], "stroke-width": row[1], "marker-end": arrow(row[0] === "pm-key-link")}));
+      sample.appendChild(svg("path", {d: "M2,5H24", class: row[0], "stroke-width": row[1], "marker-end": arrow(row[0] === "pm-key-link" || row[0].indexOf("pm-involved") >= 0)}));
       item.append(sample, document.createTextNode(row[2])); key.append(item);
     });
     sideInner.append(key);

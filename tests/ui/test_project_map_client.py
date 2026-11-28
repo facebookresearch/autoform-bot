@@ -695,9 +695,11 @@ def test_a_click_on_a_result_opens_its_local_graph_and_escape_and_back_restore_t
       assert(card('lagrange').getAttribute('class').includes('pm-selected'));
       assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
       assert.strictEqual(history.length, entries + 1);
-      // Cauchy's theorem uses it only in its proof.
+      // Cauchy's theorem uses it only in its proof. Its link to Subgroup, which the index already reaches, is one the
+      // map leaves out.
       const routes = $$('.pm-card-route').map(path => path.querySelector('title').textContent);
-      assert(routes.includes("Cauchy's theorem uses Lagrange's theorem in its proof") && routes.includes("Lagrange's theorem uses Subgroup"), routes.join('; '));
+      assert(routes.includes("Cauchy's theorem uses Lagrange's theorem in its proof") &&
+        routes.includes("Lagrange's theorem uses Subgroup; other links imply it, so the map leaves it out"), routes.join('; '));
       // Level 3 shows the whole ancestry; groups, used by eleven results, is a chip that opens its own graph.
       emit($$('button', panel).find(b => b.textContent === '3'), 'click'); await wait(10);
       assert.strictEqual(level(), '3');
@@ -734,6 +736,90 @@ def test_a_click_on_a_result_opens_its_local_graph_and_escape_and_back_restore_t
       // Eleven results use it: the eight most used are drawn, and the rest are counted under them.
       assert($$('text').some(text => text.textContent === '+3 more'));
     """, _groups(tmp_path))
+
+
+_HORN = [("is-horn", "Horn formula"), ("body-in", "Body of a clause contained in a set"), ("derive", "Forward-chaining step"),
+         ("close", "Forward-chaining closure"), ("least-model", "Least model candidate"),
+         ("least-model-le", "On Horn formulas, the least model candidate lies below every model"),
+         ("satisfies-least-model-iff", "Horn satisfiability via the least model"), ("horn-sat", "Horn satisfiability test"),
+         ("horn-sat-eq-true-iff", "Correctness of the Horn satisfiability test")]
+
+
+def _horn(tmp_path: Path) -> Path:
+    """ATLAS's Horn satisfiability folder: its nine results and nineteen links, and Horn formula's use of a result in
+    the folder beside it."""
+    horn = tmp_path / "horn"
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Logic", "kind": "scope", "title": "Logic", "parent": "roadmap", "result": False},
+        {"id": "Logic/horn", "kind": "scope", "title": "Horn satisfiability", "parent": "Logic", "result": False},
+        {"id": "Logic/cnf", "kind": "scope", "title": "Conjunctive normal form", "parent": "Logic", "result": False},
+        {"id": "Logic/cnf/cnf", "kind": "node", "title": "CNF formula", "parent": "Logic/cnf", "result": True, "status": "fully_proved"},
+    ]
+    records += [{"id": f"Logic/horn/{name}", "kind": "node", "title": title, "parent": "Logic/horn", "result": True,
+                 "status": "fully_proved"} for name, title in _HORN]
+    s, t, le = "satisfies-least-model-iff", "horn-sat-eq-true-iff", "least-model-le"
+    links = [("derive", "body-in", 1, 0), (le, "body-in", 0, 1), (s, "body-in", 0, 1), ("least-model", "close", 1, 0),
+             (le, "close", 0, 1), (s, "close", 0, 1), ("close", "derive", 1, 0), (le, "derive", 0, 1), (s, "derive", 0, 1),
+             (t, "horn-sat", 1, 0), (t, "is-horn", 1, 0), (le, "is-horn", 1, 0), (s, "is-horn", 1, 0),
+             ("horn-sat", "least-model", 1, 0), (t, "least-model", 0, 1), (le, "least-model", 1, 0), (s, "least-model", 1, 0),
+             (s, le, 0, 1), (t, s, 0, 1)]
+    relations = [(f"Logic/horn/{user}", f"Logic/horn/{used}", statement, proof) for user, used, statement, proof in links]
+    relations.append(("Logic/horn/is-horn", "Logic/cnf/cnf", 1, 0))
+    project_map.write_project_map(horn, project_map.build_project_map(records, relations))
+    return horn
+
+
+def test_a_results_local_graph_draws_solid_the_links_its_folders_map_draws(tmp_path: Path) -> None:
+    # #884: Horn formula showed one link on the map and three in its local graph.
+    _walk(tmp_path, r"""
+      const H = 'Logic/horn/', panel = $('.pm-local');
+      const names = ['is-horn', 'body-in', 'derive', 'close', 'least-model', 'least-model-le', 'satisfies-least-model-iff',
+        'horn-sat', 'horn-sat-eq-true-iff'];
+      const short = id => id.startsWith(H) ? id.slice(H.length) : id;
+      const card = name => $(`.pm-result[data-result="${H}${name}"]`);
+      // "user uses used" for each path drawn under a key starting with `prefix`.
+      const drawn = prefix => $$('path[data-key]').filter(path => path.dataset.key.startsWith(prefix)).map(path => {
+        if (prefix !== 'croute:') return short(path.getAttribute('data-to')) + ' uses ' + short(path.getAttribute('data-from'));
+        const [used, user] = path.dataset.key.slice(prefix.length).split('>');
+        return short(user) + ' uses ' + short(used);
+      }).sort();
+      const touching = (links, name) => links.filter(link => link.startsWith(name + ' uses ') || link.endsWith(' uses ' + name));
+      const here = link => !link.includes('Logic/');
+      // At rest the map draws Horn formula's three links, all used in statements.
+      const rest = drawn('croute:');
+      assert.deepStrictEqual(touching(rest, 'is-horn'), ['horn-sat-eq-true-iff uses is-horn', 'least-model-le uses is-horn',
+        'satisfies-least-model-iff uses is-horn']);
+      const faint = {};
+      for (const name of names) {
+        await press(card(name).querySelector('rect'));
+        assert(!panel.hidden, 'a click on ' + name + ' opened no local graph');
+        // The local graph's solid links inside the folder are the map's; the links the map leaves out are faint.
+        assert.deepStrictEqual(touching(drawn('lr:'), name).filter(here), touching(rest, name), name);
+        faint[name] = drawn('li:');
+        assert(faint[name].every(link => touching([link], name).length), name + ': ' + faint[name].join('; '));
+        $$('path[data-key^="li:"]').forEach(path => {
+          assert(path.getAttribute('class').includes('pm-implied'), path.dataset.key);
+          assert(path.querySelector('title').textContent.endsWith('; other links imply it, so the map leaves it out'));
+        });
+        $$('path[data-key^="lr:"]').forEach(path => assert(!path.getAttribute('class').includes('pm-implied'), path.dataset.key));
+        emit(app, 'keydown', {key: 'Escape'}); await wait(30);
+        assert(panel.hidden);
+      }
+      // Horn formula's link to the folder beside it stays solid, and none of its links are faint.
+      await press(card('is-horn').querySelector('rect'));
+      assert(drawn('lr:').includes('is-horn uses Logic/cnf/cnf'));
+      emit(app, 'keydown', {key: 'Escape'}); await wait(30);
+      assert.deepStrictEqual(faint['is-horn'], []);
+      assert.deepStrictEqual(faint['body-in'], ['least-model-le uses body-in', 'satisfies-least-model-iff uses body-in']);
+      // A result selected on the map draws the same links faint around it.
+      await open('Body of a clause');
+      assert(panel.hidden && card('body-in').getAttribute('class').includes('pm-selected'));
+      const implied = $$('path[data-key^="croute:"]').filter(path => path.getAttribute('class').includes('pm-implied'))
+        .map(path => { const [used, user] = path.dataset.key.slice(7).split('>'); return short(user) + ' uses ' + short(used); }).sort();
+      assert.deepStrictEqual(implied, faint['body-in']);
+      assert.strictEqual($$('path[data-key^="cflow:"]').filter(path => path.dataset.key.includes('least-model-le')).length, 0);
+    """, _horn(tmp_path), hash="#part=Logic/horn")
 
 
 def test_every_way_out_of_a_local_graph_restores_the_map_and_back_draws_the_graph_where_it_was(tmp_path: Path) -> None:
