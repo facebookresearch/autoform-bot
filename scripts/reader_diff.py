@@ -160,7 +160,7 @@ def main() -> int:
         masked = mask_code_and_comments(lines)
         fence = first_unclosed_fence(lines)
         spare_site = list(site)
-        spare_today = [(line, target) for line, target, _ in today]
+        spare_today = [(line, target) for line, _, target, _ in today]
         # Pair the same address on the same line, then on another line.
         pairs: list[tuple[SiteLink, int]] = []
         for same_line in (True, False):

@@ -586,7 +586,7 @@ def _coverage_findings(
                 )
             continue
 
-        for line_number, target, wrapped in _markdown_links(text):
+        for line_number, _, target, wrapped in _markdown_links(text):
             issue = _local_target_issue(path, target, blueprint, label="coverage", unpublished=unpublished)
             if issue is not None:
                 code, reason = issue

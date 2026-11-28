@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import re
 from collections import deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
@@ -36,7 +36,6 @@ from .markdown import (
     SiteReadingError,
     _is_hidden_path,
     content_lines,
-    link_definitions,
     local_target_issue,
     markdown_links,
     site_links,
@@ -69,8 +68,12 @@ _HEADING_TEXT = re.compile(
 )
 #: An ATX heading's start, in a quote or a list item too.
 _ATX = re.compile(r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?#")
-#: A link in a heading, which the site names by its text, and the emphasis and code marks it leaves out.
-_LINK_MARKUP = re.compile(r"!?\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])?")
+#: A link's destination and title in parentheses, which may hold balanced parentheses two deep.
+_PARENTHESES = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
+#: An image in a heading, which the site leaves out of its name, a link, which it names by its text, and the
+#: emphasis and code marks it leaves out.
+_IMAGE_MARKUP = re.compile(rf"!\[[^\]]*\](?:{_PARENTHESES}|\[[^\]]*\])?")
+_LINK_MARKUP = re.compile(rf"\[([^\]]*)\](?:{_PARENTHESES}|\[[^\]]*\])?")
 _EMPHASIS = re.compile(r"[*_`]+")
 _SETEXT = re.compile(r"^[ \t>]*(?:-+|=+)[ \t]*$")
 _SETEXT_H1 = re.compile(r"^[ \t>]*=+[ \t]*$")
@@ -102,7 +105,7 @@ def differs(parsed: _ParsedNode, links: list[SiteLink] | SiteReadingError) -> bo
         if (key := section_key(link.section)) in site:
             site[key].add(link.href)
     loader: dict[str, set[str]] = {section: set() for section in _SECTIONS}
-    for section, _, target in parsed.read_links:
+    for section, _, _, target in parsed.read_links:
         loader[section].add(target)
     return site != loader
 
@@ -113,8 +116,9 @@ class _Change:
 
     #: The section the change is in, or "" for a link outside the four.
     section: str
-    #: The line the page shows the link on, or for a link only the loader reads, the line it starts on; or None.
+    #: Where the link stands, as both readers place it: its line and the column of its ``[``; or None.
     line: int | None
+    column: int | None
     #: The site's address, or None where the site shows no link.
     href: str | None
     #: The loader's target, or None where it reads no link.
@@ -123,9 +127,8 @@ class _Change:
     problem: str | None = None
     #: Whether the problem is check's error, rather than audit's finding or check's warning.
     error: bool = True
-    #: The site link's kind: a reference link is the loader's link read otherwise only where the loader's target is
-    #: one of its definitions, as two definitions of one label give.
-    kind: str | None = None
+    #: Whether the loader's target, a dependency the site counts nowhere, counts as an informal use from 0.9.0.
+    informal: bool = False
 
 
 def warnings(
@@ -163,11 +166,11 @@ def warnings(
             )
         if unpublished and node_id not in omitted:
             # One warning for each link: a ``## Sources`` link may be judged above already.
-            judged = {(change.section, change.line, change.href) for change in changes}
+            judged = {(change.section, change.line, change.column, change.href) for change in changes}
             changes += [
                 change
                 for change in _unpublished_changes(parsed[node_id], text, links, unpublished)
-                if (change.section, change.line, change.href) not in judged
+                if (change.section, change.line, change.column, change.href) not in judged
             ]
         if changes:
             changed[node_id] = changes
@@ -225,16 +228,18 @@ def _changes(
     for link in links:
         if (key := section_key(link.section)) in site:
             site[key].append(link)
-    read: dict[str, list[tuple[int, str]]] = {section: [] for section in _SECTIONS}
-    for section, line, target in article.read_links:
-        read[section].append((line, target))
+    read: dict[str, list[tuple[int, int, str]]] = {section: [] for section in _SECTIONS}
+    for section, line, column, target in article.read_links:
+        read[section].append((line, column, target))
 
     changes: list[_Change] = []
-    # Links the site counts as the loader does, elsewhere, that may be a link on their line the loader reads otherwise.
-    alike: list[_Change] = []
-    defined = cache(lambda: _defined(text))
+    # Where each of the site's links stands: a link the loader reads there otherwise is that link, read otherwise.
+    standing = {(section, link.line, link.column): link.href for section in _SECTIONS for link in site[section]}
+    # Each loader-only change for a dependency, by its index, and the targets the site counts as informal uses.
+    dropped: list[tuple[int, str]] = []
+    informal_shown: set[str] = set()
     # Today's unpublished-folder check refuses, or warns about (#325), each link the loader sees into such a folder.
-    read_today = cache(lambda: {target for _, target, _ in markdown_links(text)})
+    read_today = cache(lambda: {target for _, _, target, _ in markdown_links(text)})
 
     def known(href: str) -> bool:
         return article.id not in omitted and _in_unpublished(article, href, unpublished) and href in read_today()
@@ -249,7 +254,7 @@ def _changes(
         informally = section == _INFORMAL_SECTION
         label = "informal target" if informally else "dependency target"
         counted = set(counted_today)
-        written = {target for _, target in read[section]}
+        written = {target for _, _, target in read[section]}
         shown: set[str] = set()
         # What the site links in the section, counted or not: the loader's reading of it does not vanish.
         present = {link.href for link in site[section]}
@@ -274,116 +279,113 @@ def _changes(
                 # closes a cycle or reaches an unpublished folder, warns already. An informal use of a dependency is
                 # left out of the informal uses.
                 warned = link.href in article.wrapped_targets and dependency not in node.dependencies
-                if dependency in shown or dependency in counted:
-                    if (section, link.line, link.href) not in article.read_links:
-                        alike.append(_Change(section, link.line, link.href, None, kind=link.kind))
-                elif not warned and not (informally and dependency in edges):
-                    changes.append(_Change(section, link.line, link.href, None, kind=link.kind))
+                if not (dependency in shown or dependency in counted or warned or (informally and dependency in edges)):
+                    changes.append(_Change(section, link.line, link.column, link.href, None))
                 shown.add(dependency)
                 continue
             # A link the loader reads too refuses today, or warns: wrapped (#325), or informal.
             if link.href not in written and not (hidden and known(link.href)):
                 problem = _problem(issue, article.id, link.href)
-                changes.append(_Change(section, link.line, link.href, None, problem, hidden or not informally))
-        for line, target in read[section]:
+                error = hidden or not informally
+                changes.append(_Change(section, link.line, link.column, link.href, None, problem, error))
+        for line, column, target in read[section]:
             if target in present or known(target):
                 continue
             dependency, issue = _resolve_target(article, target, blueprint, canonical_ids, label)
             if issue is None and dependency in counted and dependency not in present:
                 counted.discard(dependency)  # one warning for each, at its first link
-                changes.append(_Change(section, line, None, target))
-    changes = _paired(changes, alike, defined)
+                if not informally:
+                    dropped.append((len(changes), dependency))
+                changes.append(_Change(section, line, column, None, target))
+        if informally:
+            informal_shown = shown
+    # Informal uses leave out dependencies: one the site counts nowhere but shows as an informal use, where the loader
+    # reads it too, starts counting as one.
+    for index, dependency in dropped:
+        if dependency in informal_shown and dependency in informal and dependency not in edges:
+            changes[index] = replace(changes[index], informal=True)
+            informal_shown.discard(dependency)  # said once
+    changes = _paired(changes, standing)
 
     wrapped_sources = set(node.wrapped_sources) - set(node.sources)
-    read_sources = [(line, target, target in wrapped_sources) for line, target in read[_SOURCES_SECTION]]
+    read_sources = [
+        (line, column, target, target in wrapped_sources) for line, column, target in read[_SOURCES_SECTION]
+    ]
     changes += _target_changes(
         _SOURCES_SECTION,
         site[_SOURCES_SECTION],
         read_sources,
         lambda target: _source_problem(node.path, target, blueprint),
-        defined,
     )
     return changes, edges
 
 
-def _defined(text: str) -> frozenset[str]:
-    """The targets of the reference definitions the loader reads on the page *text*."""
-
-    lines = content_lines(text)
-    return frozenset({*link_definitions(lines).values(), *link_definitions(lines, alone=True).values()})
-
-
 def _paired(
-    changes: list[_Change], alike: Collection[_Change] = (), defined: Callable[[], Collection[str]] = frozenset
+    changes: list[_Change], standing: Mapping[tuple[str, int | None, int | None], str] | None = None
 ) -> list[_Change]:
-    """*changes*, with a link the site reads one way and the loader another, in one section on one line, as one.
-    A link in *alike* the site counts as the loader does elsewhere is kept only so; *defined* gives the loader's
-    definitions' targets."""
+    """*changes*, with a link the site reads one way and the loader another, where both place it in one section, as
+    one. *standing* gives the address of the site's link at each place, as ``(section, line, column)``, for one the
+    site counts as the loader does elsewhere."""
 
-    gone: dict[tuple[str, int | None], list[_Change]] = {}
+    standing = standing or {}
+    gone: dict[tuple[str, int | None, int | None], list[_Change]] = {}
     for change in changes:
         if change.href is None:
-            gone.setdefault((change.section, change.line), []).append(change)
+            gone.setdefault((change.section, change.line, change.column), []).append(change)
     merged: set[int] = set()
     paired = []
-    for change, optional in [*((change, False) for change in changes), *((change, True) for change in alike)]:
-        if change.href is not None and change.target is None:
-            left = gone.get((change.section, change.line), [])
-            at = _same_link(change.kind, [other.target for other in left], defined)
-            if at is not None:
-                other = left.pop(at)
-                merged.add(id(other))
-                change = replace(change, target=other.target)
-            elif optional:
-                continue
+    for change in changes:
+        if change.href is not None and change.target is None and gone.get(at := _place(change)):
+            other = gone[at].pop(0)
+            merged.add(id(other))
+            change = replace(change, target=other.target)
         paired.append(change)
-    return [change for change in paired if id(change) not in merged]
+    return [
+        replace(change, href=standing[_place(change)]) if change.href is None and _place(change) in standing else change
+        for change in paired
+        if id(change) not in merged
+    ]
 
 
-def _same_link(kind: str | None, targets: list[str | None], defined: Callable[[], Collection[str]]) -> int | None:
-    """Which of the loader's *targets* on a line the site's link of *kind* there may be, read otherwise, or None. A
-    reference link can only be one whose target the loader takes from a definition: beside it, a link the site shows
-    as code and one whose definition only the site reads are two links."""
+def _place(change: _Change) -> tuple[str, int | None, int | None]:
+    """Where *change*'s link stands: its section, line and column."""
 
-    for index, target in enumerate(targets):
-        if kind != "reference" or target in defined():
-            return index
-    return None
+    return change.section, change.line, change.column
 
 
 def _target_changes(
     section: str,
     links: list[SiteLink],
-    read: list[tuple[int, str, bool]],
+    read: list[tuple[int, int, str, bool]],
     judge: Callable[[str], tuple[str, bool] | None],
-    defined: Callable[[], Collection[str]] = frozenset,
 ) -> list[_Change]:
     """The links check or audit judges otherwise once it reads *links*, the site's, not *read*, the loader's
-    ``(line, target, wrapped)``: *judge* says what it reports about a target, and whether it is check's error;
-    *defined* gives the loader's definitions' targets."""
+    ``(line, column, target, wrapped)``: *judge* says what it reports about a target, and whether it is check's
+    error."""
 
-    counted = {target for _, target, _ in read}
+    counted = {target for _, _, target, _ in read}
     hrefs = {link.href for link in links}
-    gone: dict[int, list[tuple[int, str]]] = {}
-    for line, target, wrapped in read:
+    gone: dict[tuple[int | None, int | None], list[str]] = {}
+    for line, column, target, wrapped in read:
         if not wrapped and target not in hrefs:
-            gone.setdefault(line, []).append((line, target))
+            gone.setdefault((line, column), []).append(target)
             hrefs.add(target)  # one change for each target, at its first link
     changes: list[_Change] = []
     for link in links:
         if link.href in counted:
             continue  # alike, or wrapped: warned about already (#325)
-        left = gone.get(link.line, [])
-        at = _same_link(link.kind, [target for _, target in left], defined)
-        before = left.pop(at) if at is not None else None
+        left = gone.get((link.line, link.column))
+        before = left.pop(0) if left else None
         problem = judge(link.href)
-        old = before and judge(before[1])
+        old = None if before is None else judge(before)
         if problem or old:
             problem, error = problem or (None, True)
-            target = before[1] if before else None
-            changes.append(_Change(section, link.line, link.href, target, problem, error))
+            changes.append(_Change(section, link.line, link.column, link.href, before, problem, error))
     changes += [
-        _Change(section, line, None, target) for left in gone.values() for line, target in left if judge(target)
+        _Change(section, line, column, None, target)
+        for (line, column), left in gone.items()
+        for target in left
+        if judge(target)
     ]
     return changes
 
@@ -401,12 +403,12 @@ def _unpublished_changes(
         if not _in_unpublished(article, link.href, unpublished):
             continue
         if read is None:
-            read = {target for _, target, _ in markdown_links(text)}
+            read = {target for _, _, target, _ in markdown_links(text)}
         if link.href in read:
             continue  # refused today, or warned about, as a wrapped link (#325)
         problem = f"links to {link.href!r}, in an unpublished folder render omits"
         section = section_key(link.section)
-        changes.append(_Change(section if section in _NAMES else "", link.line, link.href, None, problem))
+        changes.append(_Change(section if section in _NAMES else "", link.line, link.column, link.href, None, problem))
     return changes
 
 
@@ -492,8 +494,8 @@ def _loader_section(article: _ParsedNode, line: int) -> tuple[str | None, tuple[
 
 
 def _moved(change: _Change, article: _ParsedNode, links: list[SiteLink]) -> tuple[int, str | None, str | None] | None:
-    """``(line, loader's section, site's section)`` where both readers read *change*'s link, the same address on the
-    same line, under different headings, or None where they part on the link itself."""
+    """``(line, loader's section, site's section)`` where both readers read *change*'s link, the same address at the
+    same place, under different headings, or None where they part on the link itself."""
 
     if change.href is not None:
         if change.line is None or change.target is not None:
@@ -502,14 +504,14 @@ def _moved(change: _Change, article: _ParsedNode, links: list[SiteLink]) -> tupl
         if loader == change.section:
             return None
         # Under one of the four sections the loader reads every link it sees, so there it must read this one.
-        if loader in _SECTIONS and (loader, change.line, change.href) not in article.read_links:
+        if loader in _SECTIONS and (loader, change.line, change.column, change.href) not in article.read_links:
             return None
         return change.line, loader, change.section
     for link in links:
-        # On any line the loader reads the target on: it can read one link twice, alone on a line and in its block.
+        # A site link where the loader reads the target in this section is the same link, under another heading.
         site = section_key(link.section)
         if link.href == change.target and site != change.section:
-            if (change.section, link.line, link.href) in article.read_links:
+            if (change.section, link.line, link.column, link.href) in article.read_links:
                 return link.line, change.section, site
     return None
 
@@ -568,7 +570,8 @@ def _heading(
 def _heading_name(text: str) -> str:
     """The name the site gives the heading on the line *text*: its text, past the markup it leaves out."""
 
-    return _EMPHASIS.sub("", _LINK_MARKUP.sub(lambda found: found[1], _HEADING_TEXT.match(text)[1]))
+    named = _LINK_MARKUP.sub(lambda found: found[1], _IMAGE_MARKUP.sub("", _HEADING_TEXT.match(text)[1]))
+    return _EMPHASIS.sub("", named)
 
 
 def _name(section: str | None) -> str:
@@ -609,9 +612,10 @@ def _link_warning(change: _Change, moved: tuple[str, str | None] | None = None) 
     at = f"line {change.line}: " if change.line else ""
     under = f" under '## {_NAMES[change.section][0]}'" if change.section in _NAMES else ""
     if change.href is None:
+        informal = " and counts as an informal use instead" if change.informal else ""
         return (
-            f"{at}the site shows no link here, so from 0.9.0 {change.target!r} stops counting{under}; write it as a "
-            "link the page shows, or delete it"
+            f"{at}the site shows no link here, so from 0.9.0 {change.target!r} stops counting{under}{informal}; write "
+            "it as a link the page shows, or delete it"
         )
     if change.problem is None:
         # A link both read, to two targets, says no more than that.
@@ -659,6 +663,6 @@ def coverage_warnings(blueprint: Path, unpublished: tuple[Path, ...]) -> list[tu
             issue = local_target_issue(path, target, blueprint, label="coverage", unpublished=unpublished)
             return None if issue is None else (_problem(issue[1], "", target), False)
 
-        changes = _target_changes("", links, markdown_links(text), judge, cache(lambda text=text: _defined(text)))
+        changes = _target_changes("", links, markdown_links(text), judge)
         found.extend((path, _link_warning(change)) for change in changes)
     return found

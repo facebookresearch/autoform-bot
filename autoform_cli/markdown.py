@@ -534,39 +534,47 @@ def _references_placed(value: str, references: dict[str, str], *, image: bool) -
     )
 
 
-def _block_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, str]]:
-    """``(index, target)`` for each link the site reads in a block :func:`text_blocks` finds.
+def _block_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, int, str]]:
+    """``(index, column, target)`` for each link the site reads in a block :func:`text_blocks` finds.
 
     The block's *lines* are read together without their quote markers, as the
     site reads a paragraph, so a link can wrap across them. *index* is the
-    line it starts on, counted from the block's first. A block the site reads
+    line it starts on, counted from the block's first, and *column* where its
+    ``[`` stands on that line, quote markers included. A block the site reads
     as a display formula shows none.
     """
 
     if _display_formula(lines):
         return []
-    block = "\n".join(_unquoted(line)[0] for line in lines)
+    unquoted = [_unquoted(line)[0] for line in lines]
+    block = "\n".join(unquoted)
     # The site expands tabs before it reads a definition, which links nothing.
     if _LINK_DEFINITION.match(block.expandtabs(_CODE_INDENT)):
         return []
-    return [(block.count("\n", 0, begin), target) for begin, target in _links(block, references)]
+    found: list[tuple[int, int, str]] = []
+    for begin, target in _links(block, references):
+        index = block.count("\n", 0, begin)
+        column = begin - block.rfind("\n", 0, begin) - 1 + len(lines[index]) - len(unquoted[index])
+        found.append((index, column, target))
+    return found
 
 
-def _line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, str]]:
-    """``(index, target)`` for each link a line of a block read alone finds, as
+def _line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, int, str]]:
+    """``(index, column, target)`` for each link a line of a block read alone finds, as
     check always read one, but one the site pairs a code span around on that
     line. A span the site pairs across lines leaves its links read (#325).
     Where a span from an earlier line closes on this one, the line's own pairing
     can put a link the site shows in a span; the block reading then finds it,
-    marked wrapped. A block the site reads as a display formula shows none."""
+    marked wrapped. A block the site reads as a display formula shows none.
+    *column* is where the link's ``[`` stands on its line."""
 
     if _display_formula(lines):
         return []
-    found: list[tuple[int, str]] = []
+    found: list[tuple[int, int, str]] = []
     for index, line in enumerate(lines):
         code = [match.span() for match in _PAGE_CODE_OR_COMMENT.finditer(line) if match[1]]
         found.extend(
-            (index, target)
+            (index, start, target)
             for start, target in _links(line, references, INLINE_CODE, _INLINE_TARGET)
             if not any(begin <= start < end for begin, end in code)
         )
@@ -992,8 +1000,8 @@ def _definition_at(lines: list[str], depth: int) -> re.Match[str] | None:
     return _LINK_DEFINITION.match("\n".join(contents).expandtabs(_CODE_INDENT))
 
 
-def markdown_links(text: str) -> list[tuple[int, str, bool]]:
-    """Return ``(line number, target, wrapped)`` for every visible link in ``text``.
+def markdown_links(text: str) -> list[tuple[int, int, str, bool]]:
+    """Return ``(line number, column, target, wrapped)`` for every visible link in ``text``.
 
     Links are read a block at a time, as :func:`text_blocks` finds them, so a
     link whose text wraps onto the next line of its paragraph is found, on the
@@ -1006,28 +1014,61 @@ def markdown_links(text: str) -> list[tuple[int, str, bool]]:
     *wrapped*: its text wraps, its definition's target is on the line after the
     label, or the site's reading of code spans across lines or past an escaped
     backtick shows it. A reference link takes the target of its definition
-    anywhere in ``text``.
+    anywhere in ``text``. *column* is where the link's ``[`` stands on its line
+    as written, as :func:`_written_column` counts it.
     """
 
+    written = text.splitlines()
     lines = content_lines(text)
     references, line_references = link_definitions(lines), link_definitions(lines, alone=True)
-    links: list[tuple[int, str, bool]] = []
+    links: list[tuple[int, int, str, bool]] = []
     for start, stop in text_blocks(lines):
-        alone = [(start + index + 1, target) for index, target in _line_links(lines[start:stop], line_references)]
-        whole = [(start + index + 1, target) for index, target in _block_links(lines[start:stop], references)]
-        unpaired = Counter(whole) - Counter(alone)
-        spare = Counter(target for _, target in (Counter(alone) - Counter(whole)).elements())
-        wrapped: list[tuple[int, str]] = []
-        for link in whole:
-            if unpaired[link]:
-                unpaired[link] -= 1
-                if spare[link[1]]:
-                    spare[link[1]] -= 1
+        alone = [(start + index, *link) for index, *link in _line_links(lines[start:stop], line_references)]
+        whole = [(start + index, *link) for index, *link in _block_links(lines[start:stop], references)]
+        # Paired by line and target, whatever their columns.
+        read_alone = Counter((line, target) for line, _, target in alone)
+        read_whole = Counter((line, target) for line, _, target in whole)
+        unpaired = read_whole - read_alone
+        spare = Counter(target for _, target in (read_alone - read_whole).elements())
+        wrapped: list[tuple[int, int, str]] = []
+        for index, column, target in whole:
+            if unpaired[(index, target)]:
+                unpaired[(index, target)] -= 1
+                if spare[target]:
+                    spare[target] -= 1
                 else:
-                    wrapped.append(link)
+                    wrapped.append((index, column, target))
         found = [(*link, False) for link in alone] + [(*link, True) for link in wrapped]
-        links.extend(sorted(found, key=lambda link: link[0]))
+        for index, column, target, wraps in sorted(found, key=lambda link: link[0]):
+            links.append((index + 1, _written_column(written[index], lines[index], column), target, wraps))
     return links
+
+
+def _written_column(written: str, shown: str, column: int) -> int:
+    """*column* of *shown*, a line with its HTML comments cut out, as :func:`content_lines` and
+    :func:`mask_code_and_comments` cut them, as a column of *written*, the line as the page writes it."""
+
+    if written == shown:
+        return column
+    # A comment opened on an earlier line may close on this one; the rest are cut whole, from '<!--' to '-->'.
+    for opened in (False, True):
+        index = written.find("-->") + 3 if opened else 0
+        if opened and index < 3:
+            break
+        kept: list[tuple[int, int]] = []
+        while (start := written.find("<!--", index)) >= 0:
+            kept.append((index, start))
+            end = written.find("-->", start + 4)
+            index = len(written) if end < 0 else end + 3
+        kept.append((index, len(written)))
+        if "".join(written[begin:end] for begin, end in kept) == shown:
+            left = column
+            for begin, end in kept:
+                if left < end - begin:
+                    return begin + left
+                left -= end - begin
+    # A '<!--' in a code span stays, which this cut does not know: the column is left as read.
+    return column
 
 
 @dataclass(frozen=True, slots=True)
@@ -1621,9 +1662,9 @@ def _counted_links(text: str) -> Counter[tuple[int, int, str]]:
     for reading, offset, masked in ((0, 0, content_lines(text)), (2, body, mask_code_and_comments(lines[body:]))):
         references, line_references = link_definitions(masked), link_definitions(masked, alone=True)
         for start, stop in text_blocks(masked):
-            for index, target in _line_links(masked[start:stop], line_references):
+            for index, _, target in _line_links(masked[start:stop], line_references):
                 found[(reading, offset + start + index + 1, target)] += 1
-            for index, target in _block_links(masked[start:stop], references):
+            for index, _, target in _block_links(masked[start:stop], references):
                 found[(reading + 1, offset + start + index + 1, target)] += 1
     return found
 
@@ -2133,9 +2174,12 @@ class SiteLink:
     #: The text of the H2 heading the site shows the link under (or in), or None before the first and after an H1.
     section: str | None
     #: The line of the page's text the page shows the link on: where its text starts, after the ``[``, for an inline
-    #: or a reference link alike, or where its destination stands for an autolink or a link whose text is ``[]``;
-    #: None for a link no mark placed.
+    #: or a reference link alike, or where its destination stands for an autolink or a reference link whose text is
+    #: ``[]``; None for a link no mark placed.
     line: int | None
+    #: Where on that line the link stands, in code points of the line as written: its ``[``, an autolink's ``<``, or
+    #: the destination of a reference link whose text is ``[]``; None for a link no mark placed.
+    column: int | None
     #: Where in the page's text the address stands, ``(start, end)``, when the text there is the address itself.
     span: tuple[int, int] | None
 
@@ -2165,7 +2209,7 @@ def site_links(text: str) -> list[SiteLink]:
     To place each link back on *text*, a loose scan lists every place a destination could stand, and a mark from the
     Private Use Area goes at the start of each (at the end of an autolink). A link's address carries the mark of the
     place it was written; a reference link carries its definition's. A second mark right after each ``[`` that may open
-    a link's text gives the line the page shows the link on, the line today's reader numbers it by. A mark no address
+    a link's text gives the line and column of that ``[``, where today's reader places the link too. A mark no address
     carries stands where the site reads no link: in code, math, raw HTML, a comment or text. A link the converter writes
     inside a raw-text element, such as ``<textarea>``, is none either, as a browser shows it as text, and a page that
     can hold no link is not converted. Raises :class:`SiteReadingError` for a page the converter fails on, as one nested
@@ -2222,7 +2266,7 @@ def site_links(text: str) -> list[SiteLink]:
         title = element.get("title")
         marks = list(mark.finditer(href))
         address = mark.sub("", href)
-        kind = line = span = None
+        kind = line = column = span = None
         if marks:
             # The mark at the address's start placed it, or at its end for an autolink.
             placing = marks[-1] if marks[0].start() > 0 and marks[-1].end() == len(href) else marks[0]
@@ -2231,15 +2275,29 @@ def site_links(text: str) -> list[SiteLink]:
             start = at - len(address) if kind == "autolink" else at
             if start >= 0 and text[start : start + len(address)] == address:
                 span = (start, start + len(address))
-            line = _spot(starts, start if span else at)[0]
+            line, column = _spot(starts, start if span else at)
+            if kind == "autolink":
+                column = _spot(starts, text.rfind("<", 0, at))[1]
         if (shown_at := text_marks.starts.get(element)) is not None:
-            line = _spot(starts, texts[shown_at])[0]
-        links.append(SiteLink(address, None if title is None else mark.sub("", title), kind, section, line, span))
+            line, column = _spot(starts, texts[shown_at] - 1)
+        elif kind == "inline" and (opened := _empty_text(text, at)) is not None:
+            line, column = _spot(starts, opened)
+        title = None if title is None else mark.sub("", title)
+        links.append(SiteLink(address, title, kind, section, line, column, span))
     return links
 
 
 #: A line's quote markers and the blanks around them, from its start.
 _QUOTE_PREFIX = re.compile(r"[ \t>]*")
+
+
+def _empty_text(text: str, at: int) -> int | None:
+    """Where the ``[`` stands of an inline link written ``[](...)``, whose destination starts at *at* in *text*: such
+    a link's text takes no mark, as ``[]`` opens no text. None where no such link's destination starts there."""
+
+    opened = text.rfind("[](", 0, at)
+    found = _INLINE_DESTINATION.match(text, opened + 1) if opened >= 0 else None
+    return opened if found is not None and found.start(found.lastindex) == at else None
 
 
 def _may_link(text: str) -> bool:

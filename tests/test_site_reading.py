@@ -15,7 +15,7 @@ from autoform_cli import markdown as markdown_module
 from autoform_cli.__main__ import main
 from autoform_cli.audit import audit_blueprint
 from autoform_cli.graph import load_graph
-from autoform_cli.markdown import SiteLink, _link_converter, render_html, site_converter, site_links
+from autoform_cli.markdown import SiteLink, _link_converter, markdown_links, render_html, site_converter, site_links
 from autoform_cli.site_reading import _Change, _paired, _target_changes
 from tests.blueprint_fixture import _ensure_chapter
 from tests.facts_fixture import write_annotated
@@ -217,15 +217,16 @@ def test_a_reference_link_defined_under_a_later_heading_counts_where_the_page_sh
 
 
 def test_a_line_where_both_readers_part_on_several_links_pairs_one_and_keeps_the_rest() -> None:
-    gone = [_Change("depends on", 7, None, "a.md"), _Change("depends on", 7, None, "b.md")]
-    shown = _Change("depends on", 7, "c.md", None)
+    # Only the two readings of the link that stands at column 2 are one link.
+    gone = [_Change("depends on", 7, 2, None, "a.md"), _Change("depends on", 7, 20, None, "b.md")]
+    shown = _Change("depends on", 7, 2, "c.md", None)
 
-    assert _paired([*gone, shown]) == [gone[1], _Change("depends on", 7, "c.md", "a.md")]
+    assert _paired([*gone, shown]) == [gone[1], _Change("depends on", 7, 2, "c.md", "a.md")]
     judge = lambda target: ("does not resolve", True) if target.startswith("bad") else None  # noqa: E731
-    sources = [SiteLink("ok.md", None, "inline", "Sources", 7, None)]
-    assert _target_changes("sources", sources, [(7, "bad1.md", False), (7, "bad2.md", False)], judge) == [
-        _Change("sources", 7, "ok.md", "bad1.md"),
-        _Change("sources", 7, None, "bad2.md"),
+    sources = [SiteLink("ok.md", None, "inline", "Sources", 7, 2, None)]
+    assert _target_changes("sources", sources, [(7, 2, "bad1.md", False), (7, 20, "bad2.md", False)], judge) == [
+        _Change("sources", 7, 2, "ok.md", "bad1.md"),
+        _Change("sources", 7, 20, None, "bad2.md"),
     ]
 
 
@@ -280,14 +281,66 @@ def test_a_coverage_link_only_the_site_shows_warns_in_audit(tmp_path: Path) -> N
                 f"{STOPS}"
             ],
         ),
+        (
+            "## Depends on\n\n- See [b] and `[L][l] and\n  x`\n- [b]: base.md\n\n[l]: lemma.md\n",
+            [
+                "line 7: the site shows a link to 'base.md' under '## Depends on' that autoform does not read; from "
+                "0.9.0 it counts as a dependency",
+                f"line 7: the site shows no link here, so from 0.9.0 'lemma.md' stops counting under '## Depends on'; "
+                f"{STOPS}",
+            ],
+        ),
+        (
+            "## Depends on\n\n- See [b] and `[lemma] and\n  x`\n- [b]: base.md\n\n[lemma]: lemma.md\n",
+            [
+                "line 7: the site shows a link to 'base.md' under '## Depends on' that autoform does not read; from "
+                "0.9.0 it counts as a dependency",
+                f"line 7: the site shows no link here, so from 0.9.0 'lemma.md' stops counting under '## Depends on'; "
+                f"{STOPS}",
+            ],
+        ),
+        (
+            "## Depends on\n\n[Base](base.md)\n\n- See [b] and `[L][l] and\n  x`\n- [b]: base.md\n\n[l]: lemma.md\n",
+            [
+                f"line 9: the site shows no link here, so from 0.9.0 'lemma.md' stops counting under '## Depends on'; "
+                f"{STOPS}"
+            ],
+        ),
+        (
+            "## Sources\n\n- See [p] and `[P][m] and\n  x`\n- [p]: base.md\n\n[m]: missing.md\n",
+            [
+                "line 7: the site shows no link here, so from 0.9.0 'missing.md' stops counting under '## Sources'; "
+                f"{STOPS}"
+            ],
+        ),
     ],
-    ids=["dependency", "moved", "sources"],
+    ids=["dependency", "moved", "sources", "code-reference", "code-shortcut", "counted", "sources-reference"],
 )
 def test_a_reference_link_beside_another_link_the_loader_reads_on_its_line_warns_apart(
     tmp_path: Path, top: str, expected: list[str]
 ) -> None:
     # The loader reads the code span, the site the item whose definition is in a list: two links, not one read twice.
     assert _warnings(_vault(tmp_path, top)) == [f"top: {warning}" for warning in expected]
+
+
+def test_a_link_the_readers_spell_otherwise_is_not_another_link_on_its_line(tmp_path: Path) -> None:
+    # The loader ends the address at the first ')', the site at the second; both count base. The code span is a link
+    # only the loader reads, which stands elsewhere on the line.
+    top = "## Depends on\n\nSee [B](base.md#a(b)) and `[L](lemma.md) and\nx`\n"
+
+    assert _warnings(_vault(tmp_path, top)) == [
+        f"top: line 7: the site shows no link here, so from 0.9.0 'lemma.md' stops counting under '## Depends on'; {STOPS}"
+    ]
+
+
+def test_both_readers_place_a_link_at_its_bracket_on_the_line_as_written() -> None:
+    # Before the loader reads a line it takes quote markers off and cuts comments out; a tab counts as one.
+    text = (
+        "# T\n\n> - See [A](a.md)\n\nx\t[B](b.md) <!-- c --> [C](c.md)\n\nText <!-- a\nb --> [D](d.md) and [](e.md)\n"
+    )
+
+    assert [(link.line, link.column) for link in site_links(text)] == [(3, 8), (5, 2), (5, 23), (8, 6), (8, 20)]
+    assert [(line, column) for line, column, _, _ in markdown_links(text)] == [(3, 8), (5, 2), (5, 23), (8, 6), (8, 20)]
 
 
 def test_a_reference_link_the_loader_takes_from_another_definition_names_both_targets(tmp_path: Path) -> None:
@@ -317,6 +370,18 @@ def test_an_informal_link_to_a_dependency_warns_nothing(tmp_path: Path) -> None:
     top = "## Depends on\n\n[Base](base.md)\n\n## Informally uses\n\n- See [b].\n- [b]: base.md\n"
 
     assert _warnings(_vault(tmp_path, top)) == []
+
+
+def test_a_dependency_the_site_drops_and_shows_as_an_informal_use_warns_that_it_counts_as_one(tmp_path: Path) -> None:
+    # Both read the informal link, which today's dependency keeps out of the informal uses.
+    top = "## Depends on\n\n- `see [Base](base.md) and\n  more`\n\n## Informally uses\n\n[Base](base.md)\n"
+    blueprint = _vault(tmp_path, top)
+
+    assert _warnings(blueprint) == [
+        "top: line 7: the site shows no link here, so from 0.9.0 'base.md' stops counting under '## Depends on' and "
+        f"counts as an informal use instead; {STOPS}"
+    ]
+    assert load_graph(blueprint).nodes["top"].informal_dependencies == ()
 
 
 def test_a_sources_link_into_an_unpublished_folder_only_the_site_shows_warns_once(tmp_path: Path) -> None:
@@ -361,8 +426,12 @@ def test_a_link_today_s_check_names_as_in_an_unpublished_folder_warns_nothing_ne
             "# Coverage\n\n- See [a] and `[M](missing.md) and\n  more`\n- [a]: ../roadmap/base.md\n",
             f"line 3: the site shows no link here, so from 0.9.0 'missing.md' stops counting; {STOPS}",
         ),
+        (
+            "# Coverage\n\n- See [a] and `[M][m] and\n  more`\n- [a]: ../roadmap/base.md\n\n[m]: missing.md\n",
+            f"line 3: the site shows no link here, so from 0.9.0 'missing.md' stops counting; {STOPS}",
+        ),
     ],
-    ids=["two-definitions", "code-beside"],
+    ids=["two-definitions", "code-beside", "code-beside-reference"],
 )
 def test_a_coverage_link_the_site_reads_otherwise_on_a_line_warns_in_audit(
     tmp_path: Path, page: str, warning: str
@@ -642,13 +711,22 @@ def test_a_heading_in_a_list_item_is_named(tmp_path: Path, item: str, effect: st
         ("## `Depends on`\n\n", 5, "## `Depends on`", "Depends on"),
         ("## _Informally uses_\n\n", 5, "## _Informally uses_", "Informally uses"),
         ("## [Depends on](lemma.md)\n\n", 5, "## [Depends on](lemma.md)", "Depends on"),
+        (
+            "## Depends on\n\n[Lemma](lemma.md)\n\n## ![i](i.png) Proof depends on\n\n",
+            9,
+            "## ![i](i.png) Proof depends on",
+            "Proof depends on",
+        ),
+        ("## [Depends on](lemma.md#a(b))\n\n", 5, "## [Depends on](lemma.md#a(b))", "Depends on"),
+        ('## [Depends on](lemma.md "a (b)")\n\n', 5, '## [Depends on](lemma.md "a (b)")', "Depends on"),
     ],
-    ids=["strong", "code", "emphasis", "link"],
+    ids=["strong", "code", "emphasis", "link", "image", "link-parentheses", "title-parentheses"],
 )
 def test_a_heading_whose_markup_the_site_leaves_out_warns_once_that_the_site_names_it_otherwise(
     tmp_path: Path, top: str, line: int, written: str, name: str
 ) -> None:
-    # Both read the heading; the site names it by its text. A link in it is the heading's own, under it too.
+    # Both read the heading; the site names it by its text, without an image. A link in it is the heading's own, under
+    # it too.
     blueprint = _vault(tmp_path, f"{top}See [base] and [C](c.md).\n\n[base]: base.md\n", c="# C\n")
 
     assert _warnings(blueprint) == [

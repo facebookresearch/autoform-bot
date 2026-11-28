@@ -60,8 +60,8 @@ def test_an_inline_link_is_placed_on_its_destination_with_its_title_and_section(
     text = '# Title\n\n## Depends on\n\nSee [a](a.md) and [b](sub/b.md "Bee").\n'
 
     assert site_links(text) == [
-        SiteLink("a.md", None, "inline", "Depends on", 5, (32, 36)),
-        SiteLink("sub/b.md", "Bee", "inline", "Depends on", 5, (46, 54)),
+        SiteLink("a.md", None, "inline", "Depends on", 5, 4, (32, 36)),
+        SiteLink("sub/b.md", "Bee", "inline", "Depends on", 5, 18, (46, 54)),
     ]
 
 
@@ -153,7 +153,7 @@ def test_site_links_reads_the_site_s_targets_in_the_link_corpus(source: str, exp
 )
 def test_a_fence_opened_in_a_quote_or_list_item_shows_code(text: str) -> None:
     assert [link.href for link in site_links(text)] == ["after.md"]
-    assert "in-fence.md" in [target for _, target, _ in markdown_links(text)]
+    assert "in-fence.md" in [target for _, _, target, _ in markdown_links(text)]
 
 
 @pytest.mark.parametrize(

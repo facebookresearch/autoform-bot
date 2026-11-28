@@ -38,6 +38,7 @@ from .markdown import (
     _definition_span,
     _is_hidden_path,
     _line_links,
+    _written_column,
     content_lines,
     directory_path,
     first_unclosed_fence,
@@ -280,10 +281,11 @@ class _ParsedNode:
     #: before, so a problem with one warns (#325), and the sources such links add.
     wrapped_targets: frozenset[str] = frozenset()
     wrapped_sources: tuple[str, ...] = ()
-    #: Each link read under one of the four sections, as ``(section, line, target)``, and each H1 and H2 the loader
-    #: reads, as ``(line, kind, name)``: ``"title"``, ``"h2"`` with its name casefolded, or a later ``"h1"``. Only
-    #: the site-reading warnings use these (:mod:`autoform_cli.site_reading`).
-    read_links: tuple[tuple[str, int, str], ...] = ()
+    #: Each link read under one of the four sections, as ``(section, line, column, target)``, the column where its
+    #: ``[`` stands on the line as written, and each H1 and H2 the loader reads, as ``(line, kind, name)``:
+    #: ``"title"``, ``"h2"`` with its name casefolded, or a later ``"h1"``. Only the site-reading warnings use these
+    #: (:mod:`autoform_cli.site_reading`).
+    read_links: tuple[tuple[str, int, int, str], ...] = ()
     read_headings: tuple[tuple[int, str, str | None], ...] = ()
 
 
@@ -614,7 +616,7 @@ def _unpublished_link_issues(
     for source in sources:
         if any(_is_within(source.path, folder) for folder in unpublished):
             continue
-        for _, target, wrapped in markdown_links(source.text):
+        for _, _, target, wrapped in markdown_links(source.text):
             try:
                 split = urlsplit(target)
             except ValueError:
@@ -1190,7 +1192,7 @@ def _parse_node(node_id: str, path: Path, text: str) -> tuple[_ParsedNode | None
     # wrap across lines, and each section's lines one at a time too, as the
     # loader read them before.
     alone: dict[str, list[str]] = {section: [] for section in targets}
-    read_links: list[tuple[str, int, str]] = []
+    read_links: list[tuple[str, int, int, str]] = []
     read_headings: list[tuple[int, str, str | None]] = []
     for start, stop in text_blocks(body):
         block = "\n".join(body[start:stop])
@@ -1250,9 +1252,11 @@ def _parse_node(node_id: str, path: Path, text: str) -> tuple[_ParsedNode | None
         if section is not None:
             line_links = _line_links(body[start:stop], line_references)
             block_links = _block_links(body[start:stop], references)
-            alone[section].extend(target for _, target in line_links)
-            targets[section].extend(target for _, target in block_links)
-            read_links.extend((section, number + index, target) for index, target in (*line_links, *block_links))
+            alone[section].extend(target for _, _, target in line_links)
+            targets[section].extend(target for _, _, target in block_links)
+            for index, column, target in (*line_links, *block_links):
+                column = _written_column(lines[number + index - 1], body[start + index], column)
+                read_links.append((section, number + index, column, target))
 
     if title is None:
         # Render takes the title from such a line even on a page shown as
