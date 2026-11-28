@@ -218,9 +218,16 @@ jobs:
           output="$RUNNER_TEMP/autoform-created-probe.out"
           cd "$RUNNER_TEMP/autoform-created-project"
           lake pack "$archive"
+          # The audit job has Lake build the modules the helper names; built
+          # already here, Lake only checks that it can name each one.
+          lean_libdir="$(lean --print-libdir)"
+          listed="$(python3 "$helper" --dependencies GeneratedProject "$archive" "$lean_libdir")"
+          read -r -a targets <<< "$listed"
+          [ "${#targets[@]}" -gt 0 ]
+          timeout --signal=TERM --kill-after=30s 10m lake build "${targets[@]}"
           mv .lake/build "$RUNNER_TEMP/autoform-created-build"
           python3 "$helper" --unpack "$unpacked" GeneratedProject "$archive" "$probe"
-          lean_path="$unpacked/lib/lean:$(lake env printenv LEAN_PATH)"
+          lean_path="$unpacked:$(lake env printenv LEAN_PATH)"
           AUTOFORM_AUDIT_LEAN_PATH="$lean_path" LEAN_ABORT_ON_PANIC=1 \
             timeout --signal=TERM --kill-after=30s 15m lean "$probe" | tee "$output"
           # The steps after this one use the project's build.

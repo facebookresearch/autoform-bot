@@ -41,11 +41,14 @@ def helper(repo_root: Path) -> ModuleType:
     return _load_helper(repo_root)
 
 
-def _metadata(module: str, *, declarations: dict[str, object] | None = None) -> bytes:
+def _metadata(
+    module: str, *, declarations: dict[str, object] | None = None, imports: tuple[str, ...] = ()
+) -> bytes:
     return json.dumps(
         {
             "decls": declarations if declarations is not None else {"proof": []},
-            "directImports": [],
+            # Lean writes each import as [module, isPrivate, isAll, isMeta].
+            "directImports": [[name, False, False, False] for name in imports],
             "module": module,
             "references": {},
             "version": 5,
@@ -67,10 +70,12 @@ def _trace(module: str, package: str = "Fixture") -> bytes:
     ).encode()
 
 
-def _module_members(module: str, *, package: str = "Fixture") -> list[tuple[str, bytes]]:
-    stem = "./lib/lean/" + module.replace(".", "/")
+def _module_members(
+    module: str, *, package: str = "Fixture", imports: tuple[str, ...] = (), library: str = "./lib/lean/"
+) -> list[tuple[str, bytes]]:
+    stem = library + module.replace(".", "/")
     return [
-        (f"{stem}.ilean", _metadata(module)),
+        (f"{stem}.ilean", _metadata(module, imports=imports)),
         (f"{stem}.olean", b"olean"),
         (f"{stem}.trace", _trace(module, package)),
     ]
@@ -306,13 +311,48 @@ def test_unpack_writes_only_each_module_s_olean_files(helper: ModuleType, tmp_pa
     unpacked = tmp_path / "unpacked"
 
     assert helper.modules_from_archive(archive, "Fixture", unpacked) == ("Fixture", "Fixture.Basic")
-    written = {str(path.relative_to(unpacked)): path.read_bytes() for path in unpacked.rglob("*") if path.is_file()}
-    assert written == {
-        "lib/lean/Fixture.olean": b"olean",
-        "lib/lean/Fixture/Basic.olean": b"olean",
-        "lib/lean/Fixture/Basic.olean.server": b"server",
-        "lib/lean/Fixture/Basic.olean.private": b"private",
+    assert _written(unpacked) == {
+        "Fixture.olean": b"olean",
+        "Fixture/Basic.olean": b"olean",
+        "Fixture/Basic.olean.server": b"server",
+        "Fixture/Basic.olean.private": b"private",
     }
+
+
+def _written(directory: Path) -> dict[str, bytes]:
+    return {path.relative_to(directory).as_posix(): path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+
+
+def test_unpack_writes_each_module_at_its_own_path_whatever_the_library_directory(
+    helper: ModuleType, tmp_path: Path
+) -> None:
+    # Lake lets a package move its library directory (`leanLibDir`); the probe's
+    # search path starts at the unpacked directory itself.
+    members = [*_module_members("Fixture", library="./custom/lib/"), *_module_members("Fixture.Basic", library="./custom/lib/")]
+    archive = _archive(tmp_path / "root.tgz", members)
+    unpacked = tmp_path / "unpacked"
+
+    assert helper.modules_from_archive(archive, "Fixture", unpacked) == ("Fixture", "Fixture.Basic")
+    assert _written(unpacked) == {"Fixture.olean": b"olean", "Fixture/Basic.olean": b"olean"}
+
+
+def test_an_ilean_outside_the_library_directory_is_refused(helper: ModuleType, tmp_path: Path) -> None:
+    # Its path ends in the module it names, but the .olean beside it is the
+    # build of Fixture.Mathlib.Logic.Basic, which Lean would load under that
+    # name when a root module imports it: off the module list, so unscanned and
+    # unreplayed. `lake pack` puts every module under one library directory.
+    members = [
+        *_module_members("Fixture.Main", imports=("Fixture.Mathlib.Logic.Basic",)),
+        ("./lib/lean/Fixture/Mathlib/Logic/Basic.ilean", _metadata("Mathlib.Logic.Basic")),
+        ("./lib/lean/Fixture/Mathlib/Logic/Basic.olean", b"olean"),
+        ("./lib/lean/Fixture/Mathlib/Logic/Basic.trace", _trace("Mathlib.Logic.Basic")),
+    ]
+    archive = _archive(tmp_path / "root.tgz", members)
+
+    message = "is not under lib/lean, the library directory of the archive's other ILeans"
+    with pytest.raises(helper.AuditInputError, match=message):
+        helper.modules_from_archive(archive, "Fixture", tmp_path / "unpacked")
+    assert not (tmp_path / "unpacked").exists()
 
 
 def test_an_olean_part_needs_its_olean(helper: ModuleType, tmp_path: Path) -> None:
@@ -329,41 +369,100 @@ def test_an_olean_part_needs_its_olean(helper: ModuleType, tmp_path: Path) -> No
 def test_unpack_replaces_no_file(helper: ModuleType, tmp_path: Path) -> None:
     archive = _archive(tmp_path / "root.tgz", _module_members("Fixture"))
     unpacked = tmp_path / "unpacked"
-    _write(unpacked / "lib/lean/Fixture.olean", "already here")
+    _write(unpacked / "Fixture.olean", "already here")
 
     with pytest.raises(FileExistsError):
         helper.modules_from_archive(archive, "Fixture", unpacked)
-    assert (unpacked / "lib/lean/Fixture.olean").read_text(encoding="utf-8") == "already here"
+    assert (unpacked / "Fixture.olean").read_text(encoding="utf-8") == "already here"
 
 
-def _manifest(path: Path, *names: str, packages_dir: str | None = None) -> None:
-    data: dict[str, object] = {"version": "1.1.0", "packages": [{"name": name, "type": "git"} for name in names]}
-    if packages_dir is not None:
-        data["packagesDir"] = packages_dir
-    _write(path, json.dumps(data))
+def _toolchain_library(path: Path) -> Path:
+    (path / "Lean").mkdir(parents=True)
+    _write(path / "Init.olean", "")
+    return path
 
 
-def test_dependency_targets_leave_out_what_mathlib_s_cache_holds(helper: ModuleType, tmp_path: Path) -> None:
-    manifest = tmp_path / "lake-manifest.json"
-    assert helper.dependency_targets(manifest) == ()
+def test_dependency_targets_name_each_imported_module_outside_the_root_package(
+    helper: ModuleType, tmp_path: Path
+) -> None:
+    # Lake builds each from its own package, so a module that Mathlib's cache
+    # leaves out, or that no package builds by default, is built too.
+    members = [
+        *_module_members("Fixture", imports=("Init", "Fixture.Basic", "Mathlib.Logic.Basic", "ProofWidgets")),
+        *_module_members("Fixture.Basic", imports=("Lean.Elab.Command", "Mathlib.Logic.Basic", "«Dependency»")),
+    ]
+    archive = _archive(tmp_path / "root.tgz", members)
+    library = _toolchain_library(tmp_path / "toolchain")
 
-    _manifest(manifest, "mathlib", "batteries", "Qq", "catalog_lib", "local_dep", packages_dir=".lake/packages")
-    # Before Lake has fetched Mathlib, only Mathlib itself is known to be cached.
-    assert helper.dependency_targets(manifest) == ("@batteries", "@Qq", "@catalog_lib", "@local_dep")
-    _manifest(tmp_path / ".lake/packages/mathlib/lake-manifest.json", "batteries", "Qq", "aesop")
-    assert helper.dependency_targets(manifest) == ("@catalog_lib", "@local_dep")
-
-    _manifest(manifest, "batteries", "catalog_lib")
-    assert helper.dependency_targets(manifest) == ("@batteries", "@catalog_lib")
+    targets = helper.dependency_targets(archive, "Fixture", library)
+    assert targets == ("+Dependency", "+Mathlib.Logic.Basic", "+ProofWidgets")
+    # The archive is checked as the audit checks it.
+    with pytest.raises(helper.AuditInputError, match="does not identify root package"):
+        helper.dependency_targets(archive, "Other", library)
 
 
-@pytest.mark.parametrize("name", ["a b", "*", "$(touch x)", "", "-x"])
-def test_dependency_targets_refuse_a_name_that_is_not_one_word(helper: ModuleType, tmp_path: Path, name: str) -> None:
-    manifest = tmp_path / "lake-manifest.json"
-    _manifest(manifest, "batteries", name)
+@pytest.mark.parametrize("name", ["«Has.Dot»", "«two words»", "Mathlib.«line\nbreak»"])
+def test_dependency_targets_refuse_a_module_lake_cannot_name(helper: ModuleType, tmp_path: Path, name: str) -> None:
+    # Lake splits a `+MODULE` target at each dot, and the workflow splits the
+    # list at whitespace.
+    archive = _archive(tmp_path / "root.tgz", _module_members("Fixture", imports=(name,)))
 
-    with pytest.raises(helper.AuditInputError, match="invalid package name"):
-        helper.dependency_targets(manifest)
+    with pytest.raises(helper.AuditInputError, match="invalid module name|cannot be named as a Lake target"):
+        helper.dependency_targets(archive, "Fixture", _toolchain_library(tmp_path / "toolchain"))
+
+
+def test_remove_root_sources_keeps_the_lakefile_and_dependencies_inside_the_repository(
+    helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracked = [
+        "lakefile.lean",
+        "Fixture.lean",
+        "Fixture/Basic.lean",
+        "blueprint/snippet.lean",
+        "Nested/lakefile.lean",
+        "vendor/Dependency/Dependency.lean",
+        "vendor/Dependency/lakefile.lean",
+        "vendored.lean",
+    ]
+    for name in tracked:
+        _write(tmp_path / name, "-- tracked\n")
+    packages = [
+        {"type": "path", "name": "Dependency", "dir": "./vendor/Dependency/", "inherited": False},
+        {"type": "path", "name": "Sibling", "dir": "../sibling", "inherited": False},
+        {"type": "git", "name": "mathlib", "url": "https://example.invalid/mathlib", "rev": "0" * 40},
+    ]
+    _write(tmp_path / "lake-manifest.json", json.dumps({"version": "1.1.0", "packages": packages}))
+    monkeypatch.chdir(tmp_path)
+
+    removed = helper.remove_root_sources([*tracked, "already-gone.lean"], Path("lake-manifest.json"))
+
+    assert removed == 5
+    left = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*.lean"))
+    assert left == ["lakefile.lean", "vendor/Dependency/Dependency.lean", "vendor/Dependency/lakefile.lean"]
+    # Without a manifest no dependency is inside the repository.
+    _write(tmp_path / "vendored.lean", "-- tracked\n")
+    assert helper.remove_root_sources(["vendored.lean"], tmp_path / "missing.json") == 1
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        "[]",
+        '{"packages": {}}',
+        '{"packages": ["Dependency"]}',
+        '{"packages": [{"type": "path", "name": "Dependency"}]}',
+        '{"packages": [{"type": "path", "name": "Dependency", "dir": ""}]}',
+    ],
+)
+def test_remove_root_sources_refuses_a_manifest_it_cannot_read(
+    helper: ModuleType, tmp_path: Path, manifest: str
+) -> None:
+    _write(tmp_path / "lake-manifest.json", manifest)
+    _write(tmp_path / "Fixture.lean", "-- tracked\n")
+
+    with pytest.raises(helper.AuditInputError, match="Lake manifest"):
+        helper.remove_root_sources([str(tmp_path / "Fixture.lean")], tmp_path / "lake-manifest.json")
+    assert (tmp_path / "Fixture.lean").exists()
 
 
 def test_dependency_trace_cannot_claim_root_ownership(helper: ModuleType, tmp_path: Path) -> None:
@@ -603,7 +702,9 @@ lean_lib «Fresh»
 
 
 @pytest.mark.skipif(not _REAL_LEAN, reason="needs lake and the fixture's Lean toolchain")
-def test_real_lean_manifest_supports_custom_build_dir(helper: ModuleType, tmp_path: Path) -> None:
+def test_real_lean_manifest_supports_custom_build_dir(
+    helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dependency = tmp_path / "dependency"
     dependency.mkdir()
     _write(dependency / "lean-toolchain", _TOOLCHAIN)
@@ -672,9 +773,35 @@ lean_lib «PublicApi» where
     unpacked = tmp_path / "unpacked"
     assert helper.modules_from_archive(archive, "LeanFixture", unpacked) == modules
     (project / "custom-output").rename(tmp_path / "moved-build")
-    fresh = _run_probe(project, probe, ahead=unpacked / "lib/lean")
+    fresh = _run_probe(project, probe, ahead=unpacked)
     assert fresh.returncode == 0, fresh.stdout + fresh.stderr
     assert _ends_with_the_success_line(fresh.stdout), fresh.stdout
+
+    # On a fresh copy, as the audit job does: delete the root package's Lean
+    # files, then have Lake build what the root package imports, here a
+    # dependency with no default target, which `lake build @Dependency` would
+    # have replaced with the root package's own default targets.
+    audit = tmp_path / "audit"
+    shutil.copytree(dependency, audit / "dependency", ignore=shutil.ignore_patterns(".lake"))
+    shutil.copytree(project, audit / "lean-project", ignore=shutil.ignore_patterns(".lake", "root.tgz", "probe.lean"))
+    checkout = audit / "lean-project"
+    tracked = sorted(path.relative_to(checkout).as_posix() for path in checkout.rglob("*.lean"))
+    monkeypatch.chdir(checkout)
+    assert helper.remove_root_sources(tracked, Path("lake-manifest.json")) == 3
+    library = _run(checkout, "lean", "--print-libdir")
+    assert library.returncode == 0, library.stdout + library.stderr
+    targets = helper.dependency_targets(archive, "LeanFixture", Path(library.stdout.strip()))
+    assert targets == ("+Dependency",)
+    built = _run(checkout, "lake", "build", *targets)
+    assert built.returncode == 0, built.stdout + built.stderr
+    assert not (checkout / "custom-output").exists()
+    audited = _run_probe(checkout, probe, ahead=unpacked)
+    assert audited.returncode == 0, audited.stdout + audited.stderr
+    assert _ends_with_the_success_line(audited.stdout), audited.stdout
+    # A target that resolves into the root package now fails instead of compiling.
+    refused = _run(checkout, "lake", "build", "+PublicApi.Entry")
+    assert refused.returncode != 0
+    assert not (checkout / "custom-output/lib/lean/PublicApi/Entry.olean").exists()
 
 
 def test_workflows_audit_open_statements_only_when_the_roadmap_allows_them() -> None:
@@ -682,39 +809,59 @@ def test_workflows_audit_open_statements_only_when_the_roadmap_allows_them() -> 
     assert 'policy="$(python3 .github/autoform_audit.py --policy blueprint)"' in text
     assert 'if [ "$policy" = "allowed" ]; then' in text
     assert "autoform work assumptions blueprint --json > \"$contract\"" in text
-    assert 'python3 .github/autoform_audit.py --open-statements "$contract"' in text
-    assert 'python3 .github/autoform_audit.py --targets "$contract"' in text
+    assert 'python3 .github/autoform_audit.py --unpack "$unpacked" --open-statements "$contract"' in text
+    assert 'python3 .github/autoform_audit.py --unpack "$unpacked" --targets "$contract"' in text
     # Both policies need the contract, so it is written before the branch.
     assert text.index("autoform work assumptions") < text.index('if [ "$policy" = "allowed" ]; then')
 
 
-def test_the_audit_job_takes_only_the_build_archive_from_the_build_job() -> None:
+def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     yaml = pytest.importorskip("yaml")
     workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8").replace("{{", "").replace("}}", ""))
-    build, audit = workflow["jobs"]["build"], workflow["jobs"]["audit"]
+    assert list(workflow["jobs"]) == ["compile", "audit"]
+    compile_job, audit = workflow["jobs"]["compile"], workflow["jobs"]["audit"]
+
+    def names(job: dict[str, object]) -> list[str]:
+        return [entry.get("name", "") for entry in job["steps"]]
 
     def step(job: dict[str, object], name: str) -> dict[str, object]:
         (found,) = [entry for entry in job["steps"] if entry.get("name") == name]
         return found
 
-    # The audit job runs after the build job, on a runner of its own, and gets
+    # The audit job runs after the compile job, on a runner of its own, and gets
     # nothing from it but the archive: no outputs, and the root package's name
     # read again from the checkout.
-    assert audit["needs"] == "build" and "outputs" not in build
-    assert "Audit every root-package declaration" not in [entry.get("name") for entry in build["steps"]]
-    upload = step(build, "Hand the build to the audit job")
+    assert audit["needs"] == "compile" and "outputs" not in compile_job
+    assert "Audit every root-package declaration" not in names(compile_job)
+    upload = step(compile_job, "Hand the build to the audit job")
     assert step(audit, "Receive the build")["with"]["name"] == upload["with"]["name"] == "autoform-root-build"
     assert "--root-package" in step(audit, "Read the root package's name")["run"]
-    # The build job's runs can save uv's cache after its code ran.
-    (uv,) = [entry for entry in audit["steps"] if "setup-uv" in entry.get("uses", "")]
-    assert uv["with"]["enable-cache"] is False
-    # Lake builds only the dependency targets the helper names; nothing compiles
-    # or packs the root package on the audit runner.
+    # A ruleset that required the one-job workflow's `build` check still
+    # requires the audit, which fails, rather than being skipped, when the
+    # compile job fails. (The `{{` and `}}` of the job's `if` are stripped above.)
+    assert (compile_job["name"], audit["name"]) == ("compile", "build")
+    assert audit["if"].strip("$ ") == "!cancelled()"
+    guard = audit["steps"][0]
+    assert guard["if"] == "needs.compile.result != 'success'" and "exit 1" in guard["run"]
+    # No step restores from the Actions cache, which any commit of a pull
+    # request can write to.
+    steps = [entry for job in (compile_job, audit) for entry in job["steps"]]
+    assert not [entry for entry in steps if "actions/cache" in entry.get("uses", "")]
+    setups = [entry for entry in steps if "setup-uv" in entry.get("uses", "")]
+    assert len(setups) == 2 and all(entry["with"]["enable-cache"] is False for entry in setups)
+    # The root package's Lean files are gone before Lake builds anything; Lake
+    # then builds only the modules the helper names, and nothing compiles or
+    # packs the root package on the audit runner.
+    order = names(audit)
+    removal = order.index("Remove the root package's sources and build")
+    assert removal < order.index("Receive the build") < order.index("Fetch the dependencies' builds")
+    assert "--remove-root-sources" in step(audit, "Remove the root package's sources and build")["run"]
+    assert not [entry for entry in audit["steps"][:removal] if "lake build" in entry.get("run", "")]
     runs = "\n".join(entry.get("run", "") for entry in audit["steps"])
-    assert 'lake build "${targets[@]}"' in runs
+    assert 'lake build "${targets[@]}"' in runs and "--dependencies" in runs
     assert "lake build\n" not in runs and "lake check-build" not in runs and "lake pack" not in runs
-    # The ILeans for the site still come from the build job, last.
-    assert build["steps"][-1]["name"] == "Keep the build's name references for the site"
+    # The ILeans for the site still come from the compile job, last.
+    assert compile_job["steps"][-1]["name"] == "Keep the build's name references for the site"
 
 
 # Stubs for the step's commands: uvx answers as an AUTOFORM_REF with or without
@@ -787,7 +934,7 @@ def _run_audit_step(
     project, runner_temp, log = tmp_path / "project", tmp_path / "runner-temp", tmp_path / "log"
     for directory in (project, runner_temp, log):
         directory.mkdir()
-    # Where the step before it, in the audit job, puts the build job's archive.
+    # Where a step before it, in the audit job, puts the compile job's archive.
     _write(runner_temp / "autoform-build" / "autoform-root-build.tgz", "")
     env = {
         "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
@@ -858,7 +1005,7 @@ def test_audit_step_falls_back_only_for_a_ref_without_work_assumptions(
     # Lake only reports the dependencies' search path; plain lean runs the probe
     # with the root package's unpacked build ahead of it, and a panic aborts the probe.
     assert (log / "lake").read_text(encoding="utf-8").splitlines() == ["env", "printenv", "LEAN_PATH"]
-    search = f"{unpacked}/lib/lean:/stub/lean/path"
+    search = f"{unpacked}:/stub/lean/path"
     assert (log / "lean").read_text(encoding="utf-8").splitlines() == ["unset", "1", search, recorded[-1]]
     assert result.stdout.endswith(success)
 
@@ -918,7 +1065,7 @@ def test_audit_step_caps_the_probe_s_memory_on_a_hosted_runner(tmp_path: Path) -
     # sudo drops the environment, so the probe's variables reach lean only
     # because env sets them inside the cap.
     _, unpacked, *recorded = (log / "audit").read_text(encoding="utf-8").splitlines()
-    search = f"{unpacked}/lib/lean:/stub/lean/path"
+    search = f"{unpacked}:/stub/lean/path"
     assert (log / "lean").read_text(encoding="utf-8").splitlines() == ["unset", "1", search, recorded[-1]]
     assert [entry.name for entry in runner_temp.iterdir()] == ["autoform-build"]
 
@@ -1245,18 +1392,38 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     unpacking = run("--unpack", str(unpacked), "--targets", str(contract), "Fixture", str(archive), str(probe))
     assert unpacking.returncode == 0, unpacking.stderr
     assert unpacking.stdout == targeted.stdout
-    assert (unpacked / "lib/lean/Fixture.olean").read_bytes() == b"olean"
+    assert (unpacked / "Fixture.olean").read_bytes() == b"olean"
 
-    _write(tmp_path / "lake-manifest.json", json.dumps({"packages": [{"name": "mathlib"}, {"name": "extra"}]}))
-    dependencies = run("--dependencies", str(tmp_path / "lake-manifest.json"))
+    imports = _archive(tmp_path / "imports.tgz", _module_members("Fixture", imports=("Init", "Mathlib.Logic.Basic")))
+    toolchain = _toolchain_library(tmp_path / "toolchain")
+    dependencies = run("--dependencies", "Fixture", str(imports), str(toolchain))
     assert dependencies.returncode == 0, dependencies.stderr
-    assert dependencies.stdout == "@extra\n"
+    assert dependencies.stdout == "+Mathlib.Logic.Basic\n"
+    unowned = run("--dependencies", "Other", str(imports), str(toolchain))
+    assert unowned.returncode == 1 and unowned.stderr.startswith("error: ")
+
+    checkout = tmp_path / "checkout"
+    for name in ("lakefile.lean", "Fixture.lean", "Fixture/Basic.lean"):
+        _write(checkout / name, "-- tracked\n")
+    removed = subprocess.run(
+        [sys.executable, helper_path, "--remove-root-sources", "lake-manifest.json"],
+        input=b"lakefile.lean\0Fixture.lean\0Fixture/Basic.lean\0",
+        cwd=checkout,
+        capture_output=True,
+    )
+    assert removed.returncode == 0, removed.stderr
+    assert removed.stdout == b"removed 2 Lean file(s) of the root package\n"
+    assert sorted(path.name for path in checkout.rglob("*.lean")) == ["lakefile.lean"]
 
     for arguments in (
         (),
         ("--policy",),
         ("--policy", "a", "b"),
         ("--dependencies",),
+        ("--dependencies", "lake-manifest.json"),
+        ("--dependencies", "Fixture", "archive"),
+        ("--remove-root-sources",),
+        ("--unpack", "dir", "--dependencies", "Fixture", "archive", "toolchain"),
         ("--unpack", "dir"),
         ("--unpack", "dir", "--policy", "blueprint"),
         ("--unpack", "dir", "--unpack", "dir", "Fixture", "archive", "probe"),
@@ -1267,7 +1434,7 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     ):
         usage = run(*arguments)
         assert usage.returncode == 2, arguments
-        assert usage.stderr.count("autoform_audit.py") == 6
+        assert usage.stderr.count("autoform_audit.py") == 7
         assert "--open-statements CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
         assert "--targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
 

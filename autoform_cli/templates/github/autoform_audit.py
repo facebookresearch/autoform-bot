@@ -2,9 +2,12 @@
 """Build a kernel-trust probe from the root package's packed ILean artifacts.
 
 The verify workflow's audit job runs this on a runner that never built the
-project: ``--unpack DIR`` writes the root package's ``.olean`` files from the
-build job's archive under ``DIR``, and nothing else from it, and
-``--dependencies`` names the dependency builds Mathlib's cache does not hold.
+project. ``--remove-root-sources`` first deletes the root package's Lean files
+from the checkout, so no root module can compile there; ``--dependencies``
+names the modules outside the root package that it imports, for Lake to build
+there; and ``--unpack DIR`` writes each root module's ``.olean`` files from the
+compile job's archive under ``DIR``, at the module's own path, and nothing else
+from it.
 
 The CI audit's user-facing contract, its status lines and its error messages
 are in Autoform's open-statements reference. What follows is how the probe this
@@ -63,19 +66,20 @@ as the last line, so a probe that stops early fails even when it exits 0.
 from __future__ import annotations
 
 import json
+import os
+import posixpath
 import re
 import shutil
 import sys
 import tarfile
 import unicodedata
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 _MAX_ILEAN_BYTES = 16 * 1024 * 1024
 # A module's .olean, and the two parts Lean also loads for a module-system file.
 _OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
-# What a Lake package name may hold, so that each target is one word of a shell command.
-_PACKAGE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.'-]*")
 _TOP_LEVEL_NAME = re.compile(r'^name\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:#.*)?$')
 _ASSUMPTIONS_SCHEMA = "autoform-assumptions/v1"
 #: The contract states of an article a Batteries wanted placeholder may back:
@@ -168,26 +172,52 @@ def blueprint_policy(blueprint: Path) -> str:
     return policy or "forbidden"
 
 
+class _Archive(NamedTuple):
+    """What the checks proved about a root-package build archive."""
+
+    #: Each module, with the archive path its members share, extension left off.
+    modules: dict[str, str]
+    #: The archive path of every ``.olean``, ``.olean.server`` and ``.olean.private`` member.
+    olean_parts: frozenset[str]
+    #: Each module a listed module imports, with the first ILean that names it.
+    imports: dict[str, str]
+
+
 def modules_from_archive(archive: Path, root_package: str, unpack: Path | None = None) -> tuple[str, ...]:
     """Return modules proven to be built as part of *root_package*.
 
-    The archive is read once, in its own order, keeping each ILean and trace
-    member's bytes as it passes; the checks then run on those bytes in sorted
-    order. A gzip stream cannot seek back, so reading members out of archive
-    order would decompress it again from the start for each one. Every OLean
-    needs its ILean: a module left off the list would load as a dependency,
-    outside the root scan and the kernel replay.
-
     With *unpack*, each module's ``.olean`` and the ``.olean.server`` and
-    ``.olean.private`` parts beside it are written under that directory as
-    they pass, at their paths in the archive, and nothing else is. The audit
-    job loads the root package from there, on a runner that never built it, so
-    a part with no ``.olean`` of its own is refused too.
+    ``.olean.private`` parts beside it are then written under that directory,
+    at the path of the module its ILean names, and nothing else is. The audit
+    job loads the root package from there, on a runner that never built it.
+    Writing them takes a second pass over the archive, which may hold a
+    module's files before its ILean.
+    """
+
+    checked = _check_archive(archive, root_package)
+    if unpack is not None:
+        _unpack_modules(archive, checked, unpack)
+    return tuple(sorted(checked.modules))
+
+
+def _check_archive(archive: Path, root_package: str) -> _Archive:
+    """Check a root-package build archive, reading it once.
+
+    The archive is read in its own order, keeping each ILean and trace member's
+    bytes as it passes; the checks then run on those bytes in sorted order. A
+    gzip stream cannot seek back, so reading members out of archive order would
+    decompress it again from the start for each one. Every OLean needs its
+    ILean, and every ILean sits at its module's path under the one directory
+    ``lake pack`` puts the package's library in: a module left off the list, or
+    one whose ILean names another module, would load as a dependency, outside
+    the root scan and the kernel replay. A part with no ``.olean`` of its own is
+    refused too.
     """
 
     if not root_package or any(character.isspace() for character in root_package):
         raise AuditInputError("root package name is empty or malformed")
     modules: dict[str, str] = {}
+    imports: dict[str, str] = {}
     members: dict[str, tarfile.TarInfo] = {}
     contents: dict[str, bytes | None] = {}
     try:
@@ -199,8 +229,7 @@ def modules_from_archive(archive: Path, root_package: str, unpack: Path | None =
         for member in packed:
             if not member.name.endswith((".ilean", ".trace", *_OLEAN_PARTS)):
                 continue
-            parts = _safe_member_parts(member.name)
-            display_path = "/".join(parts)
+            display_path = "/".join(_safe_member_parts(member.name))
             if display_path in members:
                 raise AuditInputError(f"duplicate build archive member: {display_path}")
             if not member.isfile():
@@ -213,9 +242,8 @@ def modules_from_archive(archive: Path, root_package: str, unpack: Path | None =
             ):
                 source = packed.extractfile(member)
                 contents[display_path] = None if source is None else source.read()
-            elif unpack is not None and display_path.endswith(_OLEAN_PARTS):
-                _unpack_member(packed, member, unpack.joinpath(*parts))
 
+    library: tuple[str, ...] | None = None
     for display_path, member in sorted(members.items()):
         if not display_path.endswith(".ilean"):
             continue
@@ -223,7 +251,7 @@ def modules_from_archive(archive: Path, root_package: str, unpack: Path | None =
             raise AuditInputError(f"ILean archive member is unexpectedly large: {display_path}")
         metadata = _read_json(contents[display_path], "ILean", display_path)
         parts = PurePosixPath(display_path).parts
-        module = _module_from_metadata(metadata, parts, display_path)
+        module, directory, imported = _module_from_metadata(metadata, parts, display_path)
         stem = display_path[: -len(".ilean")]
         olean_path = f"{stem}.olean"
         trace_path = f"{stem}.trace"
@@ -236,9 +264,18 @@ def modules_from_archive(archive: Path, root_package: str, unpack: Path | None =
         previous = modules.get(module)
         if previous is not None:
             raise AuditInputError(
-                f"module {module!r} has duplicate ILean artifacts: {previous} and {display_path}"
+                f"module {module!r} has duplicate ILean artifacts: {previous}.ilean and {display_path}"
             )
-        modules[module] = display_path
+        if library is None:
+            library = directory
+        elif directory != library:
+            raise AuditInputError(
+                f"ILean module {module!r} is not under {'/'.join(library) or 'the archive root'}, "
+                f"the library directory of the archive's other ILeans: {display_path}"
+            )
+        modules[module] = stem
+        for name in imported:
+            imports.setdefault(name, display_path)
 
     for display_path in sorted(members):
         if display_path.endswith(".olean") and f"{display_path[: -len('.olean')]}.ilean" not in members:
@@ -249,7 +286,34 @@ def modules_from_archive(archive: Path, root_package: str, unpack: Path | None =
 
     if not modules:
         raise AuditInputError("root-package build archive contains no ILean artifacts")
-    return tuple(sorted(modules))
+    olean_parts = frozenset(path for path in members if path.endswith(_OLEAN_PARTS))
+    return _Archive(modules, olean_parts, imports)
+
+
+def _unpack_modules(archive: Path, checked: _Archive, unpack: Path) -> None:
+    targets: dict[str, Path] = {}
+    for module, stem in checked.modules.items():
+        module_parts = _module_parts(module, f"{stem}.ilean")
+        for suffix in _OLEAN_PARTS:
+            if f"{stem}{suffix}" in checked.olean_parts:
+                targets[f"{stem}{suffix}"] = unpack.joinpath(*module_parts[:-1], f"{module_parts[-1]}{suffix}")
+    written: set[str] = set()
+    try:
+        packed = tarfile.open(archive, mode="r|*")
+    except (OSError, tarfile.TarError) as exc:
+        raise AuditInputError(f"cannot read root-package build archive: {exc}") from exc
+    with packed:
+        for member in packed:
+            if not member.name.endswith(_OLEAN_PARTS):
+                continue
+            display_path = "/".join(_safe_member_parts(member.name))
+            target = targets.get(display_path)
+            if target is None or display_path in written or not member.isfile():
+                raise AuditInputError(f"build archive changed while it was read: {display_path}")
+            _unpack_member(packed, member, target)
+            written.add(display_path)
+    if written != set(targets):
+        raise AuditInputError("build archive changed while it was read")
 
 
 def _unpack_member(packed: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> None:
@@ -262,42 +326,88 @@ def _unpack_member(packed: tarfile.TarFile, member: tarfile.TarInfo, target: Pat
         shutil.copyfileobj(source, written, 1024 * 1024)
 
 
-def dependency_targets(manifest: Path) -> tuple[str, ...]:
-    """The Lake targets that build each dependency Mathlib's build cache does not hold.
+def dependency_targets(archive: Path, root_package: str, lean_libdir: Path) -> tuple[str, ...]:
+    """The Lake targets that build each module outside the root package it imports.
 
-    ``lake exe cache get`` fetches the builds of Mathlib and of every package
-    Mathlib's own manifest lists. Every other package of *manifest*, the root
-    package's ``lake-manifest.json``, is named as ``@NAME``, the target for its
-    default build. A dependency never imports the root package, so building
-    these compiles no root module. A project without a manifest has none.
+    One ``+MODULE`` for every module the archive's ILeans import, except the
+    root modules themselves and the toolchain's own, whose first component is
+    an entry of *lean_libdir*. Lake builds each from its own package, a module
+    Mathlib's cache leaves out or no package builds by default included. The
+    audit job deletes the root package's Lean files first, so a name here that
+    resolves into the root package fails to build instead of compiling there.
     """
+
+    checked = _check_archive(archive, root_package)
+    roots = {_module_parts(module, f"{stem}.ilean") for module, stem in checked.modules.items()}
+    targets: set[str] = set()
+    for name, display_path in checked.imports.items():
+        parts = _module_parts(name, display_path)
+        if parts in roots or (lean_libdir / parts[0]).is_dir() or (lean_libdir / f"{parts[0]}.olean").is_file():
+            continue
+        # Lake splits a `+MODULE` target at each dot, and the workflow splits
+        # the list at whitespace.
+        if any("." in part or any(character.isspace() for character in part) for part in parts):
+            raise AuditInputError(f"imported module {name!r} cannot be named as a Lake target: {display_path}")
+        targets.add("+" + ".".join(parts))
+    return tuple(sorted(targets))
+
+
+def remove_root_sources(paths: Iterable[str], manifest: Path) -> int:
+    """Delete each listed Lean file but the root ``lakefile.lean`` and dependencies' files.
+
+    *paths* are the checkout's tracked ``.lean`` files, relative to its root.
+    The audit job does this before Lake builds anything, so no root module can
+    compile on its runner: a target that resolves into the root package fails
+    instead, whatever named it. A dependency that *manifest*, the root
+    package's ``lake-manifest.json``, places inside the repository keeps its
+    files, and Lake builds it there like any other. Returns how many it deleted.
+    """
+
+    kept = _path_dependencies(manifest)
+    removed = 0
+    for name in paths:
+        path = PurePosixPath(name)
+        if path == PurePosixPath("lakefile.lean") or any(directory in path.parents for directory in kept):
+            continue
+        try:
+            Path(name).unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise AuditInputError(f"cannot delete {name}: {exc}") from exc
+        removed += 1
+    return removed
+
+
+def _path_dependencies(manifest: Path) -> tuple[PurePosixPath, ...]:
+    """The directories inside the repository of the manifest's path dependencies."""
 
     if not manifest.exists():
         return ()
-    names = _manifest_packages(manifest)
-    covered: set[str] = set()
-    if "mathlib" in names:
-        root = _read_json(_read_bytes(manifest), "Lake manifest", str(manifest))
-        packages_dir = root.get("packagesDir", ".lake/packages") if isinstance(root, dict) else None
-        if not isinstance(packages_dir, str) or not packages_dir:
-            raise AuditInputError(f"Lake manifest has an invalid packagesDir: {manifest}")
-        mathlib = manifest.parent / packages_dir / "mathlib" / "lake-manifest.json"
-        covered = {"mathlib", *(_manifest_packages(mathlib) if mathlib.exists() else ())}
-    return tuple(f"@{name}" for name in names if name not in covered)
-
-
-def _manifest_packages(manifest: Path) -> tuple[str, ...]:
     data = _read_json(_read_bytes(manifest), "Lake manifest", str(manifest))
     packages = data.get("packages") if isinstance(data, dict) else None
     if not isinstance(packages, list):
         raise AuditInputError(f"Lake manifest has no packages list: {manifest}")
-    names: list[str] = []
+    directories: list[PurePosixPath] = []
     for package in packages:
-        name = package.get("name") if isinstance(package, dict) else None
-        if not isinstance(name, str) or not _PACKAGE_NAME.fullmatch(name):
-            raise AuditInputError(f"Lake manifest has an invalid package name: {manifest}")
-        names.append(name)
-    return tuple(names)
+        if not isinstance(package, dict):
+            raise AuditInputError(f"Lake manifest has an invalid package entry: {manifest}")
+        if package.get("type") != "path":
+            continue
+        directory = package.get("dir")
+        if not isinstance(directory, str) or not directory:
+            raise AuditInputError(f"Lake manifest has a path dependency without a directory: {manifest}")
+        normalized = PurePosixPath(posixpath.normpath(directory))
+        # Git tracks nothing outside the repository.
+        if not normalized.is_absolute() and normalized.parts[:1] != ("..",):
+            directories.append(normalized)
+    return tuple(directories)
+
+
+def _remove_root_sources_listed_on_stdin(manifest: Path) -> str:
+    # `git ls-files -z` ends each path with a NUL byte and quotes none of them.
+    names = [os.fsdecode(raw) for raw in sys.stdin.buffer.read().split(b"\0") if raw]
+    return f"removed {remove_root_sources(names, manifest)} Lean file(s) of the root package"
 
 
 def _read_bytes(path: Path) -> bytes:
@@ -350,7 +460,11 @@ def _safe_member_parts(name: str) -> tuple[str, ...]:
     return parts
 
 
-def _module_from_metadata(metadata: object, parts: tuple[str, ...], display_path: str) -> str:
+def _module_from_metadata(
+    metadata: object, parts: tuple[str, ...], display_path: str
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """The module an ILean names, the directory its path holds it in, and its imports."""
+
     if not isinstance(metadata, dict):
         raise AuditInputError(f"ILean metadata is not an object: {display_path}")
     module = metadata.get("module")
@@ -362,7 +476,12 @@ def _module_from_metadata(metadata: object, parts: tuple[str, ...], display_path
     for field in ("decls", "references"):
         if not isinstance(metadata.get(field), dict):
             raise AuditInputError(f"ILean metadata has an invalid {field} field: {display_path}")
-    if not isinstance(metadata.get("directImports"), list):
+    imported = metadata.get("directImports")
+    if not isinstance(imported, list):
+        raise AuditInputError(f"ILean metadata has an invalid directImports field: {display_path}")
+    # Lean writes each import as [module, isPrivate, isAll, isMeta].
+    names = tuple(entry[0] if isinstance(entry, list) and entry else entry for entry in imported)
+    if not all(isinstance(name, str) for name in names):
         raise AuditInputError(f"ILean metadata has an invalid directImports field: {display_path}")
 
     expected_suffix = (*module_parts[:-1], f"{module_parts[-1]}.ilean")
@@ -370,7 +489,7 @@ def _module_from_metadata(metadata: object, parts: tuple[str, ...], display_path
         raise AuditInputError(
             f"ILean module {module!r} does not match its archive path: {display_path}"
         )
-    return module
+    return module, parts[: -len(expected_suffix)], names
 
 
 def _module_parts(module: str, display_path: str) -> tuple[str, ...]:
@@ -653,15 +772,22 @@ def _json_declaration_name(name: str) -> list[str | int]:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
-    if len(arguments) == 2 and arguments[0] in {"--root-package", "--policy", "--dependencies"}:
+    if len(arguments) == 2 and arguments[0] in {"--root-package", "--policy", "--remove-root-sources"}:
         read = {
             "--root-package": root_package_from_config,
             "--policy": blueprint_policy,
-            "--dependencies": lambda manifest: " ".join(dependency_targets(manifest)),
+            "--remove-root-sources": _remove_root_sources_listed_on_stdin,
         }[arguments[0]]
         try:
             print(read(Path(arguments[1])))
         except AuditInputError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if len(arguments) == 4 and arguments[0] == "--dependencies":
+        try:
+            print(" ".join(dependency_targets(Path(arguments[2]), arguments[1], Path(arguments[3]))))
+        except (AuditInputError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         return 0
@@ -675,12 +801,21 @@ def main(argv: list[str] | None = None) -> int:
         form = arguments[0]
         contract = Path(arguments[1])
         arguments = arguments[2:]
-    flags = {"--root-package", "--policy", "--dependencies", "--unpack", "--open-statements", "--targets"}
+    flags = {
+        "--root-package",
+        "--policy",
+        "--remove-root-sources",
+        "--dependencies",
+        "--unpack",
+        "--open-statements",
+        "--targets",
+    }
     if len(arguments) != 3 or arguments[0] in flags:
         print(
             "usage: autoform_audit.py --root-package EVALUATED_CONFIG\n"
             "   or: autoform_audit.py --policy BLUEPRINT_DIR\n"
-            "   or: autoform_audit.py --dependencies LAKE_MANIFEST\n"
+            "   or: autoform_audit.py --remove-root-sources LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
+            "   or: autoform_audit.py --dependencies ROOT_PACKAGE ROOT_BUILD_ARCHIVE LEAN_LIBDIR\n"
             "   or: autoform_audit.py [--unpack DIR] ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
             "   or: autoform_audit.py [--unpack DIR] --targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
             "   or: autoform_audit.py [--unpack DIR] --open-statements CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE "

@@ -376,7 +376,7 @@ def test_verify_keeps_the_builds_ileans_for_the_site_after_a_push(pages: dict) -
     say what each name in the Lean sources means, for Pages to fetch by the same name. Hidden files are kept,
     since they sit under .lake, and the step can never fail verify."""
 
-    keep = _verify()["jobs"]["build"]["steps"][-1]
+    keep = _verify()["jobs"]["compile"]["steps"][-1]
     fetch = next(step for step in pages["jobs"]["build"]["steps"] if step["name"] == "Fetch the build's name references")
 
     assert keep["name"] == "Keep the build's name references for the site"

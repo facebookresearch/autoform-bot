@@ -21,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: build
+  compile:
+    name: compile
     runs-on: ubuntu-latest
     # Under GitHub's 360-minute limit for hosted runners.
     timeout-minutes: 330
@@ -30,10 +30,14 @@ jobs:
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Neither job uses setup-uv's cache: any commit of a pull request can save
+      # an entry there that the request's later runs restore, with no trace in
+      # the diff they show.
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.12.1"
+          enable-cache: false
 
       - name: Validate the theorem DAG
         run: >-
@@ -182,24 +186,35 @@ jobs:
           path: .lake/build/lib/lean/**/*.ilean
           include-hidden-files: true
 
-  # The audit runs on a fresh runner and runs none of the build job's code. It
-  # fetches the dependencies itself, and takes from the build job's archive only
-  # the root package's .olean files, which the probe scans and replays. Lake
-  # evaluates a lakefile.lean to read the configuration and to fetch the
-  # dependencies, so the audit job of a project with one runs that file, and a
-  # dependency in the repository is project code built here too.
+  # The audit runs on a fresh runner and deletes the root package's Lean sources
+  # before Lake builds anything, so no root module compiles here. It fetches the
+  # toolchain and the dependencies itself, and takes from the compile job's
+  # archive only the root package's .olean files, which the probe scans and
+  # replays. The Lake configuration decides what Lake builds and runs here, as
+  # in the compile job: a lakefile.lean, and a dependency inside the repository.
+  #
+  # The job reports as `build`, the check the one-job workflow had, so a ruleset
+  # that requires `build` requires the audit. It runs, and fails, when `compile`
+  # fails, since GitHub counts a skipped required check as passing.
   audit:
-    name: audit
-    needs: build
+    name: build
+    needs: compile
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # Under GitHub's 360-minute limit for hosted runners.
     timeout-minutes: 330
     steps:
+      - name: Require a passing compile job
+        if: needs.compile.result != 'success'
+        env:
+          COMPILE_RESULT: ${{ needs.compile.result }}
+        run: |
+          echo "::error::The compile job ended with '$COMPILE_RESULT', so nothing was audited." >&2
+          exit 1
+
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # setup-uv's cache is shared with the build job, whose code could have
-      # changed what it saved; this job runs Autoform without it.
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
@@ -229,7 +244,7 @@ jobs:
             _ "$(tr -d '\r\n' < lean-toolchain)"
 
       # This job reads the root package's name itself rather than trust the
-      # build job's.
+      # compile job's.
       - name: Read the root package's name
         run: |
           set -euo pipefail
@@ -240,24 +255,22 @@ jobs:
           root_package="$(python3 .github/autoform_audit.py --root-package "$evaluated_config")"
           echo "AUTOFORM_ROOT_PACKAGE=$root_package" >> "$GITHUB_ENV"
 
-      # Mathlib's cache holds the builds of Mathlib and of every package it
-      # requires; Lake builds any other dependency here. A dependency never
-      # imports the root package, so no root module is compiled on this runner.
-      - name: Fetch the dependencies' builds
+      # Before Lake builds anything here: with the root package's Lean files
+      # gone, a target that resolves into the root package fails rather than
+      # compiles, and with its build directory gone, no .olean committed there
+      # is on the probe's search path. The top-level lakefile.lean and the files
+      # of a dependency inside the repository stay.
+      - name: Remove the root package's sources and build
         run: |
           set -euo pipefail
-          if ! lake exe cache get; then
-            if [ -d .lake/packages/mathlib ]; then
-              echo "::error::Mathlib's build cache could not be fetched, so the audit has no Mathlib build to load; rerun the job." >&2
-              exit 1
-            fi
-            echo "no Mathlib cache for this project"
-          fi
-          listed="$(python3 .github/autoform_audit.py --dependencies lake-manifest.json)"
-          read -r -a targets <<< "$listed"
-          if [ "${#targets[@]}" -gt 0 ]; then
-            lake build "${targets[@]}"
-          fi
+          git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json
+          lake clean "$AUTOFORM_ROOT_PACKAGE"
+
+      - name: Receive the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: autoform-root-build
+          path: ${{ runner.temp }}/autoform-build
 
       # Swap is a margin for memory peaks, and never fails the job. It needs 36 GB
       # free: 16 for the file and 20 left for the build. A self-hosted runner
@@ -278,11 +291,21 @@ jobs:
           sudo swapon /mnt/autoform-swapfile
           free -m
 
-      - name: Receive the build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: autoform-root-build
-          path: ${{ runner.temp }}/autoform-build
+      # Lake builds each module outside the root package that a root module
+      # imports, from Mathlib's cache where it holds one, as `lake build` does in
+      # the compile job; packages' default targets would miss modules no package
+      # builds by default.
+      - name: Fetch the dependencies' builds
+        run: |
+          set -euo pipefail
+          lake exe cache get || echo "no Mathlib cache available; Lake builds what the root package imports"
+          lean_libdir="$(lean --print-libdir)"
+          listed="$(python3 .github/autoform_audit.py --dependencies "$AUTOFORM_ROOT_PACKAGE" \
+            "$RUNNER_TEMP/autoform-build/autoform-root-build.tgz" "$lean_libdir")"
+          read -r -a targets <<< "$listed"
+          if [ "${#targets[@]}" -gt 0 ]; then
+            lake build "${targets[@]}"
+          fi
 
       - name: Audit every root-package declaration
         run: |
@@ -313,7 +336,8 @@ jobs:
             exit 1
           fi
           # The helper checks the archive and writes only the root package's
-          # .olean files under $unpacked, which the probe then loads.
+          # .olean files under $unpacked, each at its module's path, which the
+          # probe then loads.
           if [ "$policy" = "allowed" ]; then
             python3 .github/autoform_audit.py --unpack "$unpacked" --open-statements "$contract" \
               "$AUTOFORM_ROOT_PACKAGE" "$archive" "$probe"
@@ -326,9 +350,9 @@ jobs:
           fi
           # Plain lean, so the probe's own imports are the toolchain's. The probe
           # loads the root package from $unpacked and its dependencies from the
-          # search path Lake reports, which names no build of the root package
+          # search path Lake reports, which holds no build of the root package
           # on this runner.
-          lean_path="$unpacked/lib/lean:$(lake env printenv LEAN_PATH)"
+          lean_path="$unpacked:$(lake env printenv LEAN_PATH)"
           # A panic in the probe aborts it instead of continuing with a default value.
           probe_command=(env AUTOFORM_AUDIT_LEAN_PATH="$lean_path" LEAN_ABORT_ON_PANIC=1 lean "$probe")
           status=0

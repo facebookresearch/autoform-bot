@@ -103,8 +103,8 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: build
+  compile:
+    name: compile
     runs-on: ubuntu-latest
     steps:
       - name: Report that verification is turned off
@@ -112,8 +112,8 @@ jobs:
           echo "::notice title=autoform verify::Verification is turned off for this
           project (autoform init --no-verify-workflow); nothing was built or audited."
   audit:
-    name: audit
-    needs: build
+    name: build
+    needs: compile
     runs-on: ubuntu-latest
     steps:
       - name: Report that the audit is turned off

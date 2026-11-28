@@ -30,7 +30,7 @@ def test_the_stub_keeps_the_verify_workflow_name_triggers_and_jobs() -> None:
     surface = ("name", True, "permissions")  # PyYAML reads the `on` key as True.
     assert [parsed[key] for key in surface] == [verify[key] for key in surface]
     jobs = {job: (spec["name"], spec.get("needs")) for job, spec in verify["jobs"].items()}
-    assert jobs == {"build": ("build", None), "audit": ("audit", "build")}
+    assert jobs == {"compile": ("compile", None), "audit": ("build", "compile")}
     assert {job: (spec["name"], spec.get("needs")) for job, spec in parsed["jobs"].items()} == jobs
     assert stub.startswith("# autoform: verify workflow turned off\n")
     assert "AUTOFORM" not in stub
