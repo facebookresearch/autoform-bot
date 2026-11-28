@@ -643,42 +643,77 @@
   // The picked part's arrows, the only links the map draws between parts, so the overview stays quiet until a reader
   // asks: straight to each neighbour the map has a box for, in from what it builds on, out to what uses it, thicker for
   // more results. Dots flow along each from what is used to what uses it. A pair linked both ways gets two arrows,
-  // bowed apart.
+  // bowed apart. A part inside a closed tile shows only as that tile, on the stage or off it, so its arrows end there:
+  // the arrows that end on one tile become one, and one whose ends both fall in one tile is not drawn.
   function drawLinks() {
     var record = !state.selected && state.picked ? part(state.picked) : null, links = record && record.data && record.data.links;
     if (!links || !record.box) return;
-    var here = screenBox(record.box), rows = links.uses.concat(links.used_by);
-    var most = Math.max.apply(null, rows.map(function (row) { return row[3]; }).concat([1]));
+    function shownAs(id) {
+      return part(chainOf(id).filter(function (p) { return !isOpen(part(p), screenBox(part(p).box)); })[0] || id);
+    }
+    var home = shownAs(record.id), here = screenBox(home.box), ends = new Map(), most = 1;
     [["uses", links.uses], ["used-by", links.used_by]].forEach(function (pair) {
       pair[1].forEach(function (row) {
-        var other = part(row[0]);
-        if (!other || !other.box) return;
-        var there = screenBox(other.box), ends = pair[0] === "uses" ? [there, here] : [here, there];
-        var away = there.x > size.w || there.y > size.h || there.x + there.w < 0 || there.y + there.h < 0;
-        var d = bow(ends[0], ends[1]), width = (1.5 + 3 * Math.sqrt(row[3] / most)).toFixed(2);
-        var path = keep(linkLayer, "link:" + pair[0] + ":" + row[0], "path", {
-          d: d, class: "pm-link" + (state.linkHover === row[0] ? " pm-link-hover" : "") + (away ? " pm-link-away" : ""),
-          "stroke-width": width, "marker-end": arrow(true)});
-        keep(linkLayer, "flow:" + pair[0] + ":" + row[0], "path", {d: d, class: "pm-link pm-flowing" + (away ? " pm-link-away" : ""), "stroke-width": width});
-        var title = plain(record.summary.title), name = plain(row[1]), count = num(row[3]) + (row[3] === 1 ? " result" : " results");
-        setText(path.firstChild || path.appendChild(svg("title")),
-          pair[0] === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + " use " + title);
+        var tile = part(row[0]) && part(row[0]).box ? shownAs(row[0]) : null;
+        if (!tile || tile === home) return;
+        var key = pair[0] + ":" + tile.id, end = ends.get(key) || {role: pair[0], tile: tile, count: 0, ids: []};
+        end.count += row[3]; end.ids.push(row[0]); ends.set(key, end); most = Math.max(most, end.count);
       });
     });
+    ends.forEach(function (end, key) {
+      var there = screenBox(end.tile.box), pair = end.role === "uses" ? [there, here] : [here, there];
+      var away = there.x > size.w || there.y > size.h || there.x + there.w < 0 || there.y + there.h < 0;
+      var d = bow(pair[0], pair[1]), width = (1.5 + 3 * Math.sqrt(end.count / most)).toFixed(2);
+      var path = keep(linkLayer, "link:" + key, "path", {
+        d: d, class: "pm-link" + (end.ids.indexOf(state.linkHover) >= 0 ? " pm-link-hover" : "") + (away ? " pm-link-away" : ""),
+        "stroke-width": width, "marker-end": arrow(true)});
+      keep(linkLayer, "flow:" + key, "path", {d: d, class: "pm-link pm-flowing" + (away ? " pm-link-away" : ""), "stroke-width": width});
+      var title = plain(record.summary.title), name = plain(end.tile.summary.title);
+      var count = num(end.count) + (end.count === 1 ? " result" : " results");
+      setText(path.firstChild || path.appendChild(svg("title")),
+        end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + " use " + title);
+    });
   }
-  // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Boxes
-  // side by side would leave only a stub in the gap between them, so then the arrow runs between their middles.
+  // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Both
+  // ends keep clear of the corners drawPart rounds. Boxes side by side or one above the other, their ends on facing
+  // edges, leave too narrow a gap for an arrow straight across, so then its head slides along its edge away from its
+  // tail (to the arrow's left when the two face square on), and the arrow crosses the gap aslant to land square on
+  // that edge. Boxes that meet only at a corner keep the curve, through the gaps' crossing.
   function bow(a, b) {
     var p = edgeToward(a, [b.x + b.w / 2, b.y + b.h / 2]), q = edgeToward(b, [a.x + a.w / 2, a.y + a.h / 2]);
-    if (Math.hypot(q[0] - p[0], q[1] - p[1]) < 60) {
-      p = edgeToward(inset(a), [b.x + b.w / 2, b.y + b.h / 2]); q = edgeToward(inset(b), [a.x + a.w / 2, a.y + a.h / 2]);
+    var dx = q[0] - p[0], dy = q[1] - p[1], length = Math.hypot(dx, dy) || 1, left = [dy / length, -dx / length], m;
+    var tail = alongEdge(a, p, q, left, 0), head = alongEdge(b, q, p, left, 0);
+    var facing = !tail.normal[0] === !head.normal[0];
+    if (length < 60 && facing) head = alongEdge(b, q, p, left, 4 + 0.6 * (60 - length));
+    p = tail.point; q = head.point;
+    if (length < 60 && facing) {
+      // Halfway across the gap, square to the edge the head lands on.
+      var lift = Math.max(2, Math.abs((q[0] - p[0]) * head.normal[0] + (q[1] - p[1]) * head.normal[1]) / 2);
+      m = [q[0] + head.normal[0] * lift, q[1] + head.normal[1] * lift];
+    } else {
+      var bend = Math.min(90, length * 0.18);
+      m = [(p[0] + q[0]) / 2 + dy / length * bend, (p[1] + q[1]) / 2 - dx / length * bend];
     }
-    var dx = q[0] - p[0], dy = q[1] - p[1], length = Math.hypot(dx, dy) || 1, bend = Math.min(90, length * 0.18);
-    var m = [(p[0] + q[0]) / 2 + dy / length * bend, (p[1] + q[1]) / 2 - dx / length * bend];
     return "M" + cx(p[0]).toFixed(1) + "," + cy(p[1]).toFixed(1) + " Q" + cx(m[0]).toFixed(1) + "," + cy(m[1]).toFixed(1) +
       " " + cx(q[0]).toFixed(1) + "," + cy(q[1]).toFixed(1);
   }
-  function inset(box) { return {x: box.x + box.w * 0.3, y: box.y + box.h * 0.3, w: box.w * 0.4, h: box.h * 0.4}; }
+  // A point on a box's edge, moved along that edge by up to d away from where `other` lies along it, or the way `left`
+  // leans when `other` lies square across, and stopped short of the corners drawPart rounds; with the edge's outward
+  // normal. A point on a corner takes the edge running more the way `left` does, or the upright edge when `left` runs
+  // as much across as down, both to within rounding, so the choice holds while the camera moves.
+  function alongEdge(box, point, other, left, d) {
+    var r = clamp(Math.min(box.w, box.h) * 0.05, 1.5, 10), c = [box.x + box.w / 2, box.y + box.h / 2];
+    var across = Math.abs(point[0] - c[0]) / (box.w / 2), down = Math.abs(point[1] - c[1]) / (box.h / 2);
+    var corner = Math.abs(across - down) <= 1e-9, upright = Math.abs(left[1]) - Math.abs(left[0]) > -1e-9;
+    var i = across - down > 1e-9 || (corner && upright) ? 1 : 0;
+    var away = point[i] - other[i];
+    var square = Math.abs(away) <= 0.05 * Math.hypot(point[0] - other[0], point[1] - other[1]);
+    var lo = (i ? box.y : box.x) + r, hi = (i ? box.y + box.h : box.x + box.w) - r;
+    var moved = point.slice(), normal = [0, 0];
+    moved[i] = clamp(point[i] + ((square ? left[i] : away) < 0 ? -d : d), Math.min(lo, hi), Math.max(lo, hi));
+    normal[1 - i] = point[1 - i] < c[1 - i] ? -1 : 1;
+    return {point: moved, normal: normal};
+  }
   function edgeToward(box, point) {
     var c = [box.x + box.w / 2, box.y + box.h / 2], dx = point[0] - c[0], dy = point[1] - c[1];
     var s = Math.min(dx ? box.w / 2 / Math.abs(dx) : Infinity, dy ? box.h / 2 / Math.abs(dy) : Infinity, 1);
@@ -980,6 +1015,13 @@
       x0 = Math.min(x0, box.x); y0 = Math.min(y0, box.y); x1 = Math.max(x1, box.x + box.w); y1 = Math.max(y1, box.y + box.h);
     });
     var wide = {x: x0, y: y0, w: x1 - x0, h: y1 - y0}, k = Math.max(fitK(wide, 0.92), Math.min(fitK(area), PICKED_MIN_W / record.box.w));
+    // Close enough that every part around it opens, so the picked part has a tile of its own for its arrows: a hair past
+    // the zoom where each opens, so that rounding, in the flight too, cannot leave one closed.
+    chainOf(record.parent).forEach(function (id) {
+      var around = part(id);
+      if (!around.kidW) return;
+      k = Math.max(k, (1 + 1e-9) * Math.max(KID_LABEL_W / around.kidW, OPEN_W / around.box.w, OPEN_H / around.box.h));
+    });
     // Aim at the middle of the neighbourhood, moved only as far as keeps the picked part on the stage.
     var at = centerOf(wide), b = record.box, halfW = size.w / 2 / k, halfH = size.h / 2 / k, margin = 40 / k;
     flyTo({x: clamp(at[0], b.x + b.w + margin - halfW, b.x - margin + halfW), y: clamp(at[1], b.y + b.h + margin - halfH, b.y - margin + halfH), k: k});
