@@ -2,12 +2,13 @@
 """Build a kernel-trust probe from the root package's packed ILean artifacts.
 
 The verify workflow's audit job runs this on a runner that never built the
-project. ``--remove-root-sources`` first deletes the root package's Lean files
-from the checkout, so no root module can compile there; ``--dependencies``
-names the modules outside the root package that it imports, for Lake to build
-there; and ``--unpack DIR`` writes each root module's ``.olean`` files from the
-compile job's archive under ``DIR``, at the module's own path, and nothing else
-from it.
+project. ``--remove-lake-state`` and ``--remove-root-sources`` first delete
+from the checkout the Lake state the commit tracks and the root package's Lean
+files, so Lake reads no state the commit supplies and no root module can
+compile there; ``--dependencies`` names the modules outside the root package
+that it imports, for Lake to build there; and ``--unpack DIR`` writes each root
+module's ``.olean`` files from the compile job's archive under ``DIR``, at the
+module's own path, and nothing else from it.
 
 The CI audit's user-facing contract, its status lines and its error messages
 are in Autoform's open-statements reference. What follows is how the probe this
@@ -369,14 +370,61 @@ def remove_root_sources(paths: Iterable[str], manifest: Path) -> int:
         path = PurePosixPath(name)
         if path == PurePosixPath("lakefile.lean") or any(directory in path.parents for directory in kept):
             continue
-        try:
-            Path(name).unlink()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise AuditInputError(f"cannot delete {name}: {exc}") from exc
-        removed += 1
+        removed += _unlink(name)
     return removed
+
+
+def remove_lake_state(paths: Iterable[str], manifest: Path) -> int:
+    """Delete each listed file under a ``.lake`` directory or the packages directory.
+
+    *paths* are the checkout's tracked files, relative to its root. Lake reads
+    its configuration cache, package overrides, dependency checkouts and builds
+    from there, and a commit can track files there past ``.gitignore``, so the
+    audit job does this before it runs Lake. *manifest*, the root package's
+    ``lake-manifest.json``, names the packages directory. Returns how many it
+    deleted.
+    """
+
+    packages = _packages_directory(manifest)
+    removed = 0
+    for name in paths:
+        path = PurePosixPath(name)
+        # A file tracked at the packages directory or one of its parents is a
+        # symbolic link Lake would follow there.
+        on_packages_path = packages is not None and (
+            path == packages or path in packages.parents or packages in path.parents
+        )
+        if ".lake" in path.parts or on_packages_path:
+            removed += _unlink(name)
+    return removed
+
+
+def _unlink(name: str) -> int:
+    try:
+        Path(name).unlink()
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        raise AuditInputError(f"cannot delete {name}: {exc}") from exc
+    return 1
+
+
+def _packages_directory(manifest: Path) -> PurePosixPath | None:
+    """The manifest's packages directory when it is inside the repository and not under ``.lake``."""
+
+    if not manifest.exists():
+        return None
+    data = _read_json(_read_bytes(manifest), "Lake manifest", str(manifest))
+    directory = data.get("packagesDir", ".lake/packages") if isinstance(data, dict) else None
+    if not isinstance(directory, str) or not directory:
+        raise AuditInputError(f"Lake manifest has no valid packagesDir: {manifest}")
+    normalized = PurePosixPath(posixpath.normpath(directory))
+    if normalized == PurePosixPath("."):
+        raise AuditInputError(f"Lake manifest's packagesDir is the repository itself: {manifest}")
+    # Git tracks nothing outside the repository, and `.lake` goes in any case.
+    if normalized.is_absolute() or normalized.parts[:1] == ("..",) or ".lake" in normalized.parts:
+        return None
+    return normalized
 
 
 def _path_dependencies(manifest: Path) -> tuple[PurePosixPath, ...]:
@@ -404,10 +452,17 @@ def _path_dependencies(manifest: Path) -> tuple[PurePosixPath, ...]:
     return tuple(directories)
 
 
-def _remove_root_sources_listed_on_stdin(manifest: Path) -> str:
+def _paths_on_stdin() -> list[str]:
     # `git ls-files -z` ends each path with a NUL byte and quotes none of them.
-    names = [os.fsdecode(raw) for raw in sys.stdin.buffer.read().split(b"\0") if raw]
-    return f"removed {remove_root_sources(names, manifest)} Lean file(s) of the root package"
+    return [os.fsdecode(raw) for raw in sys.stdin.buffer.read().split(b"\0") if raw]
+
+
+def _remove_root_sources_listed_on_stdin(manifest: Path) -> str:
+    return f"removed {remove_root_sources(_paths_on_stdin(), manifest)} Lean file(s) of the root package"
+
+
+def _remove_lake_state_listed_on_stdin(manifest: Path) -> str:
+    return f"removed {remove_lake_state(_paths_on_stdin(), manifest)} tracked file(s) of Lake's state"
 
 
 def _read_bytes(path: Path) -> bytes:
@@ -772,14 +827,15 @@ def _json_declaration_name(name: str) -> list[str | int]:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
-    if len(arguments) == 2 and arguments[0] in {"--root-package", "--policy", "--remove-root-sources"}:
-        read = {
-            "--root-package": root_package_from_config,
-            "--policy": blueprint_policy,
-            "--remove-root-sources": _remove_root_sources_listed_on_stdin,
-        }[arguments[0]]
+    reads = {
+        "--root-package": root_package_from_config,
+        "--policy": blueprint_policy,
+        "--remove-lake-state": _remove_lake_state_listed_on_stdin,
+        "--remove-root-sources": _remove_root_sources_listed_on_stdin,
+    }
+    if len(arguments) == 2 and arguments[0] in reads:
         try:
-            print(read(Path(arguments[1])))
+            print(reads[arguments[0]](Path(arguments[1])))
         except AuditInputError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -804,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
     flags = {
         "--root-package",
         "--policy",
+        "--remove-lake-state",
         "--remove-root-sources",
         "--dependencies",
         "--unpack",
@@ -814,6 +871,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "usage: autoform_audit.py --root-package EVALUATED_CONFIG\n"
             "   or: autoform_audit.py --policy BLUEPRINT_DIR\n"
+            "   or: autoform_audit.py --remove-lake-state LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --remove-root-sources LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --dependencies ROOT_PACKAGE ROOT_BUILD_ARCHIVE LEAN_LIBDIR\n"
             "   or: autoform_audit.py [--unpack DIR] ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"

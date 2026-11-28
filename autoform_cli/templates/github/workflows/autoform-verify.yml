@@ -173,7 +173,8 @@ jobs:
 
       # The build's .ilean files say which declaration each name in the Lean
       # sources means, and Blueprint Pages links the names in each statement's
-      # Lean by them. Last, so only a passing push to main keeps them, and a
+      # Lean by them. Last, so a push to main keeps them once this job passes;
+      # Blueprint Pages takes them only from a run that passed as a whole. A
       # failure here fails nothing: the site then links names as before. They
       # are read from the top-level Lake build, so a Lake project in a
       # subdirectory, or one with another buildDir, needs this path changed.
@@ -186,16 +187,19 @@ jobs:
           path: .lake/build/lib/lean/**/*.ilean
           include-hidden-files: true
 
-  # The audit runs on a fresh runner and deletes the root package's Lean sources
-  # before Lake builds anything, so no root module compiles here. It fetches the
-  # toolchain and the dependencies itself, and takes from the compile job's
-  # archive only the root package's .olean files, which the probe scans and
-  # replays. The Lake configuration decides what Lake builds and runs here, as
-  # in the compile job: a lakefile.lean, and a dependency inside the repository.
+  # The audit runs on a fresh runner. Before Lake runs, it deletes the Lake
+  # state the commit tracks and the root package's Lean sources, so no root
+  # module compiles here. It fetches the toolchain and the dependencies itself,
+  # and takes from the compile job's archive only the root package's .olean
+  # files, which the probe scans and replays. The Lake configuration decides
+  # what Lake builds and runs here, as in the compile job: a lakefile.lean, and
+  # a dependency inside the repository.
   #
   # The job reports as `build`, the check the one-job workflow had, so a ruleset
-  # that requires `build` requires the audit. It runs, and fails, when `compile`
-  # fails, since GitHub counts a skipped required check as passing.
+  # that requires `build` requires the audit. No other job may report as
+  # `build`: this job's check appears only once `compile` ends, and until then
+  # another would meet the requirement alone. The job runs, and fails, when
+  # `compile` fails, since GitHub counts a skipped required check as passing.
   audit:
     name: build
     needs: compile
@@ -243,6 +247,22 @@ jobs:
             'for attempt in 1 2 3; do elan toolchain install "$1" && break; [ "$attempt" = 3 ] && exit 1; sleep 30; done' \
             _ "$(tr -d '\r\n' < lean-toolchain)"
 
+      # This runs before Lake does. Lake reads its configuration cache, package
+      # overrides, dependency checkouts and builds from .lake directories and
+      # the packages directory, and a commit can track files there past
+      # .gitignore, so those files go. With the root package's Lean files gone,
+      # a target that resolves into the root package fails rather than
+      # compiles; the top-level lakefile.lean and the files of a dependency
+      # inside the repository stay. `lake clean` then deletes every package's
+      # build directory, so no .olean committed to one is on the probe's
+      # search path.
+      - name: Remove Lake's state and the root package's sources
+        run: |
+          set -euo pipefail
+          git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json
+          git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json
+          lake clean
+
       # This job reads the root package's name itself rather than trust the
       # compile job's.
       - name: Read the root package's name
@@ -254,17 +274,6 @@ jobs:
           lake translate-config toml "$evaluated_config"
           root_package="$(python3 .github/autoform_audit.py --root-package "$evaluated_config")"
           echo "AUTOFORM_ROOT_PACKAGE=$root_package" >> "$GITHUB_ENV"
-
-      # Before Lake builds anything here: with the root package's Lean files
-      # gone, a target that resolves into the root package fails rather than
-      # compiles, and with its build directory gone, no .olean committed there
-      # is on the probe's search path. The top-level lakefile.lean and the files
-      # of a dependency inside the repository stay.
-      - name: Remove the root package's sources and build
-        run: |
-          set -euo pipefail
-          git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json
-          lake clean "$AUTOFORM_ROOT_PACKAGE"
 
       - name: Receive the build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

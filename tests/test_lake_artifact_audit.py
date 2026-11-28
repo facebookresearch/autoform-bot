@@ -465,6 +465,82 @@ def test_remove_root_sources_refuses_a_manifest_it_cannot_read(
     assert (tmp_path / "Fixture.lean").exists()
 
 
+def test_remove_lake_state_deletes_what_lake_would_read_from_the_commit(
+    helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Lake would read each of these: a cached configuration, package overrides,
+    # a dependency checkout, and builds of a dependency, here also one inside
+    # the repository, and under a packages directory outside `.lake`.
+    lake_state = [
+        ".lake/config/1/lakefile.olean",
+        ".lake/config/1/lakefile.olean.trace",
+        ".lake/package-overrides.json",
+        ".lake/packages/mathlib/.lake/build/bin/printenv",
+        "vendor/Dependency/.lake/build/lib/lean/Dependency.olean",
+        "deps/mathlib/lakefile.lean",
+    ]
+    kept = [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "Fixture.lean",
+        "deps.lean",
+        "docs/.lakefile-notes.md",
+        "vendor/Dependency/Dependency.lean",
+    ]
+    for name in [*lake_state, *kept]:
+        _write(tmp_path / name, "tracked\n")
+    manifest = {"version": "1.1.0", "packagesDir": "./deps/", "packages": []}
+    _write(tmp_path / "lake-manifest.json", json.dumps(manifest))
+    monkeypatch.chdir(tmp_path)
+
+    removed = helper.remove_lake_state([*kept, *lake_state, ".lake/already-gone"], Path("lake-manifest.json"))
+
+    assert removed == len(lake_state)
+    assert not [name for name in lake_state if (tmp_path / name).exists()]
+    assert all((tmp_path / name).is_file() for name in kept)
+    # The default packages directory is under `.lake`; a manifest's directory
+    # outside the repository holds nothing Git tracks.
+    for packages_dir in (None, "../packages", "/tmp/packages"):
+        manifest = {"version": "1.1.0", "packages": []}
+        if packages_dir is not None:
+            manifest["packagesDir"] = packages_dir
+        _write(tmp_path / "lake-manifest.json", json.dumps(manifest))
+        for name in lake_state:
+            _write(tmp_path / name, "tracked\n")
+        assert helper.remove_lake_state(lake_state, Path("lake-manifest.json")) == len(lake_state) - 1
+        assert (tmp_path / "deps/mathlib/lakefile.lean").is_file()
+    # A file at a parent of the packages directory stands for a symbolic link.
+    _write(tmp_path / "lake-manifest.json", json.dumps({"packagesDir": "third_party/packages", "packages": []}))
+    _write(tmp_path / "third_party", "tracked\n")
+    _write(tmp_path / "third_party.md", "tracked\n")
+    assert helper.remove_lake_state(["third_party", "third_party.md"], Path("lake-manifest.json")) == 1
+    assert (tmp_path / "third_party.md").is_file()
+    # Without a manifest only `.lake` directories hold Lake's state.
+    _write(tmp_path / ".lake/package-overrides.json", "tracked\n")
+    assert helper.remove_lake_state([".lake/package-overrides.json", *kept], tmp_path / "missing.json") == 1
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        "[]",
+        '{"packagesDir": 3, "packages": []}',
+        '{"packagesDir": "", "packages": []}',
+        '{"packagesDir": ".", "packages": []}',
+        '{"packagesDir": "deps/..", "packages": []}',
+    ],
+)
+def test_remove_lake_state_refuses_a_packages_directory_it_cannot_read(
+    helper: ModuleType, tmp_path: Path, manifest: str
+) -> None:
+    _write(tmp_path / "lake-manifest.json", manifest)
+    _write(tmp_path / ".lake/package-overrides.json", "tracked\n")
+
+    with pytest.raises(helper.AuditInputError, match="Lake manifest"):
+        helper.remove_lake_state([str(tmp_path / ".lake/package-overrides.json")], tmp_path / "lake-manifest.json")
+    assert (tmp_path / ".lake/package-overrides.json").exists()
+
+
 def test_dependency_trace_cannot_claim_root_ownership(helper: ModuleType, tmp_path: Path) -> None:
     archive = _archive(tmp_path / "root.tgz", _module_members("Dependency", package="Dependency"))
 
@@ -777,17 +853,32 @@ lean_lib «PublicApi» where
     assert fresh.returncode == 0, fresh.stdout + fresh.stderr
     assert _ends_with_the_success_line(fresh.stdout), fresh.stdout
 
-    # On a fresh copy, as the audit job does: delete the root package's Lean
-    # files, then have Lake build what the root package imports, here a
+    # On a fresh copy, as the audit job does: delete the Lake state the commit
+    # tracks, the root package's Lean files and every package's build
+    # directory, then have Lake build what the root package imports, here a
     # dependency with no default target, which `lake build @Dependency` would
     # have replaced with the root package's own default targets.
     audit = tmp_path / "audit"
     shutil.copytree(dependency, audit / "dependency", ignore=shutil.ignore_patterns(".lake"))
     shutil.copytree(project, audit / "lean-project", ignore=shutil.ignore_patterns(".lake", "root.tgz", "probe.lean"))
     checkout = audit / "lean-project"
-    tracked = sorted(path.relative_to(checkout).as_posix() for path in checkout.rglob("*.lean"))
+    # A commit can track package overrides, which Lake follows, and files in a
+    # build directory.
+    manifest = json.loads((checkout / "lake-manifest.json").read_text(encoding="utf-8"))
+    (entry,) = manifest["packages"]
+    overrides = {**manifest, "packages": [{**entry, "dir": "../nowhere"}]}
+    _write(checkout / ".lake/package-overrides.json", json.dumps(overrides))
+    _write(checkout / "custom-output/lib/lean/PublicApi/Entry.olean", "committed\n")
+    tracked = sorted(path.relative_to(checkout).as_posix() for path in checkout.rglob("*") if path.is_file())
+    misled = _run(checkout, "lake", "build", "+Dependency")
+    assert misled.returncode != 0 and "nowhere" in misled.stdout + misled.stderr
     monkeypatch.chdir(checkout)
-    assert helper.remove_root_sources(tracked, Path("lake-manifest.json")) == 3
+    assert helper.remove_lake_state(tracked, Path("lake-manifest.json")) == 1
+    sources = [name for name in tracked if name.endswith(".lean")]
+    assert helper.remove_root_sources(sources, Path("lake-manifest.json")) == 3
+    cleaned = _run(checkout, "lake", "clean")
+    assert cleaned.returncode == 0, cleaned.stdout + cleaned.stderr
+    assert not (checkout / "custom-output").exists()
     library = _run(checkout, "lean", "--print-libdir")
     assert library.returncode == 0, library.stdout + library.stderr
     targets = helper.dependency_targets(archive, "LeanFixture", Path(library.stdout.strip()))
@@ -849,14 +940,20 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     assert not [entry for entry in steps if "actions/cache" in entry.get("uses", "")]
     setups = [entry for entry in steps if "setup-uv" in entry.get("uses", "")]
     assert len(setups) == 2 and all(entry["with"]["enable-cache"] is False for entry in setups)
-    # The root package's Lean files are gone before Lake builds anything; Lake
-    # then builds only the modules the helper names, and nothing compiles or
-    # packs the root package on the audit runner.
+    # The Lake state the commit tracks and the root package's Lean files are
+    # gone before Lake first runs; Lake then builds only the modules the helper
+    # names, and nothing compiles or packs the root package on the audit runner.
     order = names(audit)
-    removal = order.index("Remove the root package's sources and build")
-    assert removal < order.index("Receive the build") < order.index("Fetch the dependencies' builds")
-    assert "--remove-root-sources" in step(audit, "Remove the root package's sources and build")["run"]
-    assert not [entry for entry in audit["steps"][:removal] if "lake build" in entry.get("run", "")]
+    removal = order.index("Remove Lake's state and the root package's sources")
+    assert removal < order.index("Read the root package's name") < order.index("Receive the build")
+    assert order.index("Receive the build") < order.index("Fetch the dependencies' builds")
+    assert step(audit, "Remove Lake's state and the root package's sources")["run"].splitlines() == [
+        "set -euo pipefail",
+        "git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json",
+        "git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json",
+        "lake clean",
+    ]
+    assert not [entry for entry in audit["steps"][:removal] if re.search(r"\blake\b", entry.get("run", ""))]
     runs = "\n".join(entry.get("run", "") for entry in audit["steps"])
     assert 'lake build "${targets[@]}"' in runs and "--dependencies" in runs
     assert "lake build\n" not in runs and "lake check-build" not in runs and "lake pack" not in runs
@@ -1414,6 +1511,16 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     assert removed.returncode == 0, removed.stderr
     assert removed.stdout == b"removed 2 Lean file(s) of the root package\n"
     assert sorted(path.name for path in checkout.rglob("*.lean")) == ["lakefile.lean"]
+    _write(checkout / ".lake/package-overrides.json", "{}\n")
+    cleared = subprocess.run(
+        [sys.executable, helper_path, "--remove-lake-state", "lake-manifest.json"],
+        input=b"lakefile.lean\0.lake/package-overrides.json\0",
+        cwd=checkout,
+        capture_output=True,
+    )
+    assert cleared.returncode == 0, cleared.stderr
+    assert cleared.stdout == b"removed 1 tracked file(s) of Lake's state\n"
+    assert not (checkout / ".lake/package-overrides.json").exists()
 
     for arguments in (
         (),
@@ -1423,6 +1530,7 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
         ("--dependencies", "lake-manifest.json"),
         ("--dependencies", "Fixture", "archive"),
         ("--remove-root-sources",),
+        ("--remove-lake-state", "lake-manifest.json", "extra"),
         ("--unpack", "dir", "--dependencies", "Fixture", "archive", "toolchain"),
         ("--unpack", "dir"),
         ("--unpack", "dir", "--policy", "blueprint"),
@@ -1434,7 +1542,7 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     ):
         usage = run(*arguments)
         assert usage.returncode == 2, arguments
-        assert usage.stderr.count("autoform_audit.py") == 7
+        assert usage.stderr.count("autoform_audit.py") == 8
         assert "--open-statements CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
         assert "--targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
 
