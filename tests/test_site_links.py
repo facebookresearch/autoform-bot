@@ -65,15 +65,37 @@ def test_an_inline_link_is_placed_on_its_destination_with_its_title_and_section(
     ]
 
 
-def test_a_reference_link_is_placed_on_its_definition_s_destination() -> None:
+def test_a_reference_link_stands_where_its_text_starts_and_spans_its_definition_s_destination() -> None:
     text = "## Uses\n\n[full][r], [r][] and [R].\n\n[r]: target.md\n"
 
     links = site_links(text)
 
     assert [(link.href, link.kind, link.section, link.line) for link in links] == [
-        ("target.md", "reference", "Uses", 5)
+        ("target.md", "reference", "Uses", 3)
     ] * 3
     assert {text[slice(*link.span)] for link in links} == {"target.md"}
+
+
+def test_a_link_stands_on_the_line_its_text_starts_on() -> None:
+    # As the loader numbers a link. A link whose text is [] takes its destination's line, and so does an autolink.
+    text = "See [the base\ntheorem][base], [Base\n  theorem](base.md),\n[][base] and [base][], <https://x.org/a>.\n\n[base]: base.md\n"
+
+    assert [(link.kind, link.line) for link in site_links(text)] == [
+        ("reference", 1),
+        ("inline", 2),
+        ("reference", 6),
+        ("reference", 4),
+        ("autolink", 4),
+    ]
+
+
+def test_marks_after_a_bracket_leave_the_table_of_contents_and_labels_as_written() -> None:
+    text = "# T\n\n[TOC]\n\n## See [base]\n\n[ Base ]: base.md\n"
+
+    assert [(link.href, link.kind, link.section, link.line) for link in site_links(text)] == [
+        ("#see-base", None, None, None),
+        ("base.md", "reference", "See base", 5),
+    ]
 
 
 def test_autolinks_are_links_placed_at_their_end() -> None:
@@ -100,7 +122,7 @@ def test_a_linked_image_is_one_link_to_its_outer_destination() -> None:
         # The address is not the text the page holds, so it has no span; the line still comes from its mark.
         pytest.param("[a](a\\_b.md)\n", [("a_b.md", "inline", 1, None)], id="escape"),
         pytest.param(
-            "[a][r]\n\n[r]:\n  next-line.md\n", [("next-line.md", "reference", 4, "next-line.md")], id="next-line"
+            "[a][r]\n\n[r]:\n  next-line.md\n", [("next-line.md", "reference", 1, "next-line.md")], id="next-line"
         ),
     ],
 )
@@ -111,7 +133,7 @@ def test_destination_forms(text: str, expected: list[tuple[str, str | None, int 
 def test_lines_are_the_page_s_own_past_frontmatter_comments_and_crlf() -> None:
     text = "---\ntitle: x\n---\n<!-- a comment\n[hidden](no.md)\nover lines -->\n# T\r\n\r\n[a](a.md)\r\n[b][r]\r\n\r\n[r]:\r\n  r.md\r\n"
 
-    assert _read(text) == [("a.md", "inline", 9, "a.md"), ("r.md", "reference", 13, "r.md")]
+    assert _read(text) == [("a.md", "inline", 9, "a.md"), ("r.md", "reference", 10, "r.md")]
 
 
 @pytest.mark.parametrize(("source", "expected"), LINK_CORPUS)
@@ -137,9 +159,9 @@ def test_a_fence_opened_in_a_quote_or_list_item_shows_code(text: str) -> None:
 @pytest.mark.parametrize(
     ("text", "line"),
     [
-        pytest.param("> [x][r]\n>\n> [r]:\n> next-q.md\n", 4, id="quote-next-line"),
-        pytest.param("- [x][r]\n- [r]: next-q.md\n", 2, id="list-item"),
-        pytest.param("- see [x][r]\n\n- [r]:\n  next-q.md\n", 4, id="list-item-next-line"),
+        pytest.param("> [x][r]\n>\n> [r]:\n> next-q.md\n", 1, id="quote-next-line"),
+        pytest.param("- [x][r]\n- [r]: next-q.md\n", 1, id="list-item"),
+        pytest.param("- see [x][r]\n\n- [r]:\n  next-q.md\n", 1, id="list-item-next-line"),
     ],
 )
 def test_a_definition_in_a_quote_or_list_item_is_read(text: str, line: int) -> None:

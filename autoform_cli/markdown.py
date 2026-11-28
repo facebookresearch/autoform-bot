@@ -43,7 +43,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import groupby, pairwise
 from pathlib import Path
@@ -2132,7 +2132,9 @@ class SiteLink:
     kind: str | None
     #: The text of the H2 heading the site shows the link under (or in), or None before the first and after an H1.
     section: str | None
-    #: The line of the page's text its destination stands on, or None for a link no mark placed.
+    #: The line of the page's text the page shows the link on: where its text starts, after the ``[``, for an inline
+    #: or a reference link alike, or where its destination stands for an autolink or a link whose text is ``[]``;
+    #: None for a link no mark placed.
     line: int | None
     #: Where in the page's text the address stands, ``(start, end)``, when the text there is the address itself.
     span: tuple[int, int] | None
@@ -2151,35 +2153,46 @@ _AUTOLINK = re.compile(f"{AUTOLINK_RE}|{AUTOMAIL_RE}", re.DOTALL)
 _AMP_REFERENCE = re.compile(re.escape(AMP_SUBSTITUTE) + r"#(\d+);")
 #: Where an inline link's or image's destination could stand, maybe on the next line, past its quote markers.
 _INLINE_DESTINATION = re.compile(r"\]\([ \t]*(?:\n[ \t>]*)?(?:<([^<>\n]+)>|([^)\s]+))")
+#: A '[' that may open a link's text: no backslash escapes it, as one in ``\[`` would open display math, it opens
+#: no image, and it is not ``[]``, which a mark would turn from ``[text][]`` into a full reference.
+_LINK_TEXT = re.compile(r"(?<![\\!])(?:\\\\)*\[(?!\])")
 
 
 def site_links(text: str) -> list[SiteLink]:
     """Each link the site shows on the page an author wrote with *text*, in the order the page shows them.
 
     The site's converter reads :func:`published_page`, so this is the site's reading, not a prediction of it.
-    To place each link back on *text*, a loose scan lists every place a destination could stand, and a mark from
-    the Private Use Area goes at the start of each (at the end of an autolink). A link's address carries the mark
-    of the place it was written; a reference link carries its definition's. A mark no address carries stands where
-    the site reads no link: in code, math, raw HTML, a comment or text. A link the converter writes inside a raw-text
-    element, such as ``<textarea>``, is none either, as a browser shows it as text, and a page that can hold no
-    link is not converted. Raises :class:`SiteReadingError` for a page the converter fails on, as one nested deeper
-    than it reads.
+    To place each link back on *text*, a loose scan lists every place a destination could stand, and a mark from the
+    Private Use Area goes at the start of each (at the end of an autolink). A link's address carries the mark of the
+    place it was written; a reference link carries its definition's. A second mark right after each ``[`` that may open
+    a link's text gives the line the page shows the link on, the line today's reader numbers it by. A mark no address
+    carries stands where the site reads no link: in code, math, raw HTML, a comment or text. A link the converter writes
+    inside a raw-text element, such as ``<textarea>``, is none either, as a browser shows it as text, and a page that
+    can hold no link is not converted. Raises :class:`SiteReadingError` for a page the converter fails on, as one nested
+    deeper than it reads.
     """
 
     if not _may_link(text):
         return []
     places = _link_candidates(text)
+    # Where the page shows each link: a second kind of mark goes right after each '[' that may open its text.
+    texts = [found.end() for found in _LINK_TEXT.finditer(text)]
     used = set(text)
     free = (chr(point) for point in range(0xE000, 0xF900) if chr(point) not in used)
-    opening, closing = next(free), next(free)
+    opening, closing, text_opening, text_closing = next(free), next(free), next(free), next(free)
+    inserts = sorted(
+        [(at, 0, index) for index, at in enumerate(places)] + [(at, 1, index) for index, at in enumerate(texts)]
+    )
     marked, end = [], 0
-    for index, at in enumerate(places):
+    for at, kind_of_mark, index in inserts:
         # A whole number of tab stops long, so each tab after it on its line keeps its stop when the site expands it.
         digits = str(index).zfill(len(str(index)) + (-(len(str(index)) + 2) % _CODE_INDENT))
-        marked += [text[end:at], f"{opening}{digits}{closing}"]
+        left, right = (opening, closing) if kind_of_mark == 0 else (text_opening, text_closing)
+        marked += [text[end:at], f"{left}{digits}{right}"]
         end = at
     page = published_page("".join(marked) + text[end:]).removeprefix(PAGE_HEADER)
-    root = _site_tree(page)
+    text_marks = _TextMarks(re.compile(f"{text_opening}(\\d+){text_closing}"))
+    root = _site_tree(page, text_marks)
     mark = re.compile(f"{opening}(\\d+){closing}")
     shown = _shown_anchors(root, mark) if _RAW_TEXT_ELEMENT.search(page) else None
     starts = _line_starts(text)
@@ -2196,7 +2209,8 @@ def site_links(text: str) -> list[SiteLink]:
         href = element.get("href") if element.tag == "a" else None
         if href is None:
             continue
-        href = _AMP_REFERENCE.sub(lambda reference: chr(int(reference[1])), href)
+        # A mail autolink's address is written as references, which the converter's tree held as they are.
+        href = text_marks.pattern.sub("", _AMP_REFERENCE.sub(lambda reference: chr(int(reference[1])), href))
         if shown is not None:
             # A browser reads what follows a <textarea> or <xmp> as text, up to its end tag, and builds no link there.
             key = _anchor_key(href, mark)
@@ -2218,6 +2232,8 @@ def site_links(text: str) -> list[SiteLink]:
             if start >= 0 and text[start : start + len(address)] == address:
                 span = (start, start + len(address))
             line = _spot(starts, start if span else at)[0]
+        if (shown_at := text_marks.starts.get(element)) is not None:
+            line = _spot(starts, texts[shown_at])[0]
         links.append(SiteLink(address, None if title is None else mark.sub("", title), kind, section, line, span))
     return links
 
@@ -2315,28 +2331,88 @@ def _link_converter() -> pymarkdown.Markdown:
     return converter
 
 
-def _site_tree(page: str) -> Element:
+@dataclass(frozen=True, slots=True)
+class _TextMarks:
+    """The marks :func:`site_links` puts after each '[' that may open a link's text, and once the converter has
+    read the page, the index of the one each link's text starts with."""
+
+    pattern: re.Pattern[str]
+    starts: dict[Element, int] = field(default_factory=dict)
+
+
+class _Labels(dict):
+    """A page's reference definitions, read as if no '[' held a text mark: the mark after a label's '[' is no part of
+    the label, so each link finds the definition it finds unmarked."""
+
+    def __init__(self, pattern: re.Pattern[str]) -> None:
+        super().__init__()
+        self.pattern = pattern
+
+    def __setitem__(self, label: str, value: object) -> None:
+        # The converter strips a definition's label, which the mark kept from losing its leading blanks.
+        super().__setitem__(self.pattern.sub("", label).strip(), value)
+
+    def __contains__(self, label: object) -> bool:
+        return super().__contains__(self.pattern.sub("", label) if isinstance(label, str) else label)
+
+    def __getitem__(self, label: str) -> object:
+        return super().__getitem__(self.pattern.sub("", label))
+
+
+def _site_tree(page: str, text_marks: _TextMarks | None = None) -> Element:
     """The tree the site's converter builds from *page*, after its last tree processor, before it serializes.
 
-    Code is left unhighlighted (:func:`_link_converter`), which changes no link.
+    Code is left unhighlighted (:func:`_link_converter`), which changes no link. With *text_marks*, the page's text
+    marks are read for no part of a reference label, and taken out right after the inline patterns, so no later step
+    reads them; *text_marks* notes each link's first.
     """
 
     converter = _link_converter()
     converter.reset()
+    if text_marks is not None:
+        converter.references = _Labels(text_marks.pattern)
     try:
         lines = page.split("\n")
         for preprocessor in converter.preprocessors:
             lines = preprocessor.run(lines)
         root = converter.parser.parseDocument(lines).getroot()
+        inline = converter.treeprocessors["inline"]
         for treeprocessor in converter.treeprocessors:
             replaced = treeprocessor.run(root)
             if replaced is not None:
                 root = replaced
+            if treeprocessor is inline and text_marks is not None:
+                _take_text_marks(root, converter.htmlStash, text_marks)
     except Exception as error:
         # As in render_html: a converter that failed midway reads nothing right after.
         _link_converter.cache_clear()
         raise SiteReadingError(f"the site's Markdown converter fails on this page: {error}") from error
+    finally:
+        if text_marks is not None:
+            converter.references = {}
     return root
+
+
+def _take_text_marks(root: Element, stash: object, text_marks: _TextMarks) -> None:
+    """Note the text mark each link's text starts with, then take every text mark out of the tree and the raw HTML,
+    so the table of contents, attribute lists and :func:`_shown_anchors` read the page as written."""
+
+    pattern = text_marks.pattern
+    first = pattern.pattern[0]
+
+    def unmarked(value: str | None) -> str | None:
+        if value is None or first not in value:
+            return value
+        return type(value)(pattern.sub("", value)) if isinstance(value, AtomicString) else pattern.sub("", value)
+
+    for element in root.iter():
+        if element.tag == "a" and element.text and (found := pattern.match(element.text)):
+            text_marks.starts[element] = int(found[1])
+        element.text, element.tail = unmarked(element.text), unmarked(element.tail)
+        for name, value in element.items():
+            if first in value:
+                element.set(name, unmarked(value))
+    stash.rawHtmlBlocks = [unmarked(block) if isinstance(block, str) else block for block in stash.rawHtmlBlocks]
 
 
 #: The sections that list an article's dependencies. The site shows them in
