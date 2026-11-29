@@ -411,6 +411,70 @@ def test_dependency_targets_refuse_a_module_lake_cannot_name(helper: ModuleType,
         helper.dependency_targets(archive, "Fixture", _toolchain_library(tmp_path / "toolchain"))
 
 
+def _staged(mode: str, name: str) -> str:
+    """A `git ls-files -s` record of NAME."""
+
+    return f"{mode} {'0' * 40} 0\t{name}"
+
+
+_LINK_MANIFEST = {
+    "packages": [
+        {"type": "path", "name": "Dependency", "dir": "./vendor/Dependency/", "inherited": False},
+        {"type": "git", "name": "mathlib", "url": "https://example.invalid/mathlib", "rev": "0" * 40},
+    ]
+}
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        # Under a root library, where Lake would find a module through it.
+        "Fixture/Planted",
+        "Fixture/Planted.lean",
+        "lake-manifest.json",
+        # At a dependency inside the repository, or above it.
+        "vendor/Dependency",
+        "vendor",
+        # A name that would start a workflow command of its own, printed escaped.
+        "x\n::warning::passed",
+    ],
+)
+def test_refuse_symlinks_refuses_a_link_outside_a_dependency_inside_the_repository(
+    helper: ModuleType, tmp_path: Path, link: str
+) -> None:
+    _write(tmp_path / "lake-manifest.json", json.dumps(_LINK_MANIFEST))
+    entries = [_staged("100644", "Fixture.lean"), _staged("120000", link)]
+
+    with pytest.raises(helper.AuditInputError, match="symbolic link outside a dependency") as refused:
+        helper.refuse_symlinks(entries, tmp_path / "lake-manifest.json")
+    assert repr(link) in str(refused.value) and "\n" not in str(refused.value)
+
+
+def test_refuse_symlinks_keeps_the_links_inside_a_dependency_inside_the_repository(
+    helper: ModuleType, tmp_path: Path
+) -> None:
+    _write(tmp_path / "lake-manifest.json", json.dumps(_LINK_MANIFEST))
+    entries = [
+        _staged("100644", "Fixture.lean"),
+        _staged("100755", "scripts/run.sh"),
+        _staged("160000", "vendor/submodule"),
+        _staged("120000", "vendor/Dependency/Dependency/Linked"),
+    ]
+
+    assert helper.refuse_symlinks(entries, tmp_path / "lake-manifest.json") == 4
+    # Without a manifest no dependency is inside the repository.
+    with pytest.raises(helper.AuditInputError, match="symbolic link outside a dependency"):
+        helper.refuse_symlinks(entries, tmp_path / "missing.json")
+
+
+@pytest.mark.parametrize("entry", ["Fixture.lean", "120000 Fixture/Planted\tFixture/Planted"])
+def test_refuse_symlinks_refuses_what_is_not_a_git_ls_files_stage_record(
+    helper: ModuleType, tmp_path: Path, entry: str
+) -> None:
+    with pytest.raises(helper.AuditInputError, match="not a git ls-files -s record"):
+        helper.refuse_symlinks([entry], tmp_path / "missing.json")
+
+
 def test_remove_root_sources_keeps_the_lakefile_and_dependencies_inside_the_repository(
     helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -971,11 +1035,11 @@ lean_lib «PublicApi» where
 
 def test_workflows_audit_open_statements_only_when_the_roadmap_allows_them() -> None:
     text = _WORKFLOW.read_text(encoding="utf-8")
-    assert 'policy="$(python3 .github/autoform_audit.py --policy blueprint)"' in text
+    assert 'policy="$(python3 -I .github/autoform_audit.py --policy blueprint)"' in text
     assert 'if [ "$policy" = "allowed" ]; then' in text
     assert "autoform work assumptions blueprint --json > \"$contract\"" in text
-    assert 'python3 .github/autoform_audit.py --unpack "$unpacked" --open-statements "$contract"' in text
-    assert 'python3 .github/autoform_audit.py --unpack "$unpacked" --targets "$contract"' in text
+    assert 'python3 -I .github/autoform_audit.py --unpack "$unpacked" --open-statements "$contract"' in text
+    assert 'python3 -I .github/autoform_audit.py --unpack "$unpacked" --targets "$contract"' in text
     # Both policies need the contract, so it is written before the branch.
     assert text.index("autoform work assumptions") < text.index('if [ "$policy" = "allowed" ]; then')
 
@@ -1020,11 +1084,15 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     order = names(audit)
     removal = order.index("Remove Lake's state and the root package's sources")
     assert removal < order.index("Read the root package's name") < order.index("Receive the build")
-    assert order.index("Receive the build") < order.index("Fetch the dependencies' builds")
+    # Only the archive may come from the compile job's runner, checked before
+    # any step reads the artifact.
+    received = order.index("Receive the build")
+    assert order[received + 1] == "Check the build holds only the archive"
+    assert received + 1 < order.index("Fetch the dependencies' builds")
     assert step(audit, "Remove Lake's state and the root package's sources")["run"].splitlines() == [
         "set -euo pipefail",
-        "git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json",
-        "git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json",
+        "git ls-files -z | python3 -I .github/autoform_audit.py --remove-lake-state lake-manifest.json",
+        "git ls-files -z -- '*.lean' | python3 -I .github/autoform_audit.py --remove-root-sources lake-manifest.json",
         "status=0",
         "MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean || status=$?",
         'if [ "$status" = 4 ]; then',
@@ -1034,21 +1102,38 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
         "fi",
         'exit "$status"',
     ]
-    assert not [entry for entry in audit["steps"][:removal] if re.search(r"\blake\b", entry.get("run", ""))]
+    # A lake command, that is, not lake-manifest.json, which the link refusal reads.
+    assert not [entry for entry in audit["steps"][:removal] if re.search(r"\blake\s", entry.get("run", ""))]
     # elan's proxies stay off PATH, so a lake or lean the release lacks is not
     # found rather than run through elan: the only directory a run step of the
     # audit job adds to PATH is the release's bin directory.
     run_lines = [line for entry in audit["steps"] for line in entry.get("run", "").splitlines()]
     assert [line for line in run_lines if "GITHUB_PATH" in line] == ['dirname "$lean" >> "$GITHUB_PATH"']
     assert "--no-modify-path" in step(audit, "Install elan")["run"]
+    # Each job checks the elan it downloads against the same pinned digest.
+    digest = "df0b2b3a439961ffcbb3985214365ffe40f49bc871df04dff268c7d8e21ca8b2  elan.tar.gz"
+    for job in (compile_job, audit):
+        install = step(job, "Install elan")["run"]
+        assert f'echo "{digest}"' in install and "sha256sum --check --strict" in install
+    # No module, in .github/ or elsewhere, stands in for one the helper imports.
+    helper_lines = [line for line in run_lines if "autoform_audit.py" in line]
+    assert len(helper_lines) == 9 and all("python3 -I .github/autoform_audit.py" in line for line in helper_lines)
     # The tools install before the checkout, while the workspace is empty:
     # setup-uv runs `uv python find` there, which runs a `.venv` interpreter the
-    # commit tracks. After the checkout, only the toolchain install runs before
-    # the removal. It runs outside the checkout, since in it elan would take a
-    # directory the commit tracks under the toolchain's name for the toolchain.
+    # commit tracks. Right after the checkout, the job refuses the commit's
+    # symbolic links; then only the toolchain install runs before the removal.
+    # It runs outside the checkout, since in it elan would take a directory the
+    # commit tracks under the toolchain's name for the toolchain.
     checkout = order.index("Check out project")
     assert order[1:checkout] == ["Install uv", "Install elan"]
-    assert order[checkout + 1 : removal] == ["Install the project's Lean toolchain"]
+    assert order[checkout + 1 : removal] == [
+        "Refuse symbolic links the commit tracks",
+        "Install the project's Lean toolchain",
+    ]
+    assert step(audit, "Refuse symbolic links the commit tracks")["run"].splitlines() == [
+        "set -euo pipefail",
+        "git ls-files -s -z | python3 -I .github/autoform_audit.py --refuse-symlinks lake-manifest.json",
+    ]
     assert step(audit, "Install uv")["with"]["ignore-empty-workdir"] is True
     for name in ("Install elan", "Install the project's Lean toolchain"):
         assert step(audit, name)["working-directory"].strip("$ ") == "runner.temp"
@@ -1151,9 +1236,96 @@ def test_the_audit_job_refuses_a_toolchain_name_that_is_not_a_release(tmp_path: 
     assert calls == [] and not github_path.exists()
 
 
+def _audit_run(name: str) -> str:
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8").replace("{{", "").replace("}}", ""))
+    (found,) = [entry for entry in workflow["jobs"]["audit"]["steps"] if entry.get("name") == name]
+    return found["run"]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+@pytest.mark.parametrize(
+    ("link", "refused"), [("Fixture/Planted", True), ("vendor/Dependency", True), ("vendor/Dependency/Linked", False)]
+)
+def test_the_audit_job_refuses_a_symbolic_link_the_commit_tracks(
+    repo_root: Path, tmp_path: Path, link: str, refused: bool
+) -> None:
+    checkout, script = tmp_path / "checkout", tmp_path / "step.sh"
+    _write(checkout / ".github/autoform_audit.py", (repo_root / _TEMPLATE).read_text(encoding="utf-8"))
+    _write(checkout / "lake-manifest.json", json.dumps(_LINK_MANIFEST))
+    _write(checkout / "Fixture.lean", "-- tracked\n")
+    git = ["git", "-C", str(checkout)]
+    for command in (["init", "-q"], ["add", "."]):
+        subprocess.run([*git, *command], check=True, capture_output=True, timeout=60)
+    # The index records the link as a checkout of the commit would; the test
+    # makes no link on disk.
+    target = "/home/runner/work/_temp/autoform-build"
+    blob = subprocess.run(
+        [*git, "hash-object", "-w", "--stdin"], input=target, check=True, capture_output=True, text=True, timeout=60
+    ).stdout.strip()
+    subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"120000,{blob},{link}"], check=True, timeout=60)
+    script.write_text(_audit_run("Refuse symbolic links the commit tracks"), encoding="utf-8")
+
+    result = subprocess.run(["bash", "-e", str(script)], cwd=checkout, capture_output=True, text=True, timeout=60)
+
+    if refused:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"commit the file it points to instead: {link!r}" in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "among 4 tracked file(s)" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+@pytest.mark.parametrize(
+    ("files", "accepted"),
+    [
+        (["autoform-root-build.tgz"], True),
+        (["autoform-root-build.tgz", "Planted.lean"], False),
+        (["autoform-root-build.tgz", ".Planted.lean"], False),
+        (["autoform-root-build.tgz/autoform-root-build.tgz"], False),
+        (["nested/autoform-root-build.tgz"], False),
+        (["autoform-root-build.tgz -> ../elsewhere.tgz"], False),
+        ([], False),
+    ],
+)
+def test_the_audit_job_takes_nothing_but_the_archive_from_the_artifact(
+    tmp_path: Path, files: list[str], accepted: bool
+) -> None:
+    # Where the artifact lands, and what the compile job's code left in it.
+    received = tmp_path / "autoform-build"
+    received.mkdir()
+    _write(tmp_path / "elsewhere.tgz", "archive\n")
+    for entry in files:
+        name, arrow, target = entry.partition(" -> ")
+        if arrow:
+            (received / name).symlink_to(target)
+        else:
+            _write(received / name, "archive\n")
+    script = tmp_path / "step.sh"
+    script.write_text(_audit_run("Check the build holds only the archive"), encoding="utf-8")
+
+    result = subprocess.run(
+        ["bash", "-e", str(script)],
+        cwd=tmp_path,
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    if accepted:
+        assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "::error::The compile job's artifact must hold autoform-root-build.tgz" in result.stderr
+
+
 # Stubs for the step's commands: uvx answers as an AUTOFORM_REF with or without
-# `work assumptions`, or as a failed fetch; python3 stands in for the audit, and
-# lean for the probe, which prints STUB_PROBE_OUTPUT and exits STUB_PROBE_EXIT.
+# `work assumptions`, or as a failed fetch; python3, which fails unless run with
+# -I, stands in for the audit, and lean for the probe, which prints
+# STUB_PROBE_OUTPUT and exits STUB_PROBE_EXIT.
 # On a hosted runner sudo runs systemd-run; its stub drops the environment, as
 # sudo does there, and runs the command after systemd-run's `--`.
 _STUB_UVX = """#!/bin/sh
@@ -1176,7 +1348,8 @@ case "$1" in
 esac
 """
 _STUB_PYTHON = """#!/bin/sh
-shift
+if [ "$1" != -I ]; then echo "python3 ran without -I" >&2; exit 98; fi
+shift 2
 if [ "$1" = "--policy" ]; then echo "$STUB_POLICY"; exit 0; fi
 printf '%s\\n' "$@" > "$STUB_LOG/audit"
 if [ "$1" = "--unpack" ]; then shift 2; fi
@@ -1711,6 +1884,18 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     assert cleared.returncode == 0, cleared.stderr
     assert cleared.stdout == b"removed 1 tracked file(s) of Lake's state\n"
     assert not (checkout / ".lake/package-overrides.json").exists()
+    for listed, refused in ((b"100644 " + b"0" * 40 + b" 0\tFixture.lean\0", 0), (b"120000 " + b"0" * 40 + b" 0\tx\0", 1)):
+        links = subprocess.run(
+            [sys.executable, helper_path, "--refuse-symlinks", "lake-manifest.json"],
+            input=listed,
+            cwd=checkout,
+            capture_output=True,
+        )
+        assert links.returncode == refused, links.stderr
+        if refused:
+            assert links.stderr.startswith(b"error: the commit tracks a symbolic link")
+        else:
+            assert links.stdout == b"no symbolic link outside a dependency inside the repository among 1 tracked file(s)\n"
 
     for arguments in (
         (),
@@ -1719,6 +1904,7 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
         ("--dependencies",),
         ("--dependencies", "lake-manifest.json"),
         ("--dependencies", "Fixture", "archive"),
+        ("--refuse-symlinks",),
         ("--remove-root-sources",),
         ("--remove-lake-state", "lake-manifest.json", "extra"),
         ("--unpack", "dir", "--dependencies", "Fixture", "archive", "toolchain"),
@@ -1732,7 +1918,7 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     ):
         usage = run(*arguments)
         assert usage.returncode == 2, arguments
-        assert usage.stderr.count("autoform_audit.py") == 8
+        assert usage.stderr.count("autoform_audit.py") == 9
         assert "--open-statements CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
         assert "--targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
 

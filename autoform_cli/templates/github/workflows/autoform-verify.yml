@@ -187,13 +187,16 @@ jobs:
           path: .lake/build/lib/lean/**/*.ilean
           include-hidden-files: true
 
-  # The audit runs on a fresh runner. Before Lake runs, it deletes the Lake
-  # state the commit tracks and the root package's Lean sources, so no root
-  # module compiles here. It fetches the toolchain and the dependencies itself,
-  # and takes from the compile job's archive only the root package's .olean
-  # files, which the probe scans and replays. The Lake configuration decides
-  # what Lake builds and runs here, as in the compile job: a lakefile.lean, and
-  # a dependency inside the repository.
+  # The audit runs on a fresh runner. Before Lake runs, it refuses a symbolic
+  # link the commit tracks outside a dependency inside the repository, and
+  # deletes the Lake state the commit tracks and the root package's Lean
+  # sources, so no root module compiles here. It fetches the toolchain and the
+  # dependencies itself. The compile job ran the commit's code, which decides
+  # every file of its artifact; this job takes only the archive from it, and
+  # from the archive only the root package's .olean files, which the probe
+  # scans and replays. The Lake configuration decides what Lake builds and
+  # runs here, as in the compile job: a lakefile.lean, and a dependency inside
+  # the repository.
   #
   # The job reports as `build`, the check the one-job workflow had, so a ruleset
   # that requires `build` requires the audit. No other job may report as
@@ -244,6 +247,17 @@ jobs:
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Lake follows a link to a module's source wherever it points, and finds
+      # a module named under a root library through a directory link in it, so
+      # a link to a file the commit does not hold, such as one the compile job
+      # left in its artifact, would compile as a root module here. A dependency
+      # inside the repository keeps the links inside it, since it builds here
+      # in any case.
+      - name: Refuse symbolic links the commit tracks
+        run: |
+          set -euo pipefail
+          git ls-files -s -z | python3 -I .github/autoform_audit.py --refuse-symlinks lake-manifest.json
+
       # elan takes a toolchain name for a path first, so a directory the commit
       # tracks under the name in lean-toolchain, holding bin/lean, would be the
       # toolchain every lake and lean call ran. This step runs outside the
@@ -293,8 +307,8 @@ jobs:
       - name: Remove Lake's state and the root package's sources
         run: |
           set -euo pipefail
-          git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json
-          git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json
+          git ls-files -z | python3 -I .github/autoform_audit.py --remove-lake-state lake-manifest.json
+          git ls-files -z -- '*.lean' | python3 -I .github/autoform_audit.py --remove-root-sources lake-manifest.json
           status=0
           MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean || status=$?
           if [ "$status" = 4 ]; then
@@ -311,7 +325,7 @@ jobs:
           trap 'rm -f "$evaluated_config"' EXIT
           rm -f "$evaluated_config"
           lake translate-config toml "$evaluated_config"
-          root_package="$(python3 .github/autoform_audit.py --root-package "$evaluated_config")"
+          root_package="$(python3 -I .github/autoform_audit.py --root-package "$evaluated_config")"
           echo "AUTOFORM_ROOT_PACKAGE=$root_package" >> "$GITHUB_ENV"
 
       - name: Receive the build
@@ -319,6 +333,21 @@ jobs:
         with:
           name: autoform-root-build
           path: ${{ runner.temp }}/autoform-build
+
+      # The compile job ran the commit's code, so its artifact holds whatever
+      # that code left there. Only the archive may be there, so no other file
+      # from that runner reaches this one.
+      - name: Check the build holds only the archive
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          archive="$RUNNER_TEMP/autoform-build/autoform-root-build.tgz"
+          received=("$RUNNER_TEMP/autoform-build"/*)
+          if [ "${#received[@]}" != 1 ] || [ "${received[0]}" != "$archive" ] \
+            || [ -L "$archive" ] || [ ! -f "$archive" ]; then
+            echo "::error::The compile job's artifact must hold autoform-root-build.tgz, a regular file, and nothing else." >&2
+            exit 1
+          fi
 
       # Swap is a margin for memory peaks, and never fails the job. It needs 36 GB
       # free: 16 for the file and 20 left for the build. A self-hosted runner
@@ -348,7 +377,7 @@ jobs:
           set -euo pipefail
           lake exe cache get || echo "no Mathlib cache available; Lake builds what the root package imports"
           lean_libdir="$(lean --print-libdir)"
-          listed="$(python3 .github/autoform_audit.py --dependencies "$AUTOFORM_ROOT_PACKAGE" \
+          listed="$(python3 -I .github/autoform_audit.py --dependencies "$AUTOFORM_ROOT_PACKAGE" \
             "$RUNNER_TEMP/autoform-build/autoform-root-build.tgz" "$lean_libdir")"
           read -r -a targets <<< "$listed"
           if [ "${#targets[@]}" -gt 0 ]; then
@@ -369,7 +398,7 @@ jobs:
           # is still sorry). Only then does the audit accept sorry, and only in
           # the statements the Markdown declares open. Under either policy every
           # article's lean: name must be a declaration the build compiled.
-          policy="$(python3 .github/autoform_audit.py --policy blueprint)"
+          policy="$(python3 -I .github/autoform_audit.py --policy blueprint)"
           autoform="git+${AUTOFORM_SOURCE}@${AUTOFORM_REF}"
           old_ref=""
           if uvx --from "$autoform" autoform work assumptions --help > /dev/null 2> "$errors"; then
@@ -387,13 +416,13 @@ jobs:
           # .olean files under $unpacked, each at its module's path, which the
           # probe then loads.
           if [ "$policy" = "allowed" ]; then
-            python3 .github/autoform_audit.py --unpack "$unpacked" --open-statements "$contract" \
+            python3 -I .github/autoform_audit.py --unpack "$unpacked" --open-statements "$contract" \
               "$AUTOFORM_ROOT_PACKAGE" "$archive" "$probe"
           elif [ -z "$old_ref" ]; then
-            python3 .github/autoform_audit.py --unpack "$unpacked" --targets "$contract" \
+            python3 -I .github/autoform_audit.py --unpack "$unpacked" --targets "$contract" \
               "$AUTOFORM_ROOT_PACKAGE" "$archive" "$probe"
           else
-            python3 .github/autoform_audit.py --unpack "$unpacked" \
+            python3 -I .github/autoform_audit.py --unpack "$unpacked" \
               "$AUTOFORM_ROOT_PACKAGE" "$archive" "$probe"
           fi
           # Plain lean, so the probe's own imports are the toolchain's. The probe

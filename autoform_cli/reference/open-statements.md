@@ -42,7 +42,7 @@ and never as one case of a recursive proof, since Lean-generated auxiliaries
 count as helpers. `lake build --wfail` and `warningAsError` cannot be combined
 with open statements; the generated workflow runs plain `lake build`.
 
-The generated `autoform-verify.yml` reads the policy with `python3
+The generated `autoform-verify.yml` reads the policy with `python3 -I
 .github/autoform_audit.py --policy blueprint`, which prints `allowed` or
 `forbidden` (`forbidden` when `roadmap/README.md` or the key is absent) and
 exits 1 with `error: ...` on malformed frontmatter. Under either policy it
@@ -128,23 +128,23 @@ The audits' errors, each naming what to change:
 - `AUTOFORM_AUDIT_LEAN_PATH is not set; ...` or `LEAN_PATH is set, ...`: run
   the probe as the local reproduction below does.
 
-The audit runs in the `audit` job, on a fresh runner, after the `compile` job.
-It reports as `build`, so a ruleset that requires `build` requires the audit,
-which fails if `compile` does; no other job may report as `build` (rename the
-one in Lake's `lean_action_ci.yml`), since the audit's check appears only once
-`compile` ends. Before Lake runs, the job deletes what the commit tracks under
-`.lake` directories and the packages directory `lake-manifest.json` names, and
-the Lean files except the top-level `lakefile.lean` and those of a dependency
-inside the repository, so no root module compiles there. It installs the release
-`lean-toolchain` names, runs it without elan, and builds the dependencies
-itself. Build-time IO thus cannot change the audit's inputs: its helper and
-probe, the toolchain, the dependencies' `.olean` files, and the blueprint. From
-`compile` it takes only the root package's `.olean` files, which the probe scans
-and replays; Lean does not check the structure of an `.olean` it loads, so
-crafted bytes there stay outside the guarantee. The statement-review check still
-runs in `compile`. The audit trusts the dependencies, the workflow as committed,
-the Lake configuration and manifest, which decide what Lake builds and runs,
-GitHub's runners and artifacts, and the release `lean-toolchain` names.
+The `audit` job runs the audit on a fresh runner, after `compile`. It reports as
+`build`, so a ruleset requiring `build` requires the audit, which fails if
+`compile` does; no other job may report as `build` (rename the one in Lake's
+`lean_action_ci.yml`), as the audit's check appears only once `compile` ends.
+Before Lake runs, the job refuses the commit's symbolic links outside a
+dependency inside the repository, and deletes its files under `.lake` and the
+packages directory and its Lean files but the top-level `lakefile.lean` and such
+a dependency's, so no root module compiles there. From `compile` it takes only
+the archive, and from that the root package's `.olean` files, which the probe
+scans and replays. Root-package build-time IO thus cannot change the audit's
+inputs: its helper and probe, the toolchain, the dependencies' `.olean` files,
+and the blueprint. Lean does not check an `.olean`'s structure, so crafted bytes
+stay outside the guarantee; statement reviews are checked in `compile`. The
+audit trusts the dependencies, Mathlib's cache, the workflow as committed, the
+Lake configuration and manifest, which decide what runs there (a `lakefile.lean`
+and a dependency inside the repository do), GitHub's runners and artifacts, and
+the release `lean-toolchain` names, a fork's on GitHub included.
 
 `autoform init` writes `.github/CODEOWNERS.autoform.example`; its comments say
 how to activate owner rules for the policy and `.github/`. Owner rules put

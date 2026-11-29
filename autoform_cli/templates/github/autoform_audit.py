@@ -2,13 +2,15 @@
 """Build a kernel-trust probe from the root package's packed ILean artifacts.
 
 The verify workflow's audit job runs this on a runner that never built the
-project. ``--remove-lake-state`` and ``--remove-root-sources`` first delete
-from the checkout the Lake state the commit tracks and the root package's Lean
-files, so Lake reads no state the commit supplies and no root module can
-compile there; ``--dependencies`` names the modules outside the root package
-that it imports, for Lake to build there; and ``--unpack DIR`` writes each root
-module's ``.olean`` files from the compile job's archive under ``DIR``, at the
-module's own path, and nothing else from it.
+project. ``--refuse-symlinks`` first refuses a symbolic link the commit tracks
+outside a dependency inside the repository; ``--remove-lake-state`` and
+``--remove-root-sources`` delete from the checkout the Lake state the commit
+tracks and the root package's Lean files, so Lake reads no state the commit
+supplies and no root module can compile there; ``--dependencies`` names the
+modules outside the root package that it imports, for Lake to build there; and
+``--unpack DIR`` writes each root module's ``.olean`` files from the compile
+job's archive under ``DIR``, at the module's own path, and nothing else from
+it.
 
 The CI audit's user-facing contract, its status lines and its error messages
 are in Autoform's open-statements reference. What follows is how the probe this
@@ -334,8 +336,9 @@ def dependency_targets(archive: Path, root_package: str, lean_libdir: Path) -> t
     root modules themselves and the toolchain's own, whose first component is
     an entry of *lean_libdir*. Lake builds each from its own package, a module
     Mathlib's cache leaves out or no package builds by default included. The
-    audit job deletes the root package's Lean files first, so a name here that
-    resolves into the root package fails to build instead of compiling there.
+    audit job refuses the commit's symbolic links and deletes the root
+    package's Lean files first, so a name here that resolves into the root
+    package fails to build instead of compiling there.
     """
 
     checked = _check_archive(archive, root_package)
@@ -351,6 +354,36 @@ def dependency_targets(archive: Path, root_package: str, lean_libdir: Path) -> t
             raise AuditInputError(f"imported module {name!r} cannot be named as a Lake target: {display_path}")
         targets.add("+" + ".".join(parts))
     return tuple(sorted(targets))
+
+
+def refuse_symlinks(entries: Iterable[str], manifest: Path) -> int:
+    """Refuse a symbolic link the commit tracks outside a dependency inside the repository.
+
+    *entries* are the checkout's ``git ls-files -s`` records. Lake follows a
+    link to a module's source wherever it points, and finds a module named
+    under a root library through any directory link in that library, so a link
+    to a file the commit does not hold, such as one the compile job left in its
+    artifact, would compile as a root module on the audit runner. A dependency
+    that *manifest*, the root package's ``lake-manifest.json``, places inside
+    the repository keeps the links inside it, since Lake builds that
+    dependency there in any case; a link at its directory, or above it, is
+    refused. Returns how many entries it read.
+    """
+
+    kept = _path_dependencies(manifest)
+    count = 0
+    for entry in entries:
+        fields, tab, name = entry.partition("\t")
+        if not tab or len(fields.split(" ")) != 3:
+            raise AuditInputError(f"not a git ls-files -s record: {entry!r}")
+        path = PurePosixPath(name)
+        if fields.startswith("120000 ") and not any(directory in path.parents for directory in kept):
+            raise AuditInputError(
+                "the commit tracks a symbolic link outside a dependency inside the repository, "
+                f"which the audit refuses; commit the file it points to instead: {name!r}"
+            )
+        count += 1
+    return count
 
 
 def remove_root_sources(paths: Iterable[str], manifest: Path) -> int:
@@ -475,6 +508,11 @@ def _path_dependencies(manifest: Path, *, own: bool = False) -> tuple[PurePosixP
 def _paths_on_stdin() -> list[str]:
     # `git ls-files -z` ends each path with a NUL byte and quotes none of them.
     return [os.fsdecode(raw) for raw in sys.stdin.buffer.read().split(b"\0") if raw]
+
+
+def _refuse_symlinks_listed_on_stdin(manifest: Path) -> str:
+    count = refuse_symlinks(_paths_on_stdin(), manifest)
+    return f"no symbolic link outside a dependency inside the repository among {count} tracked file(s)"
 
 
 def _remove_root_sources_listed_on_stdin(manifest: Path) -> str:
@@ -850,6 +888,7 @@ def main(argv: list[str] | None = None) -> int:
     reads = {
         "--root-package": root_package_from_config,
         "--policy": blueprint_policy,
+        "--refuse-symlinks": _refuse_symlinks_listed_on_stdin,
         "--remove-lake-state": _remove_lake_state_listed_on_stdin,
         "--remove-root-sources": _remove_root_sources_listed_on_stdin,
     }
@@ -880,6 +919,7 @@ def main(argv: list[str] | None = None) -> int:
     flags = {
         "--root-package",
         "--policy",
+        "--refuse-symlinks",
         "--remove-lake-state",
         "--remove-root-sources",
         "--dependencies",
@@ -891,6 +931,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "usage: autoform_audit.py --root-package EVALUATED_CONFIG\n"
             "   or: autoform_audit.py --policy BLUEPRINT_DIR\n"
+            "   or: autoform_audit.py --refuse-symlinks LAKE_MANIFEST < NUL_SEPARATED_LS_FILES_STAGE\n"
             "   or: autoform_audit.py --remove-lake-state LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --remove-root-sources LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --dependencies ROOT_PACKAGE ROOT_BUILD_ARCHIVE LEAN_LIBDIR\n"
