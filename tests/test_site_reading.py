@@ -135,10 +135,10 @@ def test_an_address_the_site_reads_whole_warns_where_today_s_reading_fails(tmp_p
 
 @pytest.mark.parametrize(
     "written",
-    ["See \\![a](missing.md#a(b))", "`<!--` <!-- c --> [a](missing.md#a(b))"],
-    ids=["escaped-bang", "comment"],
+    ["See \\![a](missing.md#a(b))", "See [1] [](missing.md#a(b))", "`<!--` <!-- c --> [a](missing.md#a(b))"],
+    ids=["escaped-bang", "empty-text", "comment"],
 )
-def test_a_sources_link_read_otherwise_past_an_escaped_bang_or_a_comment_warns_once(
+def test_a_sources_link_read_otherwise_past_an_escaped_bang_an_empty_text_or_a_comment_warns_once(
     tmp_path: Path, written: str
 ) -> None:
     assert _warnings(_vault(tmp_path, f"## Sources\n\n{written}\n")) == [
@@ -358,11 +358,28 @@ def test_both_readers_place_a_link_at_its_bracket_on_the_line_as_written() -> No
 
 
 def test_both_readers_place_a_link_at_its_bracket_past_an_escaped_bang_an_empty_text_or_a_comment_in_code() -> None:
-    # A '[' after an escaped '!' opens a link, '[]' a reference link's text, and a '<!--' in a code span is text.
-    text = "# T\n\nSee \\![a](a.md) and [][r] and `<!--` <!-- c --> [C](c.md)\n\n[r]: b.md\n"
+    # A '[' after an escaped '!' opens a link, a '[]' after '[1] ' an inline link's text, and a '<!--' in a code span
+    # is text.
+    text = "# T\n\nSee \\![a](a.md) and [1] [](b.md) and `<!--` <!-- c --> [C](c.md)\n"
 
-    assert [(link.line, link.column) for link in site_links(text)] == [(3, 6), (3, 20), (3, 48)]
-    assert [(line, column) for line, column, _, _ in markdown_links(text)] == [(3, 6), (3, 20), (3, 48)]
+    assert [(link.line, link.column) for link in site_links(text)] == [(3, 6), (3, 24), (3, 55)]
+    assert [(line, column) for line, column, _, _ in markdown_links(text)] == [(3, 6), (3, 24), (3, 55)]
+
+
+def test_a_link_the_site_reads_as_text_after_a_label_past_a_quote_marker_stops_counting(tmp_path: Path) -> None:
+    # The site reads [x][] as a collapsed reference past the quote marker, and (base.md) as text.
+    top = "## Depends on\n\n> See [x]\n> [](base.md)\n\n[x]: lemma.md\n"
+
+    assert _warnings(_vault(tmp_path, top)) == [
+        f"top: line 8: the site shows no link here, so from 0.9.0 'base.md' stops counting under '## Depends on'; {STOPS}"
+    ]
+
+
+@pytest.mark.parametrize("section", ["Depends on", "Sources"])
+def test_an_empty_text_after_a_label_past_a_comment_is_no_link_for_either_reader(tmp_path: Path, section: str) -> None:
+    top = f"## {section}\n\nSee [x]<!-- c -->[](missing.md)\n\n[x]: lemma.md\n"
+
+    assert _warnings(_vault(tmp_path, top)) == []
 
 
 def test_a_reference_link_the_loader_takes_from_another_definition_names_both_targets(tmp_path: Path) -> None:
@@ -468,12 +485,17 @@ def test_a_link_today_s_check_names_as_in_an_unpublished_folder_warns_nothing_ne
             "the site does, and audit reports it: coverage link does not resolve to a file",
         ),
         (
+            "# Coverage\n\nSee [1] [](missing.md#a(b))\n",
+            "line 3: the site links 'missing.md#a(b)', autoform reads 'missing.md#a(b'; from 0.9.0 autoform reads it as "
+            "the site does, and audit reports it: coverage link does not resolve to a file",
+        ),
+        (
             "# Coverage\n\n`<!--` <!-- c --> [a](missing.md#a(b))\n",
             "line 3: the site links 'missing.md#a(b)', autoform reads 'missing.md#a(b'; from 0.9.0 autoform reads it as "
             "the site does, and audit reports it: coverage link does not resolve to a file",
         ),
     ],
-    ids=["two-definitions", "code-beside", "code-beside-reference", "escaped-bang", "comment-in-code"],
+    ids=["two-definitions", "code-beside", "code-beside-reference", "escaped-bang", "empty-text", "comment-in-code"],
 )
 def test_a_coverage_link_the_site_reads_otherwise_on_a_line_warns_in_audit(
     tmp_path: Path, page: str, warning: str
@@ -671,8 +693,8 @@ def test_a_link_a_heading_moves_pairs_only_with_the_site_s_link_where_it_stands(
     "top",
     [
         "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee \\![X](base.md) now\n",
-        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee [][b] now\n\n[b]: base.md\n",
-        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee [][b] now\n\n## Notes\n\n[b]: base.md\n",
+        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee [1] [](base.md) now\n",
+        "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\nSee [1]\n[](base.md) now\n",
         "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\n`<!--` x <!-- c --> [B](base.md)\n",
         "## Depends on\n\n[Lemma](lemma.md)\n\nProof depends on\n---\n\n[X](base.md#a(b))\n",
         "## Depends on\n\n[Base](base.md)\n\nProof depends on\n---\n\n- See [X][l] and [L](lemma.md)\n- [l]: lemma.md\n",
@@ -680,7 +702,7 @@ def test_a_link_a_heading_moves_pairs_only_with_the_site_s_link_where_it_stands(
     ids=[
         "escaped-bang",
         "empty-text",
-        "empty-text-defined-below",
+        "empty-text-next-line",
         "comment-in-code",
         "spelled-otherwise",
         "site-first",
@@ -795,15 +817,17 @@ def test_a_heading_in_a_list_item_is_named(tmp_path: Path, item: str, effect: st
     ("heading", "written", "effect"),
     [
         ("Proof depends on #\n---", "'Proof depends on #' over '---'", "leave '## Depends on'"),
+        ("Informally uses \\#\n---", "'Informally uses \\#' over '---'", "leave '## Depends on'"),
         ("- # Mid", "'- # Mid'", "leave '## Depends on'"),
         ("- > ## Proof depends on", "'- > ## Proof depends on'", "move from '## Depends on' to '## Proof depends on'"),
     ],
-    ids=["setext-hashes", "h1-in-item", "quote-in-item"],
+    ids=["setext-hashes", "setext-escape", "h1-in-item", "quote-in-item"],
 )
 def test_a_heading_only_the_site_reads_is_named_past_hashes_and_list_markers(
     tmp_path: Path, heading: str, written: str, effect: str
 ) -> None:
-    # A setext heading keeps the '#'s it ends with; an item can hold an H1, or a quote holding a heading.
+    # A setext heading keeps the '#'s it ends with, and the site reads an escape in it as the character; an item can
+    # hold an H1, or a quote holding a heading.
     top = f"## Depends on\n\n[Lemma](lemma.md)\n\n{heading}\n\n[Base](base.md)\n"
 
     assert _warnings(_vault(tmp_path, top)) == [
@@ -837,6 +861,12 @@ def test_a_heading_only_the_site_reads_is_named_past_hashes_and_list_markers(
         ('## [Depends on](lemma.md "a)")\n\n', 5, '## [Depends on](lemma.md "a)")', "Depends on"),
         ("## [Depends on](lemma.md#a(b(c(d))))\n\n", 5, "## [Depends on](lemma.md#a(b(c(d))))", "Depends on"),
         (
+            "## [Depends](lemma.md#it's) [on](lemma.md#o'k)\n\n",
+            5,
+            "## [Depends](lemma.md#it's) [on](lemma.md#o'k)",
+            "Depends on",
+        ),
+        (
             "## Depends on\n\n[Lemma](lemma.md)\n\n## ![a [b] c](<i(.png>) Proof depends on\n\n",
             9,
             "## ![a [b] c](<i(.png>) Proof depends on",
@@ -855,6 +885,7 @@ def test_a_heading_only_the_site_reads_is_named_past_hashes_and_list_markers(
         "escaped-parenthesis",
         "title-lone-parenthesis",
         "three-deep",
+        "apostrophes",
         "image-brackets",
     ],
 )

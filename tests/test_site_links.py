@@ -77,16 +77,24 @@ def test_a_reference_link_stands_where_its_text_starts_and_spans_its_definition_
 
 
 def test_a_link_stands_on_the_line_its_text_starts_on() -> None:
-    # As the loader numbers a link, one whose text is [] too. An autolink takes its destination's line.
+    # As the loader numbers a link. A link whose text is [] takes its destination's line, and so does an autolink.
     text = "See [the base\ntheorem][base], [Base\n  theorem](base.md),\n[][base] and [base][], <https://x.org/a>.\n\n[base]: base.md\n"
 
     assert [(link.kind, link.line) for link in site_links(text)] == [
         ("reference", 1),
         ("inline", 2),
-        ("reference", 4),
+        ("reference", 6),
         ("reference", 4),
         ("autolink", 4),
     ]
+
+
+@pytest.mark.parametrize(
+    "written", ["> See [x]\n> [](base.md)", "See [x]<!-- c -->[](base.md)"], ids=["quote-marker", "comment"]
+)
+def test_an_empty_text_after_a_label_past_a_quote_marker_or_a_comment_opens_no_link(written: str) -> None:
+    # The site reads [x][] as a collapsed reference past the marker or the comment it drops, and (base.md) as text.
+    assert [link.href for link in site_links(f"# T\n\n{written}\n\n[x]: lemma.md\n")] == ["lemma.md"]
 
 
 def test_marks_after_a_bracket_leave_the_table_of_contents_and_labels_as_written() -> None:

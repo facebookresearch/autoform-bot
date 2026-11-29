@@ -2176,11 +2176,11 @@ class SiteLink:
     #: The text of the H2 heading the site shows the link under (or in), or None before the first and after an H1.
     section: str | None
     #: The line of the page's text the page shows the link on: where its text starts, after the ``[``, for an inline
-    #: or a reference link alike, or where its destination stands for an autolink or a link whose ``[`` takes no
-    #: mark (a ``[]`` right after a ``]``); None for a link no mark placed.
+    #: or a reference link alike, or where its destination stands for an autolink or a reference link whose text is
+    #: ``[]``; None for a link no mark placed.
     line: int | None
     #: Where on that line the link stands, in code points of the line as written: its ``[``, an autolink's ``<``, or
-    #: the destination of a link whose ``[`` takes no mark; None for a link no mark placed.
+    #: the destination of a reference link whose text is ``[]``; None for a link no mark placed.
     column: int | None
     #: Where in the page's text the address stands, ``(start, end)``, when the text there is the address itself.
     span: tuple[int, int] | None
@@ -2200,9 +2200,10 @@ _AMP_REFERENCE = re.compile(re.escape(AMP_SUBSTITUTE) + r"#(\d+);")
 #: Where an inline link's or image's destination could stand, maybe on the next line, past its quote markers.
 _INLINE_DESTINATION = re.compile(r"\]\([ \t]*(?:\n[ \t>]*)?(?:<([^<>\n]+)>|([^)\s]+))")
 #: A '[' that may open a link's text: no backslash escapes it, as one in ``\[`` would open display math, and it opens
-#: no image, though one after an escaped ``!`` does open a link. A ``[]`` right after a ``]`` takes no mark, which
-#: would turn ``[text][]`` into a full reference. The lookahead lets the scan skip every other character fast.
-_LINK_TEXT = re.compile(r"(?=[\\\[])(?<!\\)(?:\\\\)*(?:\\!|(?<!!))(?:\[(?!\])|(?<!\])(?<!\]\s)\[)")
+#: no image, though one after an escaped ``!`` does open a link. It is not ``[]``, which a mark would turn from
+#: ``[text][]`` into a full reference, past a quote marker or a comment too. The lookahead lets the scan skip every
+#: other character fast.
+_LINK_TEXT = re.compile(r"(?=[\\\[])(?<!\\)(?:\\\\)*(?:\\!|(?<!!))\[(?!\])")
 
 
 def site_links(text: str) -> list[SiteLink]:
@@ -2283,6 +2284,8 @@ def site_links(text: str) -> list[SiteLink]:
                 column = _spot(starts, text.rfind("<", 0, at))[1]
         if (shown_at := text_marks.starts.get(element)) is not None:
             line, column = _spot(starts, texts[shown_at] - 1)
+        elif kind == "inline" and (opened := _empty_text(text, at)) is not None:
+            line, column = _spot(starts, opened)
         title = None if title is None else mark.sub("", title)
         links.append(SiteLink(address, title, kind, section, line, column, span))
     return links
@@ -2290,6 +2293,15 @@ def site_links(text: str) -> list[SiteLink]:
 
 #: A line's quote markers and the blanks around them, from its start.
 _QUOTE_PREFIX = re.compile(r"[ \t>]*")
+
+
+def _empty_text(text: str, at: int) -> int | None:
+    """Where the ``[`` stands of an inline link written ``[](...)``, whose destination starts at *at* in *text*: such
+    a link's text takes no mark, as ``[]`` opens no text. None where no such link's destination starts there."""
+
+    opened = text.rfind("[](", 0, at)
+    found = _INLINE_DESTINATION.match(text, opened + 1) if opened >= 0 else None
+    return opened if found is not None and found.start(found.lastindex) == at else None
 
 
 def _may_link(text: str) -> bool:

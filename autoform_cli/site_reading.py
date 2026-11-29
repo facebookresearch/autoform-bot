@@ -34,6 +34,8 @@ from .graph import (
 from .markdown import (
     SiteLink,
     SiteReadingError,
+    _converter,
+    _ESCAPE,
     _is_hidden_path,
     content_lines,
     local_target_issue,
@@ -68,9 +70,9 @@ _HEADING_TEXT = re.compile(
 )
 #: An ATX heading's start, in a quote or a list item too, where the site reads one: not indented by one to three blanks.
 _ATX = re.compile(r"^(?![ ]{1,3}#)[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)?#")
-#: A link's destination and title in parentheses: a destination in angle brackets, a quoted title, an escape, or
-#: balanced parentheses three deep. Each part is read once, so a line that holds none fails fast.
-_PART = r"<[^<>\n]*>|\"[^\"\n]*\"|'[^'\n]*'|\\.|[^()\\]"
+#: A link's destination and title in parentheses: a destination in angle brackets, a quoted title after a blank, an
+#: escape, or balanced parentheses three deep. Each part is read once, so a line that holds none fails fast.
+_PART = r"<[^<>\n]*>|[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*')|\\.|[^()\\]"
 _PARENTHESES = rf"\((?>{_PART})*\)"
 for _ in range(3):
     _PARENTHESES = rf"\((?>{_PART}|{_PARENTHESES})*\)"
@@ -79,6 +81,8 @@ for _ in range(3):
 _IMAGE_MARKUP = re.compile(rf"!\[(?:[^\[\]]|\[[^\[\]]*\])*\](?:{_PARENTHESES}|\[[^\]]*\])?")
 _LINK_MARKUP = re.compile(rf"\[([^\]]*)\](?:{_PARENTHESES}|\[[^\]]*\])?")
 _EMPHASIS = re.compile(r"[*_`]+")
+#: A character the site escapes, set aside as its converter sets one aside, until the markup around it is gone.
+_ASIDE = re.compile("\x02(\\d+)\x03")
 _SETEXT = re.compile(r"^[ \t>]*(?:-+|=+)[ \t]*$")
 _SETEXT_H1 = re.compile(r"^[ \t>]*=+[ \t]*$")
 _H1 = re.compile(r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)?#(?!#)")
@@ -593,8 +597,11 @@ def _heading_name(text: str) -> str:
     heading = _HEADING_TEXT.match(text)
     # A setext heading's text keeps the '#'s it ends with, which close no ATX heading.
     written = heading[1] if _ATX.match(text) else heading[1] + (heading[2] or "")
-    named = _LINK_MARKUP.sub(lambda found: found[1], _IMAGE_MARKUP.sub("", written))
-    return _EMPHASIS.sub("", named)
+    # A character the site escapes is itself, which no markup takes.
+    escaped = _converter().ESCAPED_CHARS
+    written = _ESCAPE.sub(lambda found: f"\x02{ord(found[1])}\x03" if found[1] in escaped else found[0], written)
+    named = _EMPHASIS.sub("", _LINK_MARKUP.sub(lambda found: found[1], _IMAGE_MARKUP.sub("", written)))
+    return _ASIDE.sub(lambda found: chr(int(found[1])), named)
 
 
 def _name(section: str | None) -> str:
