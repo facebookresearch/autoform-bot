@@ -6,4 +6,4 @@
   title, the hint and the zoom tools, and every neighbour still gets an arrow
   on its side. A picked part partly off the stage keeps its ends of the arrows
   on the stage too. An arrow to a part far off runs straight toward it, and a
-  pair linked both ways shows two lines (#884).
+  pair linked both ways shows two lines (#884, #891).
