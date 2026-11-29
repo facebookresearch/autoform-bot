@@ -198,8 +198,10 @@ jobs:
   # The job reports as `build`, the check the one-job workflow had, so a ruleset
   # that requires `build` requires the audit. No other job may report as
   # `build`: this job's check appears only once `compile` ends, and until then
-  # another would meet the requirement alone. The job runs, and fails, when
-  # `compile` fails, since GitHub counts a skipped required check as passing.
+  # another would meet the requirement alone. The `build` job in the
+  # lean_action_ci.yml that `lake new` and `lake init` write needs a name of its
+  # own. The job runs, and fails, when `compile` fails, since GitHub counts a
+  # skipped required check as passing.
   audit:
     name: build
     needs: compile
@@ -216,16 +218,18 @@ jobs:
           echo "::error::The compile job ended with '$COMPILE_RESULT', so nothing was audited." >&2
           exit 1
 
-      - name: Check out project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
+      # The tools install before the checkout, so nothing the commit tracks is
+      # in the workspace yet: setup-uv runs `uv python find` there, which would
+      # run a .venv interpreter the commit tracks.
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.12.1"
           enable-cache: false
+          ignore-empty-workdir: true
 
       - name: Install elan
+        working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
           timeout --signal=TERM --kill-after=15s 5m curl -sSfL --retry 4 --retry-all-errors --retry-delay 5 \
@@ -238,8 +242,11 @@ jobs:
           ./elan-init -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
+      - name: Check out project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       # elan would install the toolchain when Lake first runs, trying once; a step
-      # of its own tries a failed download again.
+      # of its own tries a failed download again. It reads only lean-toolchain.
       - name: Install the project's Lean toolchain
         run: |
           set -euo pipefail
@@ -249,19 +256,22 @@ jobs:
 
       # This runs before Lake does. Lake reads its configuration cache, package
       # overrides, dependency checkouts and builds from .lake directories and
-      # the packages directory, and a commit can track files there past
-      # .gitignore, so those files go. With the root package's Lean files gone,
-      # a target that resolves into the root package fails rather than
-      # compiles; the top-level lakefile.lean and the files of a dependency
-      # inside the repository stay. `lake clean` then deletes every package's
-      # build directory, so no .olean committed to one is on the probe's
-      # search path.
+      # the packages directory lake-manifest.json names, and a commit can track
+      # files there past .gitignore, so those files go. With the root package's
+      # Lean files gone, a target that resolves into the root package fails
+      # rather than compiles; the top-level lakefile.lean and the files of a
+      # dependency inside the repository stay. `lake clean` then deletes every
+      # package's build directory, so no .olean committed to one is on the
+      # probe's search path. With no manifest, Lake first resolves the
+      # dependencies and runs their update hooks; Mathlib's would fetch its
+      # cache only for `lake clean` to delete it, so it is turned off, and a
+      # later step fetches the cache.
       - name: Remove Lake's state and the root package's sources
         run: |
           set -euo pipefail
           git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json
           git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json
-          lake clean
+          MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean
 
       # This job reads the root package's name itself rather than trust the
       # compile job's.

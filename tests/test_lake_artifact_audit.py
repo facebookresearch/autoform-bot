@@ -515,7 +515,20 @@ def test_remove_lake_state_deletes_what_lake_would_read_from_the_commit(
     _write(tmp_path / "third_party.md", "tracked\n")
     assert helper.remove_lake_state(["third_party", "third_party.md"], Path("lake-manifest.json")) == 1
     assert (tmp_path / "third_party.md").is_file()
-    # Without a manifest only `.lake` directories hold Lake's state.
+    # Lake records an inherited path dependency in the checkout of the package
+    # that requires it, which goes; only the root package's own are refused.
+    packages = [
+        {"type": "path", "name": "Bar", "dir": "packages/foo/./sub/bar", "inherited": True},
+        {"type": "path", "name": "Local", "dir": "./vendor/Local", "inherited": False},
+    ]
+    _write(tmp_path / "lake-manifest.json", json.dumps({"packagesDir": "packages", "packages": packages}))
+    dependencies = ["packages/foo/sub/bar/Bar.lean", "vendor/Local/Local.lean"]
+    for name in dependencies:
+        _write(tmp_path / name, "tracked\n")
+    assert helper.remove_lake_state(dependencies, Path("lake-manifest.json")) == 1
+    assert (tmp_path / "vendor/Local/Local.lean").is_file()
+    # Without a manifest, which names the packages directory, only files under
+    # `.lake` directories go.
     _write(tmp_path / ".lake/package-overrides.json", "tracked\n")
     assert helper.remove_lake_state([".lake/package-overrides.json", *kept], tmp_path / "missing.json") == 1
 
@@ -537,6 +550,31 @@ def test_remove_lake_state_refuses_a_packages_directory_it_cannot_read(
     _write(tmp_path / ".lake/package-overrides.json", "tracked\n")
 
     with pytest.raises(helper.AuditInputError, match="Lake manifest"):
+        helper.remove_lake_state([str(tmp_path / ".lake/package-overrides.json")], tmp_path / "lake-manifest.json")
+    assert (tmp_path / ".lake/package-overrides.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("packages_dir", "directory"),
+    [
+        ("packages", "./packages/Local"),
+        ("packages", "packages"),
+        (".lake/packages", ".lake/packages/Local"),
+        (None, "vendor/.lake/Local"),
+    ],
+)
+def test_remove_lake_state_refuses_a_path_dependency_it_would_delete(
+    helper: ModuleType, tmp_path: Path, packages_dir: str | None, directory: str
+) -> None:
+    # Lake accepts a path dependency there, and would find it gone.
+    entry = {"type": "path", "name": "Local", "dir": directory, "inherited": False}
+    manifest: dict[str, object] = {"packages": [entry]}
+    if packages_dir is not None:
+        manifest["packagesDir"] = packages_dir
+    _write(tmp_path / "lake-manifest.json", json.dumps(manifest))
+    _write(tmp_path / ".lake/package-overrides.json", "tracked\n")
+
+    with pytest.raises(helper.AuditInputError, match="path dependency .* is under .lake or packagesDir"):
         helper.remove_lake_state([str(tmp_path / ".lake/package-overrides.json")], tmp_path / "lake-manifest.json")
     assert (tmp_path / ".lake/package-overrides.json").exists()
 
@@ -951,9 +989,18 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
         "set -euo pipefail",
         "git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json",
         "git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json",
-        "lake clean",
+        "MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean",
     ]
     assert not [entry for entry in audit["steps"][:removal] if re.search(r"\blake\b", entry.get("run", ""))]
+    # The tools install before the checkout, while the workspace is empty:
+    # setup-uv runs `uv python find` there, which runs a `.venv` interpreter the
+    # commit tracks. After the checkout, only the toolchain install, which reads
+    # lean-toolchain, runs before the removal.
+    checkout = order.index("Check out project")
+    assert order[1:checkout] == ["Install uv", "Install elan"]
+    assert order[checkout + 1 : removal] == ["Install the project's Lean toolchain"]
+    assert step(audit, "Install uv")["with"]["ignore-empty-workdir"] is True
+    assert step(audit, "Install elan")["working-directory"].strip("$ ") == "runner.temp"
     runs = "\n".join(entry.get("run", "") for entry in audit["steps"])
     assert 'lake build "${targets[@]}"' in runs and "--dependencies" in runs
     assert "lake build\n" not in runs and "lake check-build" not in runs and "lake pack" not in runs
