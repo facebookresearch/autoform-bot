@@ -9,16 +9,15 @@
   reported as `build`, now reports as `build site`. On a fresh runner the audit
   job refuses any symbolic link the commit tracks; deletes what the commit
   tracks under `.lake` directories and the packages directory
-  `lake-manifest.json` names, where Lake would find a cached configuration,
-  package overrides or a dependency's build, and the checkout's Lean files,
-  except the top-level `lakefile.lean` and those of a path dependency the root
-  package's configuration requires, so no root module compiles there; installs
-  the Lean release `lean-toolchain` names, refusing a path, and runs it without
-  elan; has Lake build each module outside the root package that the root
-  package imports; and takes from `compile` only the archive, refusing anything
-  else its artifact holds, and from the archive only the root package's `.olean`
-  files, which it scans and replays as before. A `lakefile.lean`, or a
-  dependency inside the repository, still runs on the audit runner. Neither job
-  uses setup-uv's cache. On a small Mathlib project the second runner adds about
-  two minutes to a run, most of it fetching Mathlib and its build cache again; a
+  `lake-manifest.json` names, and the checkout's Lean files, except the
+  top-level `lakefile.lean` and those of a path dependency the root package's
+  configuration requires, so no root module compiles there; installs the Lean
+  release `lean-toolchain` names outside the checkout and runs it without elan;
+  has Lake build each module outside the root package that the root package
+  imports; and takes from `compile` only the archive, refusing anything else its
+  artifact holds, and from the archive only the root package's `.olean` files,
+  which it scans and replays as before. A `lakefile.lean`, or a dependency
+  inside the repository, still runs on the audit runner. Neither job uses
+  setup-uv's cache. On a small Mathlib project the second runner adds about two
+  minutes to a run, most of it fetching Mathlib and its build cache again; a
   dependency outside Mathlib's cache compiles on both runners (#888).

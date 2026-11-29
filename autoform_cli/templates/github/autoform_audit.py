@@ -348,23 +348,27 @@ def dependency_targets(archive: Path, root_package: str, lean_libdir: Path) -> t
         parts = _module_parts(name, display_path)
         if parts in roots or (lean_libdir / parts[0]).is_dir() or (lean_libdir / f"{parts[0]}.olean").is_file():
             continue
-        # Lake splits a `+MODULE` target at each dot, and the workflow splits
-        # the list at whitespace.
-        if any("." in part or any(character.isspace() for character in part) for part in parts):
+        # Lake reads each part of a `+MODULE` target as an identifier, and the
+        # workflow splits the list at whitespace.
+        if not all(_target_part(part) for part in parts):
             raise AuditInputError(f"imported module {name!r} cannot be named as a Lake target: {display_path}")
         targets.add("+" + ".".join(parts))
     return tuple(sorted(targets))
 
 
+def _target_part(part: str) -> bool:
+    """Whether *part* is an identifier, as a part of a ``+MODULE`` target must be."""
+
+    return bool(part) and (part[0].isalpha() or part[0] == "_") and all(
+        character.isalnum() or character in "_'" for character in part
+    )
+
+
 def refuse_symlinks(entries: Iterable[str]) -> int:
     """Refuse every symbolic link the commit tracks.
 
-    *entries* are the checkout's ``git ls-files -s`` records. Lake follows a
-    link to a module's source wherever it points, and finds a module named
-    under a root library through any directory link in that library, so a link
-    to a file the commit does not hold, such as one the compile job left in its
-    artifact, would compile as a root module on the audit runner. Returns how
-    many entries it read.
+    *entries* are the checkout's ``git ls-files -s`` records. Returns how many
+    entries it read.
     """
 
     count = 0
@@ -390,9 +394,8 @@ def remove_root_sources(paths: Iterable[str], config: Path) -> int:
     instead, whatever named it. A path dependency that *config*, Lake's
     evaluated configuration of the root package, requires from inside the
     repository keeps its files, and Lake builds it there like any other. The
-    requires come from the configuration and not from ``lake-manifest.json``:
-    Lake reads a manifest entry only for a package a require names. Returns how
-    many it deleted.
+    requires come from the configuration, not from ``lake-manifest.json``.
+    Returns how many it deleted.
     """
 
     kept = path_requires(config)
@@ -448,10 +451,8 @@ def path_requires(config: Path) -> tuple[PurePosixPath, ...]:
 def remove_lake_state(paths: Iterable[str], manifest: Path) -> int:
     """Delete each listed file under a ``.lake`` directory or the packages directory.
 
-    *paths* are the checkout's tracked files, relative to its root. Lake reads
-    its configuration cache, package overrides, dependency checkouts and builds
-    from there, and a commit can track files there past ``.gitignore``, so the
-    audit job does this before it runs Lake. *manifest*, the root package's
+    *paths* are the checkout's tracked files, relative to its root; the audit
+    job does this before it runs Lake. *manifest*, the root package's
     ``lake-manifest.json``, names the packages directory; without one, only
     files under ``.lake`` directories go. If a path dependency of the root
     package lies there, and a file that would go is in it or on its path, the
@@ -463,8 +464,8 @@ def remove_lake_state(paths: Iterable[str], manifest: Path) -> int:
     doomed: list[str] = []
     for name in paths:
         path = PurePosixPath(name)
-        # A file tracked at the packages directory or one of its parents is a
-        # symbolic link Lake would follow there.
+        # A file tracked at the packages directory or one of its parents goes
+        # too.
         on_packages_path = packages is not None and (
             path == packages or path in packages.parents or packages in path.parents
         )

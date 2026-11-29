@@ -30,9 +30,7 @@ jobs:
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Neither job uses setup-uv's cache: any commit of a pull request can save
-      # an entry there that the request's later runs restore, with no trace in
-      # the diff they show.
+      # Neither job uses setup-uv's cache.
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
@@ -191,8 +189,7 @@ jobs:
   # symbolic link the commit tracks and deletes the Lake state the commit
   # tracks; before Lake builds, it deletes the root package's Lean sources, so
   # no root module compiles here. It fetches the toolchain and the
-  # dependencies itself. The compile job ran the commit's code, which decides
-  # every file of its artifact; this job takes only the archive from it, and
+  # dependencies itself. It takes only the archive from the compile job, and
   # from the archive only the root package's .olean files, which the probe
   # scans and replays. The Lake configuration decides what Lake builds and
   # runs here, as in the compile job: a lakefile.lean, and a dependency inside
@@ -212,6 +209,11 @@ jobs:
     runs-on: ubuntu-latest
     # Under GitHub's 360-minute limit for hosted runners.
     timeout-minutes: 330
+    # Git in this job opens a bare repository only where one is named.
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: safe.bareRepository
+      GIT_CONFIG_VALUE_0: explicit
     steps:
       - name: Require a passing compile job
         if: needs.compile.result != 'success'
@@ -221,9 +223,8 @@ jobs:
           echo "::error::The compile job ended with '$COMPILE_RESULT', so nothing was audited." >&2
           exit 1
 
-      # The tools install before the checkout, so nothing the commit tracks is
-      # in the workspace yet: setup-uv runs `uv python find` there, which would
-      # run a .venv interpreter the commit tracks.
+      # The tools install before the checkout, while nothing the commit tracks
+      # is in the workspace.
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
@@ -247,25 +248,18 @@ jobs:
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Lake follows a link to a module's source wherever it points, and finds
-      # a module named under a root library through a directory link in it, so
-      # a link to a file the commit does not hold, such as one the compile job
-      # left in its artifact, would compile as a root module here.
+      # The commit's symbolic links are refused before Lake or elan runs.
       - name: Refuse symbolic links the commit tracks
         run: |
           set -euo pipefail
           git ls-files -s -z | python3 -I .github/autoform_audit.py --refuse-symlinks
 
-      # elan takes a toolchain name for a path first, so a directory the commit
-      # tracks under the name in lean-toolchain, holding bin/lean, would be the
-      # toolchain every lake and lean call ran. This step runs outside the
-      # checkout, reads the name from its lean-toolchain, refuses one that is
-      # not a release or channel name, installs it, trying a failed download
-      # again, and puts its bin directory, and not elan's, on PATH: no later
-      # lake or lean goes through elan, even for a release that ships no lake,
-      # and Lake, seeing no elan, cannot restart through it (see the next step).
-      # The release `lean-toolchain` is refused too, since elan replaces it with
-      # a name it fetches.
+      # This step runs outside the checkout. It reads the name in the checkout's
+      # lean-toolchain, refuses one that is not a release or channel name
+      # (`lean-toolchain` included), installs that release, trying a failed
+      # download again, and puts its bin directory, and not elan's, on PATH: no
+      # later lake or lean goes through elan, and Lake cannot restart through it
+      # (see the next step).
       - name: Install the project's Lean toolchain
         working-directory: ${{ runner.temp }}
         run: |
@@ -274,7 +268,7 @@ jobs:
           toolchain=""
           read -r toolchain < "$GITHUB_WORKSPACE/lean-toolchain" || true
           toolchain="${toolchain%$'\r'}"
-          release='^([A-Za-z0-9_-]+/[A-Za-z0-9_-]+:)?[A-Za-z0-9][A-Za-z0-9.-]*$'
+          release='^([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*:)?[A-Za-z0-9][A-Za-z0-9.-]*$'
           if [[ ! "$toolchain" =~ $release || "${toolchain##*:}" == lean-toolchain ]]; then
             printf '::error::lean-toolchain must name a Lean release, such as leanprover/lean4:v4.33.1, not %q.\n' \
               "$toolchain" >&2
@@ -286,25 +280,21 @@ jobs:
           lean="$(ELAN_TOOLCHAIN="$toolchain" "$elan" which lean)"
           dirname "$lean" >> "$GITHUB_PATH"
 
-      # Lake reads its configuration cache, package overrides, dependency
-      # checkouts and builds from .lake directories and the packages directory
-      # lake-manifest.json names, and a commit can track files there past
-      # .gitignore, so those files go before Lake runs. Lake then evaluates the
-      # root package's configuration, which fetches and builds nothing, for the
-      # path dependencies it requires: their files and the top-level
-      # lakefile.lean stay, and the other Lean files go, so a target that
-      # resolves into the root package fails rather than compiles. Lake reads
-      # an entry of lake-manifest.json only for a package a require names, so
-      # the manifest keeps no files. `lake clean` then deletes every
-      # package's build directory, so no .olean committed to one is on the
-      # probe's search path. With no manifest, Lake first resolves the
-      # dependencies and runs their update hooks; Mathlib's would unpack its
-      # cache only for `lake clean` to delete it, so it is turned off, and a
-      # later step fetches the cache. Then, if a direct dependency's
-      # lean-toolchain is newer than the project's, Lake rewrites the project's
-      # and exits with status 4, since here no elan restarts it under the newer
-      # toolchain. Such a project commits the lake-manifest.json and
-      # lean-toolchain that `lake update` writes.
+      # What the commit tracks under .lake directories and the packages
+      # directory lake-manifest.json names goes before Lake runs. Lake then
+      # evaluates the root package's configuration, which fetches and builds
+      # nothing, for the path dependencies it requires: their files and the
+      # top-level lakefile.lean stay, and the other Lean files go, so a target
+      # that resolves into the root package fails rather than compiles.
+      # `lake clean` then deletes every package's build directory, so no .olean
+      # committed to one is on the probe's search path. With no manifest, Lake
+      # first resolves the dependencies and runs their update hooks; Mathlib's
+      # would unpack its cache only for `lake clean` to delete it, so it is
+      # turned off, and a later step fetches the cache. Then, if a direct
+      # dependency's lean-toolchain is newer than the project's, Lake rewrites
+      # the project's and exits with status 4, since here no elan restarts it
+      # under the newer toolchain. Such a project commits the lake-manifest.json
+      # and lean-toolchain that `lake update` writes.
       - name: Remove Lake's state and the root package's sources
         run: |
           set -euo pipefail
@@ -339,8 +329,7 @@ jobs:
           name: autoform-root-build
           path: ${{ runner.temp }}/autoform-build
 
-      # The compile job ran the commit's code, so its artifact holds whatever
-      # that code left there. Only the archive may be there, so no other file
+      # Only the archive may be in the compile job's artifact, so no other file
       # from that runner reaches this one.
       - name: Check the build holds only the archive
         run: |
@@ -378,6 +367,8 @@ jobs:
       # the compile job; packages' default targets would miss modules no package
       # builds by default.
       - name: Fetch the dependencies' builds
+        env:
+          LEAN_NUM_THREADS: "2"  # 16 GB hosted runner; raise on a larger runner
         run: |
           set -euo pipefail
           lake exe cache get || echo "no Mathlib cache available; Lake builds what the root package imports"

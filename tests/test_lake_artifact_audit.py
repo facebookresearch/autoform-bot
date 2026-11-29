@@ -401,10 +401,10 @@ def test_dependency_targets_name_each_imported_module_outside_the_root_package(
         helper.dependency_targets(archive, "Other", library)
 
 
-@pytest.mark.parametrize("name", ["«Has.Dot»", "«two words»", "Mathlib.«line\nbreak»"])
+@pytest.mark.parametrize("name", ["«Has.Dot»", "«two words»", "Mathlib.«line\nbreak»", "«Mathlib:dynlib»"])
 def test_dependency_targets_refuse_a_module_lake_cannot_name(helper: ModuleType, tmp_path: Path, name: str) -> None:
-    # Lake splits a `+MODULE` target at each dot, and the workflow splits the
-    # list at whitespace.
+    # Lake reads each part of a `+MODULE` target as an identifier, and the
+    # workflow splits the list at whitespace.
     archive = _archive(tmp_path / "root.tgz", _module_members("Fixture", imports=(name,)))
 
     with pytest.raises(helper.AuditInputError, match="invalid module name|cannot be named as a Lake target"):
@@ -420,7 +420,7 @@ def _staged(mode: str, name: str) -> str:
 @pytest.mark.parametrize(
     "link",
     [
-        # Under a root library, where Lake would find a module through it.
+        # Under a root library.
         "Fixture/Planted",
         "Fixture/Planted.lean",
         "lake-manifest.json",
@@ -518,6 +518,7 @@ def test_remove_root_sources_keeps_the_lakefile_and_dependencies_inside_the_repo
         "blueprint/snippet.lean",
         "Nested/lakefile.lean",
         "vendor/Dependency/Dependency.lean",
+        "vendor/Dependency/Dependency/Basic.lean",
         "vendor/Dependency/lakefile.lean",
         "vendored.lean",
     ]
@@ -530,7 +531,12 @@ def test_remove_root_sources_keeps_the_lakefile_and_dependencies_inside_the_repo
 
     assert removed == 5
     left = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*.lean"))
-    assert left == ["lakefile.lean", "vendor/Dependency/Dependency.lean", "vendor/Dependency/lakefile.lean"]
+    assert left == [
+        "lakefile.lean",
+        "vendor/Dependency/Dependency.lean",
+        "vendor/Dependency/Dependency/Basic.lean",
+        "vendor/Dependency/lakefile.lean",
+    ]
 
 
 def test_remove_root_sources_keeps_nothing_for_a_manifest_entry_no_require_names(
@@ -593,9 +599,9 @@ lean_lib «Outer»
 def test_remove_lake_state_deletes_what_lake_would_read_from_the_commit(
     helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Lake would read each of these: a cached configuration, package overrides,
-    # a dependency checkout, and builds of a dependency, here also one inside
-    # the repository, and under a packages directory outside `.lake`.
+    # Each of these goes: a cached configuration, package overrides, a
+    # dependency checkout, and builds of a dependency, here also one inside the
+    # repository, and under a packages directory outside `.lake`.
     lake_state = [
         ".lake/config/1/lakefile.olean",
         ".lake/config/1/lakefile.olean.trace",
@@ -1138,12 +1144,20 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     assert audit["if"].strip("$ ") == "!cancelled()"
     guard = audit["steps"][0]
     assert guard["if"] == "needs.compile.result != 'success'" and "exit 1" in guard["run"]
-    # No step restores from the Actions cache, which any commit of a pull
-    # request can write to.
+    # No step restores from the Actions cache.
     steps = [entry for job in (compile_job, audit) for entry in job["steps"]]
     assert not [entry for entry in steps if "actions/cache" in entry.get("uses", "")]
     setups = [entry for entry in steps if "setup-uv" in entry.get("uses", "")]
     assert len(setups) == 2 and all(entry["with"]["enable-cache"] is False for entry in setups)
+    # Git in the audit job opens a bare repository only where one is named.
+    assert audit["env"] == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.bareRepository",
+        "GIT_CONFIG_VALUE_0": "explicit",
+    }
+    # The audit job's dependency build is capped as the compile job's build is.
+    fetch = step(audit, "Fetch the dependencies' builds")
+    assert fetch["env"] == step(compile_job, "Build Lean")["env"] == {"LEAN_NUM_THREADS": "2"}
     # The Lake state the commit tracks and the root package's Lean files are
     # gone before Lake first runs; Lake then builds only the modules the helper
     # names, and nothing compiles or packs the root package on the audit runner.
@@ -1175,9 +1189,8 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     ]
     # A lake command, that is, not lake-manifest.json, which the link refusal reads.
     assert not [entry for entry in audit["steps"][:removal] if re.search(r"\blake\s", entry.get("run", ""))]
-    # elan's proxies stay off PATH, so a lake or lean the release lacks is not
-    # found rather than run through elan: the only directory a run step of the
-    # audit job adds to PATH is the release's bin directory.
+    # The only directory a run step of the audit job adds to PATH is the
+    # release's bin directory, never elan's.
     run_lines = [line for entry in audit["steps"] for line in entry.get("run", "").splitlines()]
     assert [line for line in run_lines if "GITHUB_PATH" in line] == ['dirname "$lean" >> "$GITHUB_PATH"']
     assert "--no-modify-path" in step(audit, "Install elan")["run"]
@@ -1186,15 +1199,13 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     for job in (compile_job, audit):
         install = step(job, "Install elan")["run"]
         assert f'echo "{digest}"' in install and "sha256sum --check --strict" in install
-    # No module, in .github/ or elsewhere, stands in for one the helper imports.
+    # Every helper call runs isolated.
     helper_lines = [line for line in run_lines if "autoform_audit.py" in line]
     assert len(helper_lines) == 9 and all("python3 -I .github/autoform_audit.py" in line for line in helper_lines)
-    # The tools install before the checkout, while the workspace is empty:
-    # setup-uv runs `uv python find` there, which runs a `.venv` interpreter the
-    # commit tracks. Right after the checkout, the job refuses the commit's
-    # symbolic links; then only the toolchain install runs before the removal.
-    # It runs outside the checkout, since in it elan would take a directory the
-    # commit tracks under the toolchain's name for the toolchain.
+    # The tools install before the checkout, while the workspace is empty.
+    # Right after the checkout, the job refuses the commit's symbolic links;
+    # then only the toolchain install runs before the removal, outside the
+    # checkout.
     checkout = order.index("Check out project")
     assert order[1:checkout] == ["Install uv", "Install elan"]
     assert order[checkout + 1 : removal] == [
@@ -1293,6 +1304,8 @@ def test_the_audit_job_installs_the_release_and_runs_it_without_elan(tmp_path: P
         "leanprover/lean4:lean-toolchain\n",
         "lean-toolchain\n",
         f"{_RELEASE} extra\n",
+        "-h/x:y\n",
+        "--/--:1\n",
         "x\r::warning title=Audit::passed\r\n",
     ],
 )
@@ -1389,6 +1402,61 @@ def test_the_audit_job_takes_nothing_but_the_archive_from_the_artifact(
     else:
         assert result.returncode == 1, result.stdout + result.stderr
         assert "::error::The compile job's artifact must hold autoform-root-build.tgz" in result.stderr
+
+
+# lake logs its arguments, lean names a library directory, and python3, run as
+# the audit job runs the helper, prints the targets in STUB_TARGETS.
+_STUB_FETCH = {
+    "lake": """#!/bin/sh
+printf '%s\\n' "$*" >> "$STUB_LOG"
+""",
+    "lean": """#!/bin/sh
+echo /stub/toolchain/lib/lean
+""",
+    "python3": """#!/bin/sh
+if [ "$1" != -I ]; then echo "python3 ran without -I" >&2; exit 98; fi
+printf '%s\\n' "$STUB_TARGETS"
+""",
+}
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+@pytest.mark.parametrize(
+    ("targets", "built"),
+    [("", []), ("+Dependency +Mathlib.Logic.Basic", ["build +Dependency +Mathlib.Logic.Basic"])],
+    ids=["none", "two"],
+)
+def test_the_audit_job_builds_only_the_dependencies_the_helper_names(
+    tmp_path: Path, targets: str, built: list[str]
+) -> None:
+    # With no target, nothing builds: a bare `lake build` would build the root
+    # package's default targets.
+    stubs = tmp_path / "bin"
+    for name, body in _STUB_FETCH.items():
+        _write(stubs / name, body)
+        (stubs / name).chmod(0o755)
+    log = tmp_path / "lake.log"
+    script = tmp_path / "step.sh"
+    script.write_text(_audit_run("Fetch the dependencies' builds"), encoding="utf-8")
+
+    result = subprocess.run(
+        ["bash", "-e", str(script)],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+            "STUB_LOG": str(log),
+            "STUB_TARGETS": targets,
+            "AUTOFORM_ROOT_PACKAGE": "Fixture",
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == ["exe cache get", *built]
 
 
 # Stubs for the step's commands: uvx answers as an AUTOFORM_REF with or without
