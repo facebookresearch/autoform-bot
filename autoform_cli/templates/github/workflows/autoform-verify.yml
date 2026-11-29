@@ -187,10 +187,10 @@ jobs:
           path: .lake/build/lib/lean/**/*.ilean
           include-hidden-files: true
 
-  # The audit runs on a fresh runner. Before Lake runs, it refuses a symbolic
-  # link the commit tracks outside a dependency inside the repository, and
-  # deletes the Lake state the commit tracks and the root package's Lean
-  # sources, so no root module compiles here. It fetches the toolchain and the
+  # The audit runs on a fresh runner. Before Lake runs, it refuses every
+  # symbolic link the commit tracks and deletes the Lake state the commit
+  # tracks; before Lake builds, it deletes the root package's Lean sources, so
+  # no root module compiles here. It fetches the toolchain and the
   # dependencies itself. The compile job ran the commit's code, which decides
   # every file of its artifact; this job takes only the archive from it, and
   # from the archive only the root package's .olean files, which the probe
@@ -250,13 +250,11 @@ jobs:
       # Lake follows a link to a module's source wherever it points, and finds
       # a module named under a root library through a directory link in it, so
       # a link to a file the commit does not hold, such as one the compile job
-      # left in its artifact, would compile as a root module here. A dependency
-      # inside the repository keeps the links inside it, since it builds here
-      # in any case.
+      # left in its artifact, would compile as a root module here.
       - name: Refuse symbolic links the commit tracks
         run: |
           set -euo pipefail
-          git ls-files -s -z | python3 -I .github/autoform_audit.py --refuse-symlinks lake-manifest.json
+          git ls-files -s -z | python3 -I .github/autoform_audit.py --refuse-symlinks
 
       # elan takes a toolchain name for a path first, so a directory the commit
       # tracks under the name in lean-toolchain, holding bin/lean, would be the
@@ -288,13 +286,16 @@ jobs:
           lean="$(ELAN_TOOLCHAIN="$toolchain" "$elan" which lean)"
           dirname "$lean" >> "$GITHUB_PATH"
 
-      # This runs before Lake does. Lake reads its configuration cache, package
-      # overrides, dependency checkouts and builds from .lake directories and
-      # the packages directory lake-manifest.json names, and a commit can track
-      # files there past .gitignore, so those files go. With the root package's
-      # Lean files gone, a target that resolves into the root package fails
-      # rather than compiles; the top-level lakefile.lean and the files of a
-      # dependency inside the repository stay. `lake clean` then deletes every
+      # Lake reads its configuration cache, package overrides, dependency
+      # checkouts and builds from .lake directories and the packages directory
+      # lake-manifest.json names, and a commit can track files there past
+      # .gitignore, so those files go before Lake runs. Lake then evaluates the
+      # root package's configuration, which fetches and builds nothing, for the
+      # path dependencies it requires: their files and the top-level
+      # lakefile.lean stay, and the other Lean files go, so a target that
+      # resolves into the root package fails rather than compiles. Lake reads
+      # an entry of lake-manifest.json only for a package a require names, so
+      # the manifest keeps no files. `lake clean` then deletes every
       # package's build directory, so no .olean committed to one is on the
       # probe's search path. With no manifest, Lake first resolves the
       # dependencies and runs their update hooks; Mathlib's would unpack its
@@ -308,7 +309,11 @@ jobs:
         run: |
           set -euo pipefail
           git ls-files -z | python3 -I .github/autoform_audit.py --remove-lake-state lake-manifest.json
-          git ls-files -z -- '*.lean' | python3 -I .github/autoform_audit.py --remove-root-sources lake-manifest.json
+          evaluated_config="$(mktemp "${RUNNER_TEMP:-/tmp}/autoform-lake-config.XXXXXX.toml")"
+          trap 'rm -f "$evaluated_config"' EXIT
+          rm -f "$evaluated_config"
+          lake translate-config toml "$evaluated_config"
+          git ls-files -z -- '*.lean' | python3 -I .github/autoform_audit.py --remove-root-sources "$evaluated_config"
           status=0
           MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean || status=$?
           if [ "$status" = 4 ]; then

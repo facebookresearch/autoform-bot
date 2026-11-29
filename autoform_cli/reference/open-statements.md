@@ -132,19 +132,19 @@ The `audit` job runs the audit on a fresh runner, after `compile`. It reports as
 `build`, so a ruleset requiring `build` requires the audit, which fails if
 `compile` does; no other job may report as `build` (rename the one in Lake's
 `lean_action_ci.yml`), as the audit's check appears only once `compile` ends.
-Before Lake runs, the job refuses the commit's symbolic links outside a
-dependency inside the repository, and deletes its files under `.lake` and the
-packages directory and its Lean files but the top-level `lakefile.lean` and such
-a dependency's, so no root module compiles there. From `compile` it takes only
-the archive, and from that the root package's `.olean` files, which the probe
-scans and replays. Root-package build-time IO thus cannot change the audit's
-inputs: its helper and probe, the toolchain, the dependencies' `.olean` files,
-and the blueprint. Lean does not check an `.olean`'s structure, so crafted bytes
-stay outside the guarantee; statement reviews are checked in `compile`. The
-audit trusts the dependencies, Mathlib's cache, the workflow as committed, the
-Lake configuration and manifest, which decide what runs there (a `lakefile.lean`
-and a dependency inside the repository do), GitHub's runners and artifacts, and
-the release `lean-toolchain` names, a fork's on GitHub included.
+Before Lake runs, the job refuses any symbolic link the commit tracks and
+deletes its files under `.lake` and the packages directory; then it deletes its
+Lean files but the top-level `lakefile.lean` and those of a path dependency the
+root package requires, so no root module compiles there. From `compile` it takes
+only the archive, and from that the root package's `.olean` files, which the
+probe scans and replays. Root-package build-time IO thus cannot change the
+audit's inputs: its helper and probe, the toolchain, the dependencies' `.olean`
+files, and the blueprint. Lean does not check an `.olean`'s structure, so
+crafted bytes stay outside the guarantee; statement reviews are checked in
+`compile`. The audit trusts the dependencies, Mathlib's cache, the workflow as
+committed, the Lake configuration and manifest, which decide what runs there (a
+`lakefile.lean` and a dependency inside the repository do), GitHub's runners and
+artifacts, and the release `lean-toolchain` names, a fork's on GitHub included.
 
 `autoform init` writes `.github/CODEOWNERS.autoform.example`; its comments say
 how to activate owner rules for the policy and `.github/`. Owner rules put

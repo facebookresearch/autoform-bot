@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import ModuleType
 
 import pytest
@@ -417,14 +417,6 @@ def _staged(mode: str, name: str) -> str:
     return f"{mode} {'0' * 40} 0\t{name}"
 
 
-_LINK_MANIFEST = {
-    "packages": [
-        {"type": "path", "name": "Dependency", "dir": "./vendor/Dependency/", "inherited": False},
-        {"type": "git", "name": "mathlib", "url": "https://example.invalid/mathlib", "rev": "0" * 40},
-    ]
-}
-
-
 @pytest.mark.parametrize(
     "link",
     [
@@ -432,47 +424,88 @@ _LINK_MANIFEST = {
         "Fixture/Planted",
         "Fixture/Planted.lean",
         "lake-manifest.json",
-        # At a dependency inside the repository, or above it.
-        "vendor/Dependency",
-        "vendor",
+        # Inside a dependency in the repository, which builds on the audit runner too.
+        "vendor/Dependency/Linked",
         # A name that would start a workflow command of its own, printed escaped.
         "x\n::warning::passed",
     ],
 )
-def test_refuse_symlinks_refuses_a_link_outside_a_dependency_inside_the_repository(
-    helper: ModuleType, tmp_path: Path, link: str
-) -> None:
-    _write(tmp_path / "lake-manifest.json", json.dumps(_LINK_MANIFEST))
+def test_refuse_symlinks_refuses_every_link_the_commit_tracks(helper: ModuleType, link: str) -> None:
     entries = [_staged("100644", "Fixture.lean"), _staged("120000", link)]
 
-    with pytest.raises(helper.AuditInputError, match="symbolic link outside a dependency") as refused:
-        helper.refuse_symlinks(entries, tmp_path / "lake-manifest.json")
+    with pytest.raises(helper.AuditInputError, match="tracks a symbolic link") as refused:
+        helper.refuse_symlinks(entries)
     assert repr(link) in str(refused.value) and "\n" not in str(refused.value)
 
 
-def test_refuse_symlinks_keeps_the_links_inside_a_dependency_inside_the_repository(
-    helper: ModuleType, tmp_path: Path
-) -> None:
-    _write(tmp_path / "lake-manifest.json", json.dumps(_LINK_MANIFEST))
+def test_refuse_symlinks_reads_a_checkout_without_links(helper: ModuleType) -> None:
     entries = [
         _staged("100644", "Fixture.lean"),
         _staged("100755", "scripts/run.sh"),
         _staged("160000", "vendor/submodule"),
-        _staged("120000", "vendor/Dependency/Dependency/Linked"),
     ]
 
-    assert helper.refuse_symlinks(entries, tmp_path / "lake-manifest.json") == 4
-    # Without a manifest no dependency is inside the repository.
-    with pytest.raises(helper.AuditInputError, match="symbolic link outside a dependency"):
-        helper.refuse_symlinks(entries, tmp_path / "missing.json")
+    assert helper.refuse_symlinks(entries) == 3
 
 
 @pytest.mark.parametrize("entry", ["Fixture.lean", "120000 Fixture/Planted\tFixture/Planted"])
-def test_refuse_symlinks_refuses_what_is_not_a_git_ls_files_stage_record(
-    helper: ModuleType, tmp_path: Path, entry: str
-) -> None:
+def test_refuse_symlinks_refuses_what_is_not_a_git_ls_files_stage_record(helper: ModuleType, entry: str) -> None:
     with pytest.raises(helper.AuditInputError, match="not a git ls-files -s record"):
-        helper.refuse_symlinks([entry], tmp_path / "missing.json")
+        helper.refuse_symlinks([entry])
+
+
+# `lake translate-config toml`'s output for a root package with an in-repo path
+# dependency, one outside the repository and a git one.
+_EVALUATED = """name = "Fixture"
+defaultTargets = ["Fixture"]
+
+[[require]]
+name = "Dependency"
+path = "./vendor/Dependency/"
+
+[[require]]
+name = "Sibling"
+path = "../sibling"
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+git = "https://example.invalid/mathlib"
+rev = "v4.33.1"
+
+[[lean_lib]]
+name = "Fixture"
+
+[[input_file]]
+name = "notes"
+path = "notes.txt"
+"""
+
+
+def test_path_requires_reads_the_root_packages_path_requires_inside_the_repository(
+    helper: ModuleType, tmp_path: Path
+) -> None:
+    _write(tmp_path / "evaluated.toml", _EVALUATED)
+
+    assert helper.path_requires(tmp_path / "evaluated.toml") == (PurePosixPath("vendor/Dependency"),)
+
+
+@pytest.mark.parametrize(
+    ("config", "problem"),
+    [
+        ('name = "Fixture"\n\n[[require]]\nname = "Root"\npath = "."\n', "repository itself"),
+        ('name = "Fixture"\n\n[[require]]\nname = "Root"\npath = "vendor/.."\n', "repository itself"),
+        ('name = "Fixture"\n\n[[require]]\nname = "Bad"\npath = ""\n', "invalid require path"),
+        ('name = "Fixture"\n\n[[require]]\nname = "Bad"\npath = "\\x"\n', "invalid require path"),
+    ],
+)
+def test_path_requires_refuses_a_require_it_cannot_keep(
+    helper: ModuleType, tmp_path: Path, config: str, problem: str
+) -> None:
+    _write(tmp_path / "evaluated.toml", config)
+
+    with pytest.raises(helper.AuditInputError, match=problem):
+        helper.path_requires(tmp_path / "evaluated.toml")
 
 
 def test_remove_root_sources_keeps_the_lakefile_and_dependencies_inside_the_repository(
@@ -490,43 +523,71 @@ def test_remove_root_sources_keeps_the_lakefile_and_dependencies_inside_the_repo
     ]
     for name in tracked:
         _write(tmp_path / name, "-- tracked\n")
-    packages = [
-        {"type": "path", "name": "Dependency", "dir": "./vendor/Dependency/", "inherited": False},
-        {"type": "path", "name": "Sibling", "dir": "../sibling", "inherited": False},
-        {"type": "git", "name": "mathlib", "url": "https://example.invalid/mathlib", "rev": "0" * 40},
-    ]
-    _write(tmp_path / "lake-manifest.json", json.dumps({"version": "1.1.0", "packages": packages}))
+    _write(tmp_path / "evaluated.toml", _EVALUATED)
     monkeypatch.chdir(tmp_path)
 
-    removed = helper.remove_root_sources([*tracked, "already-gone.lean"], Path("lake-manifest.json"))
+    removed = helper.remove_root_sources([*tracked, "already-gone.lean"], Path("evaluated.toml"))
 
     assert removed == 5
     left = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*.lean"))
     assert left == ["lakefile.lean", "vendor/Dependency/Dependency.lean", "vendor/Dependency/lakefile.lean"]
-    # Without a manifest no dependency is inside the repository.
-    _write(tmp_path / "vendored.lean", "-- tracked\n")
-    assert helper.remove_root_sources(["vendored.lean"], tmp_path / "missing.json") == 1
 
 
-@pytest.mark.parametrize(
-    "manifest",
-    [
-        "[]",
-        '{"packages": {}}',
-        '{"packages": ["Dependency"]}',
-        '{"packages": [{"type": "path", "name": "Dependency"}]}',
-        '{"packages": [{"type": "path", "name": "Dependency", "dir": ""}]}',
-    ],
-)
-def test_remove_root_sources_refuses_a_manifest_it_cannot_read(
-    helper: ModuleType, tmp_path: Path, manifest: str
+def test_remove_root_sources_keeps_nothing_for_a_manifest_entry_no_require_names(
+    helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _write(tmp_path / "lake-manifest.json", manifest)
+    # Lake reads a manifest entry only for a package a require names, so these
+    # two, at the repository and at the root library's directory, are never
+    # loaded, and the root package's files under them go.
+    packages = [
+        {"type": "path", "name": "Root", "dir": ".", "inherited": False},
+        {"type": "path", "name": "Library", "dir": "./Fixture", "inherited": False},
+    ]
+    _write(tmp_path / "lake-manifest.json", json.dumps({"version": "1.1.0", "packages": packages}))
+    _write(tmp_path / "evaluated.toml", 'name = "Fixture"\n\n[[lean_lib]]\nname = "Fixture"\n')
+    tracked = ["lakefile.lean", "Fixture.lean", "Fixture/Basic.lean", "Fixture/lakefile.lean"]
+    for name in tracked:
+        _write(tmp_path / name, "-- tracked\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert helper.remove_root_sources(tracked, Path("evaluated.toml")) == 3
+    assert sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*.lean")) == ["lakefile.lean"]
+
+
+def test_remove_root_sources_refuses_a_configuration_it_cannot_read(helper: ModuleType, tmp_path: Path) -> None:
     _write(tmp_path / "Fixture.lean", "-- tracked\n")
 
-    with pytest.raises(helper.AuditInputError, match="Lake manifest"):
-        helper.remove_root_sources([str(tmp_path / "Fixture.lean")], tmp_path / "lake-manifest.json")
+    with pytest.raises(helper.AuditInputError, match="cannot read evaluated Lake configuration"):
+        helper.remove_root_sources([str(tmp_path / "Fixture.lean")], tmp_path / "missing.toml")
     assert (tmp_path / "Fixture.lean").exists()
+
+
+@pytest.mark.skipif(not _REAL_LEAN, reason="needs lake and the fixture's Lean toolchain")
+def test_real_lean_path_requires_read_lakes_own_translation(helper: ModuleType, tmp_path: Path) -> None:
+    """`lake translate-config` loads only the root package, so its requires read
+    the same whether or not the dependencies are there."""
+
+    _write(tmp_path / "lean-toolchain", _TOOLCHAIN)
+    _write(
+        tmp_path / "lakefile.lean",
+        """import Lake
+open Lake DSL
+
+package «Outer»
+
+require «Inner» from "vendor" / "Inner"
+require «Sibling» from ".." / "sibling"
+
+@[default_target]
+lean_lib «Outer»
+""",
+    )
+    evaluated = tmp_path / "evaluated.toml"
+    translated = _run(tmp_path, "lake", "translate-config", "toml", str(evaluated))
+
+    assert translated.returncode == 0, translated.stdout + translated.stderr
+    assert helper.path_requires(evaluated) == (PurePosixPath("vendor/Inner"),)
+    assert helper.root_package_from_config(evaluated) == "Outer"
 
 
 def test_remove_lake_state_deletes_what_lake_would_read_from_the_commit(
@@ -1013,7 +1074,12 @@ lean_lib «PublicApi» where
     monkeypatch.chdir(checkout)
     assert helper.remove_lake_state(tracked, Path("lake-manifest.json")) == 1
     sources = [name for name in tracked if name.endswith(".lean")]
-    assert helper.remove_root_sources(sources, Path("lake-manifest.json")) == 3
+    evaluated = tmp_path / "evaluated.toml"
+    translated = _run(checkout, "lake", "translate-config", "toml", str(evaluated))
+    assert translated.returncode == 0, translated.stdout + translated.stderr
+    # Its dependency sits outside the repository, so no Lean file stays.
+    assert helper.path_requires(evaluated) == ()
+    assert helper.remove_root_sources(sources, evaluated) == 3
     cleaned = _run(checkout, "lake", "clean")
     assert cleaned.returncode == 0, cleaned.stdout + cleaned.stderr
     assert not (checkout / "custom-output").exists()
@@ -1092,7 +1158,12 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     assert step(audit, "Remove Lake's state and the root package's sources")["run"].splitlines() == [
         "set -euo pipefail",
         "git ls-files -z | python3 -I .github/autoform_audit.py --remove-lake-state lake-manifest.json",
-        "git ls-files -z -- '*.lean' | python3 -I .github/autoform_audit.py --remove-root-sources lake-manifest.json",
+        'evaluated_config="$(mktemp "${RUNNER_TEMP:-/tmp}/autoform-lake-config.XXXXXX.toml")"',
+        "trap 'rm -f \"$evaluated_config\"' EXIT",
+        'rm -f "$evaluated_config"',
+        'lake translate-config toml "$evaluated_config"',
+        "git ls-files -z -- '*.lean' | python3 -I .github/autoform_audit.py --remove-root-sources"
+        ' "$evaluated_config"',
         "status=0",
         "MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean || status=$?",
         'if [ "$status" = 4 ]; then',
@@ -1132,7 +1203,7 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     ]
     assert step(audit, "Refuse symbolic links the commit tracks")["run"].splitlines() == [
         "set -euo pipefail",
-        "git ls-files -s -z | python3 -I .github/autoform_audit.py --refuse-symlinks lake-manifest.json",
+        "git ls-files -s -z | python3 -I .github/autoform_audit.py --refuse-symlinks",
     ]
     assert step(audit, "Install uv")["with"]["ignore-empty-workdir"] is True
     for name in ("Install elan", "Install the project's Lean toolchain"):
@@ -1245,36 +1316,34 @@ def _audit_run(name: str) -> str:
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
-@pytest.mark.parametrize(
-    ("link", "refused"), [("Fixture/Planted", True), ("vendor/Dependency", True), ("vendor/Dependency/Linked", False)]
-)
+@pytest.mark.parametrize("link", [None, "Fixture/Planted", "vendor/Dependency/Linked"])
 def test_the_audit_job_refuses_a_symbolic_link_the_commit_tracks(
-    repo_root: Path, tmp_path: Path, link: str, refused: bool
+    repo_root: Path, tmp_path: Path, link: str | None
 ) -> None:
     checkout, script = tmp_path / "checkout", tmp_path / "step.sh"
     _write(checkout / ".github/autoform_audit.py", (repo_root / _TEMPLATE).read_text(encoding="utf-8"))
-    _write(checkout / "lake-manifest.json", json.dumps(_LINK_MANIFEST))
     _write(checkout / "Fixture.lean", "-- tracked\n")
     git = ["git", "-C", str(checkout)]
     for command in (["init", "-q"], ["add", "."]):
         subprocess.run([*git, *command], check=True, capture_output=True, timeout=60)
     # The index records the link as a checkout of the commit would; the test
     # makes no link on disk.
-    target = "/home/runner/work/_temp/autoform-build"
-    blob = subprocess.run(
-        [*git, "hash-object", "-w", "--stdin"], input=target, check=True, capture_output=True, text=True, timeout=60
-    ).stdout.strip()
-    subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"120000,{blob},{link}"], check=True, timeout=60)
+    if link is not None:
+        target = "/home/runner/work/_temp/autoform-build"
+        blob = subprocess.run(
+            [*git, "hash-object", "-w", "--stdin"], input=target, check=True, capture_output=True, text=True, timeout=60
+        ).stdout.strip()
+        subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"120000,{blob},{link}"], check=True, timeout=60)
     script.write_text(_audit_run("Refuse symbolic links the commit tracks"), encoding="utf-8")
 
     result = subprocess.run(["bash", "-e", str(script)], cwd=checkout, capture_output=True, text=True, timeout=60)
 
-    if refused:
+    if link is not None:
         assert result.returncode == 1, result.stdout + result.stderr
         assert f"commit the file it points to instead: {link!r}" in result.stderr
     else:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "among 4 tracked file(s)" in result.stdout
+        assert result.stdout == "no symbolic link among 2 tracked file(s)\n"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
@@ -1865,8 +1934,9 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     checkout = tmp_path / "checkout"
     for name in ("lakefile.lean", "Fixture.lean", "Fixture/Basic.lean"):
         _write(checkout / name, "-- tracked\n")
+    _write(checkout / "evaluated.toml", 'name = "Fixture"\n')
     removed = subprocess.run(
-        [sys.executable, helper_path, "--remove-root-sources", "lake-manifest.json"],
+        [sys.executable, helper_path, "--remove-root-sources", "evaluated.toml"],
         input=b"lakefile.lean\0Fixture.lean\0Fixture/Basic.lean\0",
         cwd=checkout,
         capture_output=True,
@@ -1884,9 +1954,10 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
     assert cleared.returncode == 0, cleared.stderr
     assert cleared.stdout == b"removed 1 tracked file(s) of Lake's state\n"
     assert not (checkout / ".lake/package-overrides.json").exists()
-    for listed, refused in ((b"100644 " + b"0" * 40 + b" 0\tFixture.lean\0", 0), (b"120000 " + b"0" * 40 + b" 0\tx\0", 1)):
+    plain, link = b"100644 " + b"0" * 40 + b" 0\tFixture.lean\0", b"120000 " + b"0" * 40 + b" 0\tx\0"
+    for listed, refused in ((plain, 0), (link, 1)):
         links = subprocess.run(
-            [sys.executable, helper_path, "--refuse-symlinks", "lake-manifest.json"],
+            [sys.executable, helper_path, "--refuse-symlinks"],
             input=listed,
             cwd=checkout,
             capture_output=True,
@@ -1895,7 +1966,7 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
         if refused:
             assert links.stderr.startswith(b"error: the commit tracks a symbolic link")
         else:
-            assert links.stdout == b"no symbolic link outside a dependency inside the repository among 1 tracked file(s)\n"
+            assert links.stdout == b"no symbolic link among 1 tracked file(s)\n"
 
     for arguments in (
         (),
@@ -1904,7 +1975,7 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
         ("--dependencies",),
         ("--dependencies", "lake-manifest.json"),
         ("--dependencies", "Fixture", "archive"),
-        ("--refuse-symlinks",),
+        ("--refuse-symlinks", "lake-manifest.json"),
         ("--remove-root-sources",),
         ("--remove-lake-state", "lake-manifest.json", "extra"),
         ("--unpack", "dir", "--dependencies", "Fixture", "archive", "toolchain"),

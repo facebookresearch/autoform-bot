@@ -15,10 +15,13 @@
   `.github/workflows/blueprint-pages.yml`, as `autoform init` now writes it. So
   does the `build` job in the `.github/workflows/lean_action_ci.yml` that
   `lake new` and `lake init` write: give it a `name:` of its own. The new
-  `compile` check can be required too. The audit refuses a symbolic link the
-  commit tracks outside a dependency inside the repository; commit the file it
-  points to instead. A project that commits no `lake-manifest.json` fails the
-  audit when a direct dependency's `lean-toolchain` is newer than its own: the
-  audit runs Lean without elan, so Lake cannot restart under the newer
-  toolchain. Commit the `lake-manifest.json` and `lean-toolchain` that
-  `lake update` writes (#888).
+  `compile` check can be required too. The audit refuses any symbolic link the
+  commit tracks: commit the file it points to instead. It keeps the Lean files
+  only of a path dependency that the root package's configuration requires, so
+  one that only another dependency requires fails the audit if the root package
+  imports it, directly or through that dependency: require it from the root
+  package too. A project that commits no `lake-manifest.json` fails the audit
+  when a direct dependency's `lean-toolchain` is newer than its own: the audit
+  runs Lean without elan, so Lake cannot restart under the newer toolchain.
+  Commit the `lake-manifest.json` and `lean-toolchain` that `lake update` writes
+  (#888).

@@ -2,15 +2,14 @@
 """Build a kernel-trust probe from the root package's packed ILean artifacts.
 
 The verify workflow's audit job runs this on a runner that never built the
-project. ``--refuse-symlinks`` first refuses a symbolic link the commit tracks
-outside a dependency inside the repository; ``--remove-lake-state`` and
-``--remove-root-sources`` delete from the checkout the Lake state the commit
-tracks and the root package's Lean files, so Lake reads no state the commit
-supplies and no root module can compile there; ``--dependencies`` names the
-modules outside the root package that it imports, for Lake to build there; and
-``--unpack DIR`` writes each root module's ``.olean`` files from the compile
-job's archive under ``DIR``, at the module's own path, and nothing else from
-it.
+project. ``--refuse-symlinks`` first refuses every symbolic link the commit
+tracks; ``--remove-lake-state`` and ``--remove-root-sources`` delete from the
+checkout the Lake state the commit tracks and the root package's Lean files,
+so Lake reads no state the commit supplies and no root module can compile
+there; ``--dependencies`` names the modules outside the root package that it
+imports, for Lake to build there; and ``--unpack DIR`` writes each root
+module's ``.olean`` files from the compile job's archive under ``DIR``, at the
+module's own path, and nothing else from it.
 
 The CI audit's user-facing contract, its status lines and its error messages
 are in Autoform's open-statements reference. What follows is how the probe this
@@ -84,6 +83,7 @@ _MAX_ILEAN_BYTES = 16 * 1024 * 1024
 # A module's .olean, and the two parts Lean also loads for a module-system file.
 _OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
 _TOP_LEVEL_NAME = re.compile(r'^name\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:#.*)?$')
+_REQUIRE_PATH = re.compile(r'^path\s*=\s*("(?:[^"\\]|\\.)*")$')
 _ASSUMPTIONS_SCHEMA = "autoform-assumptions/v1"
 #: The contract states of an article a Batteries wanted placeholder may back:
 #: neither its proof nor, for a definition, its statement is formalized, which is
@@ -356,48 +356,46 @@ def dependency_targets(archive: Path, root_package: str, lean_libdir: Path) -> t
     return tuple(sorted(targets))
 
 
-def refuse_symlinks(entries: Iterable[str], manifest: Path) -> int:
-    """Refuse a symbolic link the commit tracks outside a dependency inside the repository.
+def refuse_symlinks(entries: Iterable[str]) -> int:
+    """Refuse every symbolic link the commit tracks.
 
     *entries* are the checkout's ``git ls-files -s`` records. Lake follows a
     link to a module's source wherever it points, and finds a module named
     under a root library through any directory link in that library, so a link
     to a file the commit does not hold, such as one the compile job left in its
-    artifact, would compile as a root module on the audit runner. A dependency
-    that *manifest*, the root package's ``lake-manifest.json``, places inside
-    the repository keeps the links inside it, since Lake builds that
-    dependency there in any case; a link at its directory, or above it, is
-    refused. Returns how many entries it read.
+    artifact, would compile as a root module on the audit runner. Returns how
+    many entries it read.
     """
 
-    kept = _path_dependencies(manifest)
     count = 0
     for entry in entries:
         fields, tab, name = entry.partition("\t")
         if not tab or len(fields.split(" ")) != 3:
             raise AuditInputError(f"not a git ls-files -s record: {entry!r}")
-        path = PurePosixPath(name)
-        if fields.startswith("120000 ") and not any(directory in path.parents for directory in kept):
+        if fields.startswith("120000 "):
             raise AuditInputError(
-                "the commit tracks a symbolic link outside a dependency inside the repository, "
-                f"which the audit refuses; commit the file it points to instead: {name!r}"
+                "the commit tracks a symbolic link, which the audit refuses; "
+                f"commit the file it points to instead: {name!r}"
             )
         count += 1
     return count
 
 
-def remove_root_sources(paths: Iterable[str], manifest: Path) -> int:
+def remove_root_sources(paths: Iterable[str], config: Path) -> int:
     """Delete each listed Lean file but the root ``lakefile.lean`` and dependencies' files.
 
     *paths* are the checkout's tracked ``.lean`` files, relative to its root.
     The audit job does this before Lake builds anything, so no root module can
     compile on its runner: a target that resolves into the root package fails
-    instead, whatever named it. A dependency that *manifest*, the root
-    package's ``lake-manifest.json``, places inside the repository keeps its
-    files, and Lake builds it there like any other. Returns how many it deleted.
+    instead, whatever named it. A path dependency that *config*, Lake's
+    evaluated configuration of the root package, requires from inside the
+    repository keeps its files, and Lake builds it there like any other. The
+    requires come from the configuration and not from ``lake-manifest.json``:
+    Lake reads a manifest entry only for a package a require names. Returns how
+    many it deleted.
     """
 
-    kept = _path_dependencies(manifest)
+    kept = path_requires(config)
     removed = 0
     for name in paths:
         path = PurePosixPath(name)
@@ -405,6 +403,46 @@ def remove_root_sources(paths: Iterable[str], manifest: Path) -> int:
             continue
         removed += _unlink(name)
     return removed
+
+
+def path_requires(config: Path) -> tuple[PurePosixPath, ...]:
+    """The directories inside the repository that the root package requires path dependencies from.
+
+    *config* is ``lake translate-config toml``'s output, which writes each
+    require as a ``[[require]]`` table of ``key = value`` lines, a path one with
+    ``path``. A require from the repository itself is refused.
+    """
+
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise AuditInputError(f"cannot read evaluated Lake configuration: {exc}") from exc
+    paths: list[str] = []
+    in_require = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_require = stripped == "[[require]]"
+            continue
+        match = _REQUIRE_PATH.fullmatch(stripped) if in_require else None
+        if match is None:
+            continue
+        try:
+            path = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise AuditInputError("evaluated Lake configuration has an invalid require path") from exc
+        if not isinstance(path, str) or not path:
+            raise AuditInputError("evaluated Lake configuration has an invalid require path")
+        paths.append(path)
+    directories: list[PurePosixPath] = []
+    for path in paths:
+        normalized = PurePosixPath(posixpath.normpath(path))
+        if normalized == PurePosixPath("."):
+            raise AuditInputError("the root package requires a path dependency at the repository itself")
+        # Git tracks nothing outside the repository.
+        if not normalized.is_absolute() and normalized.parts[:1] != ("..",):
+            directories.append(normalized)
+    return tuple(directories)
 
 
 def remove_lake_state(paths: Iterable[str], manifest: Path) -> int:
@@ -432,7 +470,7 @@ def remove_lake_state(paths: Iterable[str], manifest: Path) -> int:
         )
         if ".lake" in path.parts or on_packages_path:
             doomed.append(name)
-    for directory in _path_dependencies(manifest, own=True):
+    for directory in _path_dependencies(manifest):
         in_packages = packages is not None and (directory == packages or packages in directory.parents)
         if ".lake" not in directory.parts and not in_packages:
             continue
@@ -474,13 +512,12 @@ def _packages_directory(manifest: Path) -> PurePosixPath | None:
     return normalized
 
 
-def _path_dependencies(manifest: Path, *, own: bool = False) -> tuple[PurePosixPath, ...]:
-    """The directories inside the repository of the manifest's path dependencies.
+def _path_dependencies(manifest: Path) -> tuple[PurePosixPath, ...]:
+    """The directories inside the repository of the manifest's path dependencies the root package requires itself.
 
-    With *own*, only those the root package requires itself. Lake marks every
-    other package inherited and records its directory under the package that
-    requires it; under ``.lake`` or the packages directory, that is normally a
-    git dependency's checkout, which Lake clones again.
+    Lake marks every other package inherited and records its directory under
+    the package that requires it; under ``.lake`` or the packages directory,
+    that is normally a git dependency's checkout, which Lake clones again.
     """
 
     if not manifest.exists():
@@ -493,7 +530,7 @@ def _path_dependencies(manifest: Path, *, own: bool = False) -> tuple[PurePosixP
     for package in packages:
         if not isinstance(package, dict):
             raise AuditInputError(f"Lake manifest has an invalid package entry: {manifest}")
-        if package.get("type") != "path" or (own and package.get("inherited") is not False):
+        if package.get("type") != "path" or package.get("inherited") is not False:
             continue
         directory = package.get("dir")
         if not isinstance(directory, str) or not directory:
@@ -510,13 +547,12 @@ def _paths_on_stdin() -> list[str]:
     return [os.fsdecode(raw) for raw in sys.stdin.buffer.read().split(b"\0") if raw]
 
 
-def _refuse_symlinks_listed_on_stdin(manifest: Path) -> str:
-    count = refuse_symlinks(_paths_on_stdin(), manifest)
-    return f"no symbolic link outside a dependency inside the repository among {count} tracked file(s)"
+def _refuse_symlinks_listed_on_stdin() -> str:
+    return f"no symbolic link among {refuse_symlinks(_paths_on_stdin())} tracked file(s)"
 
 
-def _remove_root_sources_listed_on_stdin(manifest: Path) -> str:
-    return f"removed {remove_root_sources(_paths_on_stdin(), manifest)} Lean file(s) of the root package"
+def _remove_root_sources_listed_on_stdin(config: Path) -> str:
+    return f"removed {remove_root_sources(_paths_on_stdin(), config)} Lean file(s) of the root package"
 
 
 def _remove_lake_state_listed_on_stdin(manifest: Path) -> str:
@@ -888,10 +924,16 @@ def main(argv: list[str] | None = None) -> int:
     reads = {
         "--root-package": root_package_from_config,
         "--policy": blueprint_policy,
-        "--refuse-symlinks": _refuse_symlinks_listed_on_stdin,
         "--remove-lake-state": _remove_lake_state_listed_on_stdin,
         "--remove-root-sources": _remove_root_sources_listed_on_stdin,
     }
+    if arguments == ["--refuse-symlinks"]:
+        try:
+            print(_refuse_symlinks_listed_on_stdin())
+        except AuditInputError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if len(arguments) == 2 and arguments[0] in reads:
         try:
             print(reads[arguments[0]](Path(arguments[1])))
@@ -931,9 +973,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "usage: autoform_audit.py --root-package EVALUATED_CONFIG\n"
             "   or: autoform_audit.py --policy BLUEPRINT_DIR\n"
-            "   or: autoform_audit.py --refuse-symlinks LAKE_MANIFEST < NUL_SEPARATED_LS_FILES_STAGE\n"
+            "   or: autoform_audit.py --refuse-symlinks < NUL_SEPARATED_LS_FILES_STAGE\n"
             "   or: autoform_audit.py --remove-lake-state LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
-            "   or: autoform_audit.py --remove-root-sources LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
+            "   or: autoform_audit.py --remove-root-sources EVALUATED_CONFIG < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --dependencies ROOT_PACKAGE ROOT_BUILD_ARCHIVE LEAN_LIBDIR\n"
             "   or: autoform_audit.py [--unpack DIR] ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
             "   or: autoform_audit.py [--unpack DIR] --targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
