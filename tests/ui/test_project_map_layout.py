@@ -148,6 +148,24 @@ def test_children_fill_their_parent_without_moving_it() -> None:
     """)
 
 
+def test_a_parts_own_results_take_their_place_in_its_childrens_dependency_order() -> None:
+    """The payload files no edge between a part's own results and its children (#884), so the order reads them from the
+    part's boundary edges and the chains of parts around their other ends."""
+    _run(r"""
+    const parent = {x: 0, y: 0, w: 900, h: 600, unit: 1, band: 52, depth: 1};
+    const children = ['p/c0', 'p/c1', 'p/c2', 'p/c3'].map(id => summary(id, 5));
+    const part = extra => Object.assign({part: summary('p', 25), children, edges: [], results: [{id: 'p/a'}, {id: 'p/b'}]}, extra);
+    const order = data => readingOrder(L.packPart(data, parent, DESKTOP));
+    // Linked with no child, the own results come first, as they always did.
+    assert.deepEqual(order(part({})), ['p#results', 'p/c0', 'p/c1', 'p/c2', 'p/c3']);
+    // Using a result deep in c3 and used by one in c0, they come after c3 and before c0; a link to a result outside the
+    // part weighs nothing here.
+    const outside = [['p/c0/x', 'x', ['p', 'p/c0']], ['p/c3/d/y', 'y', ['p', 'p/c3', 'p/c3/d']], ['q/z', 'z', ['q']]];
+    const edges = [['p/a', 'p/c3/d/y', 0, 1], ['p/c0/x', 'p/b', 1, 0], ['p/a', 'q/z', 9, 0]];
+    assert.deepEqual(order(part({boundary_edges: edges, outside})), ['p/c1', 'p/c2', 'p/c3', 'p#results', 'p/c0']);
+    """)
+
+
 def test_a_flat_part_with_one_dominant_child_keeps_every_box_in_shape() -> None:
     _run(r"""
     const parent = {x: 0, y: 0, w: 700, h: 190, unit: 0.75, band: 52, depth: 2};

@@ -253,6 +253,7 @@
   }
   // A part's children and its own results, once both its box and its file are known.
   function packChildren(record) {
+    if (record && record.data) linksFromOwn(record);
     if (!record || !record.box || !record.data) return;
     var boxes = L.packPart(record.data, record.box, stageSize);
     record.kids.forEach(function (id) { part(id).box = boxes[id] || null; });
@@ -263,7 +264,106 @@
     record.view = record.ownBox && results.length ?
       L.layoutCommunity(results, record.data.result_edges || [], record.data.boundary_edges || [], record.ownBox) : null;
     record.results.forEach(function (id) { var entry = model.results.get(id); if (entry) entry.box = record.view ? record.view.cards[id] || null : null; });
+    ownPart(record);
     record.kids.forEach(function (id) { if (part(id).data) packChildren(part(id)); });
+  }
+  // As many neighbours as the server lists in each direction of a part's links (project_map.TOP_LINKS).
+  var LINKS_LISTED = 8;
+  // A part's own results beside its children are a part of their own on the map, "<part>#results", which a click picks
+  // and opens as it does a part. The server files no link for them (a result straight in a part and one in a child of
+  // it have that part as their common ancestor), so their links come from the part's boundary edges and the chain of
+  // parts around each edge's other end. They sit one level below the part, beside its children, and name what the
+  // server's links name for a part there: the other end's part at that depth, or its deepest part where that is
+  // shallower, which, for a result straight in a part around this one, is that part's own results. So the rows depend
+  // only on the part's file; titles the map has not loaded come with search (titleOwn). The parts inside it that its
+  // results link with list it in turn (linksFromOwn). The record stays out of the part's kids, which the layout packs
+  // and the map draws as parts.
+  function ownPart(record) {
+    var id = record.id + "#results", own = part(id), data = record.data, results = data.results || [];
+    if (!record.ownBox || !record.kids.length || !results.length) { if (own) own.box = null; return; }
+    if (!own) {
+      var mine = new Set(results.map(function (row) { return row.id; })), around = chainOf(record.id), depth = around.length;
+      var chains = new Map((data.outside || []).map(function (row) { return [row[0], row[2]]; }));
+      var named = {uses: new Map(), used_by: new Map()}, back = new Map(), parents = new Map(), titles = new Map();
+      data.links.uses.concat(data.links.used_by).forEach(function (row) { titles.set(row[0], row[1]); });
+      (data.boundary_edges || []).forEach(function (edge) {
+        var userMine = mine.has(edge[0]), other = userMine ? edge[1] : edge[0], chain = chains.get(other);
+        if (!chain || userMine === mine.has(edge[1])) return;
+        var level = Math.min(depth, chain.length - 1), at = chain[level];
+        if (around.indexOf(at) >= 0) at += "#results";
+        else parents.set(at, level ? chain[level - 1] : null);
+        var table = named[userMine ? "uses" : "used_by"];
+        (table.get(at) || table.set(at, new Set()).get(at)).add(other);
+        if (chain[depth - 1] === record.id) chain.slice(depth).forEach(function (holder) {
+          var counts = back.get(holder) || back.set(holder, {uses: new Set(), usedBy: new Set()}).get(holder);
+          counts[userMine ? "usedBy" : "uses"].add(userMine ? edge[0] : edge[1]);
+        });
+      });
+      // Most results first, then the part's own reading order for its children, then ids: the map does not know where
+      // a part outside reads.
+      var rank = function (at) { var k = record.kids.indexOf(at); return k < 0 ? Infinity : k; };
+      var rows = function (table) {
+        return Array.from(table.keys()).map(function (at) { return [at, null, null, table.get(at).size]; })
+          .sort(function (a, b) { return b[3] - a[3] || rank(a[0]) - rank(b[0]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); });
+      };
+      var uses = rows(named.uses), usedBy = rows(named.used_by), status = {};
+      results.forEach(function (row) { status[String(row.status)] = (status[String(row.status)] || 0) + 1; });
+      own = {id: id, parent: record.id, loading: null, box: null, ownBox: null, view: null, kids: [], results: [], back: back,
+        parents: parents, titles: titles,
+        summary: {id: id, title: record.summary.title + " itself", results: results.length, status: status, parts: 0,
+          api: [], api_total: 0, imports_total: 0, file: record.summary.file},
+        data: {links: {uses: uses.slice(0, LINKS_LISTED), uses_total: uses.length,
+          used_by: usedBy.slice(0, LINKS_LISTED), used_by_total: usedBy.length}}};
+      model.parts.set(id, own);
+      titleOwn(own);
+      back.forEach(function (counts, holder) { if (part(holder) && part(holder).data) linksFromOwn(part(holder)); });
+    }
+    own.box = record.ownBox;
+  }
+  // An own part's rows get the titles of the parts they name, and of those parts' parents, from the parts the map has
+  // loaded, the part's own links or search; while search loads, a row the map knows no title for shows its id.
+  function titleOwn(own) {
+    var missing = false;
+    function titleOf(at) {
+      var folder = /#results$/.test(at) && part(at.slice(0, -"#results".length));
+      if (folder) return folder.summary.title + " itself";
+      var row = model.search && model.search.partById.get(at);
+      return part(at) ? part(at).summary.title : own.titles.has(at) ? own.titles.get(at) : row ? row[1] : null;
+    }
+    own.data.links.uses.concat(own.data.links.used_by).forEach(function (row) {
+      var title = titleOf(row[0]), parent = own.parents.get(row[0]);
+      row[1] = title === null ? row[0] : title;
+      row[2] = parent ? titleOf(parent) : null;
+      missing = missing || title === null || Boolean(parent) && row[2] === null;
+    });
+    if (missing && !model.search) {
+      loadSearch().then(function () { titleOwn(own); if (shownPart === own.id) shownPart = null; schedule(); }, function () { /* ids stay */ });
+    }
+  }
+  // A part inside another lists the other's own results among its links, once, where its results link with them. Their
+  // title names the part they are in, so the row needs no parent's title.
+  function linksFromOwn(record) {
+    var links = record.data.links;
+    if (!links || record.id === ROOT) return;
+    chainOf(record.parent).forEach(function (around) {
+      var own = part(around + "#results"), counts = own && own.back && own.back.get(record.id);
+      if (!counts || (record.fromOwn || (record.fromOwn = new Set())).has(own.id)) return;
+      record.fromOwn.add(own.id);
+      [["uses", counts.uses], ["used_by", counts.usedBy]].forEach(function (pair) {
+        if (pair[1].size) addLink(links, pair[0], [own.id, own.summary.title, null, pair[1].size]);
+      });
+    });
+  }
+  // A row joins a part's links by its count. Where the list is full, as the server cuts it, it joins only with more
+  // links than the last listed, which then goes.
+  function addLink(links, key, row) {
+    var rows = links[key], total = links[key + "_total"] || rows.length, at = 0;
+    var cut = total > rows.length || rows.length >= LINKS_LISTED;
+    while (at < rows.length && rows[at][3] >= row[3]) at++;
+    links[key + "_total"] = total + 1;
+    if (cut && at >= rows.length) return;
+    rows.splice(at, 0, row);
+    if (cut) rows.pop();
   }
 
   // ---------------------------------------------------------------- page shell
@@ -546,6 +646,7 @@
       }
       if (!open) return;
       record.kids.forEach(function (id) { visit(part(id)); });
+      drawOwnBox(record);
       if (record.view) communities.push(record);
       // Beside other children, a part's own results have a band of their own to name them.
       if (record.ownBox && record.ownBox.band && record.kids.length && screenBox(record.ownBox).w >= LABEL_MIN_W) labelBoxes[record.id + "#results"] = record.ownBox;
@@ -609,6 +710,27 @@
       placeRect(mini, screenBox(kid.box));
     });
   }
+  // An open part's own results beside its children, as a part of their own (ownPart): a box under their cards, which a
+  // click beside the cards picks. Transparent, it is outlined only while hovered, focused, picked, the view's part, or
+  // a neighbour of the part shown (project-map.css).
+  function drawOwnBox(record) {
+    var own = part(record.id + "#results");
+    if (!own || !own.box) return;
+    var b = screenBox(own.box);
+    if (!onScreen(b)) return;
+    // As wide as the stage, its outline would read as a rule across it, as on a part (drawPart).
+    var wide = b.x <= 0 && b.x + b.w >= size.w;
+    var holder = keep(partLayer, "part:" + own.id, "g", {
+      class: "pm-part pm-own" + (state.focusPart === own.id ? " pm-focus" : "") +
+        (!state.selected && state.links && state.links.has(own.id) ? " pm-" + state.links.get(own.id) : "") +
+        (state.linkHover === own.id ? " pm-link-hover" : "") + (state.picked === own.id ? " pm-picked" : "") +
+        (wide ? " pm-stage-wide" : ""),
+      tabindex: 0, role: "button", "data-part": own.id, "aria-label": plain(own.summary.title) + ", " + num(own.summary.results) + " results"});
+    var shape = holder.firstChild || holder.appendChild(svg("rect"));
+    placeRect(shape, b);
+    shape.setAttribute("rx", clamp(Math.min(b.w, b.h) * 0.05, 1.5, 10));
+    if (!holder.querySelector("title")) holder.appendChild(svg("title")).textContent = plain(own.summary.title);
+  }
   // An orthogonal route as a screen path, its corners rounded to radius.
   function routePath(points, radius) {
     var pts = [];
@@ -671,7 +793,7 @@
       var title = plain(record.summary.title), name = plain(end.tile.summary.title);
       var count = num(end.count) + (end.count === 1 ? " result" : " results");
       setText(path.firstChild || path.appendChild(svg("title")),
-        end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + " use " + title);
+        end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + (end.count === 1 ? " uses " : " use ") + title);
     });
   }
   // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Both
@@ -768,9 +890,11 @@
     var pad = 10, width = b.w - 2 * pad, cls = (dim ? " pm-dimmed" : "") + (arriving ? " pm-arriving" : ""), most = whole ? Infinity : b.h >= 58 ? 2 : 1;
     var lines = whole ? wholeTitle(row.title, b.w) : wrap(plain(row.title), Math.max(4, Math.floor(width / CARD_EM)), most);
     // The card's fill says it is finished, the common case; the status line names any other status, or where the
-    // project tracks no Lean, the result's kind.
-    var stub = view.stubs[row.id], meta = b.h < 52 ? "" : [group(row.status) === "done" ? "" : standing(row),
-      stub && stub.usedBy ? "used " + num(stub.usedBy) + "× elsewhere" : ""].filter(Boolean).join(" · ");
+    // project tracks no Lean, the result's kind, then its links outside its box, both ways.
+    var stub = view.stubs[row.id], chars = Math.max(4, Math.floor(width / CARD_META_EM));
+    var meta = b.h < 52 ? "" : wholeParts([group(row.status) === "done" ? "" : standing(row),
+      stub && stub.usedBy ? "used " + num(stub.usedBy) + "× elsewhere" : "",
+      stub && stub.uses ? "uses " + num(stub.uses) + " elsewhere" : ""], chars);
     var tex = hasMath(row.title), centred = whole && !tex;
     var top = centred ? b.y + Math.max(0, (b.h - cardTextHeight(lines.length, meta)) / 2) : b.y;
     if (whole && tex) most = Math.max(1, Math.floor((b.h - cardTextHeight(1, meta)) / 17) + 1);
@@ -780,9 +904,16 @@
     });
     if (meta) {
       var metaY = centred ? top + pad + 13 + 17 * (lines.length - 1) + 18 : b.y + b.h - pad;
-      setText(keep(labelLayer, "cm:" + row.id, "text", {x: b.x + pad, y: metaY, class: "pm-card-meta" + cls}), clip(meta, Math.max(4, Math.floor(width / CARD_META_EM))));
+      setText(keep(labelLayer, "cm:" + row.id, "text", {x: b.x + pad, y: metaY, class: "pm-card-meta" + cls}), clip(meta, chars));
     }
     return true;
+  }
+  // A status line's parts, joined while they fit in chars, so each shows whole or not at all; a first part longer than
+  // the line is cut where it is drawn.
+  function wholeParts(parts, chars) {
+    return parts.filter(Boolean).reduce(function (line, text) {
+      return !line ? text : line.length <= chars && line.length + 3 + text.length <= chars ? line + " · " + text : line;
+    }, "");
   }
   // Titles and progress in each box's header band, where the layout module finds room for them. A closed tile's title
   // wraps down the tile, up to the lines the module allows. A title the module puts over a box's content (its band still
@@ -962,9 +1093,13 @@
     for (var at = position; at >= 0; at = rows[at][3]) chain.unshift(rows[at][0]);
     return chain;
   }
-  // Any part, loaded or not, with its chain loaded: search knows every part's chain.
+  // Any part, loaded or not, with its chain loaded: search knows every part's chain. A part's own results are a part
+  // once that part has loaded (ownPart).
   function ensurePart(id) {
     if (part(id)) return ensureChain(chainOf(id));
+    if (/#results$/.test(id)) {
+      return ensurePart(id.slice(0, -"#results".length)).then(function () { if (!part(id)) throw new Error("Unknown part " + id); });
+    }
     return loadSearch().then(function () {
       var row = model.search.partById.get(id);
       if (!row) throw new Error("Unknown part " + id);
@@ -1662,6 +1797,8 @@
     if (!record || state.selected || shownPart === record.id) return;
     shownPart = record.id;
     reader.scrollTop = 0;
+    // Parts its rows name may have loaded since it was built.
+    if (record.titles) titleOwn(record);
     var links = record.id !== ROOT && record.data && record.data.links;
     state.links = links ? new Map() : null;
     if (links) {
@@ -2232,7 +2369,7 @@
     var mid = toWorld(size.w / 2, size.h / 2);
     for (;;) {
       var best = null;
-      record.results.map(function (id) { return model.results.get(id); }).concat(record.kids.map(part)).forEach(function (item) {
+      cardsOf(record).map(function (id) { return model.results.get(id); }).concat(record.kids.map(part)).forEach(function (item) {
         if (item && item.box && (!best || distance(item.box, mid) < distance(best.box, mid))) best = item;
       });
       if (!best) return {item: record, owner: record};
@@ -2240,9 +2377,13 @@
       record = best;
     }
   }
+  // A part's own cards; a part's own results (ownPart) are its folder's.
+  function cardsOf(record) {
+    return /#results$/.test(record.id) && part(record.parent) ? part(record.parent).results : record.results;
+  }
   // The box around a part's own cards and parts, or its own box when it has none.
   function contentBox(record) {
-    var boxes = record.results.map(function (id) { var entry = model.results.get(id); return entry && entry.box; })
+    var boxes = cardsOf(record).map(function (id) { var entry = model.results.get(id); return entry && entry.box; })
       .concat(record.kids.map(function (id) { return part(id) && part(id).box; })).filter(Boolean);
     if (!boxes.length) return record.box;
     var x0 = Math.min.apply(null, boxes.map(function (b) { return b.x; })), y0 = Math.min.apply(null, boxes.map(function (b) { return b.y; }));
@@ -2337,7 +2478,7 @@
     if (!part(ROOT)) return;
     missed = size.w <= 1;
     if (missed) return;
-    if (id && id === fromBook && (state.selected === id || state.picked === id || state.focusPart === id)) return;
+    if (id && id === fromBook && [state.selected, state.picked, state.focusPart].some(function (at) { return at === id || at === id + "#results"; })) return;
     fromBook = id || null; reading = null;
     // While a local graph is open, the book's next result becomes its focus, and the book showing its focus again (a
     // stage shown or packed again) is no move; anything else closes it. While it is still on the result it opened on,
@@ -2414,8 +2555,9 @@
       return usualPath(id);
     });
   }
-  // project_map.py names the parts it makes up "region:..." or ".../~n": they, and the map's own root, have no page.
-  function hasPage(id) { return id !== ROOT && !/^region:|\/~/.test(id); }
+  // project_map.py names the parts it makes up "region:..." or ".../~n", and the map a part's own results
+  // "<part>#results": they, and the map's own root, have no page.
+  function hasPage(id) { return id !== ROOT && !/^region:|\/~|#results$/.test(id); }
   // Search lists every part, loaded or not.
   function knownPart(id) { return Boolean(part(id) || model.search && model.search.partById.has(id)); }
   // A page the map has no card for, such as an article that states nothing, opens the part whose folder holds it.
@@ -2426,6 +2568,8 @@
   // Embedded, a part the reader picks, opens or goes up to on the map opens its page in the book, as a picked result
   // does.
   function tell(id) {
+    // A part's own results are written on its page.
+    if (/#results$/.test(id || "")) id = id.slice(0, -"#results".length);
     if (!embedded || !id || id === fromBook || !hasPage(id)) return;
     fromBook = id;
     // Focus stays on the map, so the part can be opened there next.

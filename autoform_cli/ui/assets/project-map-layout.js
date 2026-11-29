@@ -247,7 +247,8 @@
   // A part's children inside its box, when its file loads. A part that also holds results of its
   // own opens with an "own results" box, keyed by the part id with "#results" appended; beside
   // other children it has a band for the page's title for it, and alone it is the part's whole
-  // content.
+  // content. Beside other children it takes its place in their dependency order, by the links
+  // between its results and theirs, and comes first where that leaves the order open.
   function packPart(partData, box, stage) {
     var items = summaries(partData.children || []), own = (partData.results || []).length;
     var id = partData.part.id, ownId = id + "#results", content = contentOf(box), boxes = {};
@@ -256,14 +257,37 @@
       if (own) boxes[ownId] = Object.assign({depth: box.depth + 1, parent: id, own: true, unit: unit, row: 0, band: 0, pad: 0}, content);
       return boxes;
     }
-    var order = dependencyOrder(items, partData.edges || []), weights = weightsOf(items), titles = titlesOf(items);
-    if (own) { order.unshift(ownId); weights.set(ownId, own); }
+    var order = own ? dependencyOrder([{id: ownId}].concat(items), (partData.edges || []).concat(ownEdges(partData)))
+      : dependencyOrder(items, partData.edges || []);
+    var weights = weightsOf(items), titles = titlesOf(items);
+    if (own) weights.set(ownId, own);
     var packed = packOrdered(order, weights, titles, content, unit);
     for (var child in packed) {
       boxes[child] = Object.assign({depth: box.depth + 1, parent: id}, packed[child]);
       if (child === ownId) boxes[child].own = true;
     }
     return boxes;
+  }
+
+  // The links between a part's own results and its children, as edges [user, used, statement,
+  // proof] between its "#results" box and each child, weighed as the payload weighs its children's
+  // edges. The payload files none: a child's result and one of the part's own share the part as
+  // their common ancestor. Each comes from one of the part's boundary edges, whose other end's
+  // chain of parts (`outside`, outermost first) names the child holding it.
+  function ownEdges(partData) {
+    var id = partData.part.id, ownId = id + "#results", chains = new Map(), pairs = new Map();
+    var mine = new Set((partData.results || []).map(function (row) { return row.id; }));
+    (partData.outside || []).forEach(function (row) { chains.set(row[0], row[2]); });
+    (partData.boundary_edges || []).forEach(function (edge) {
+      var userMine = mine.has(edge[0]);
+      if (userMine === mine.has(edge[1])) return;
+      var chain = chains.get(userMine ? edge[1] : edge[0]) || [], at = chain.indexOf(id);
+      if (at < 0 || at + 1 >= chain.length) return;
+      var ends = userMine ? [ownId, chain[at + 1]] : [chain[at + 1], ownId], key = ends.join("\n");
+      var weights = pairs.get(key) || pairs.set(key, [ends[0], ends[1], 0, 0]).get(key);
+      weights[2] += edge[2] || 0; weights[3] += edge[3] || 0;
+    });
+    return Array.from(pairs.values());
   }
 
   // One route per linked sibling pair, from the used part to its user; a pair linked both ways is
