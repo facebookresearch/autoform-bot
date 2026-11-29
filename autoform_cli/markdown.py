@@ -2381,15 +2381,21 @@ def _link_candidates(text: str) -> dict[int, str]:
 def _link_converter() -> pymarkdown.Markdown:
     """The site's converter, but with code left unhighlighted: no link depends on Pygments, which is slow.
 
-    ``pymdownx.superfences`` takes its highlight settings from the disabled ``pymdownx.highlight`` it registers, at
-    its first fence; these are that extension's own, with ``use_pygments`` off.
+    ``pymdownx.superfences`` reads the site's highlight settings from the disabled ``pymdownx.highlight`` it
+    registers, so it takes the fences the site takes, a ``title``, ``linenums`` or ``hl_lines`` option included. Only
+    the highlighter it builds for each fence runs with ``use_pygments`` off.
     """
 
     converter = site_converter()
     for extension in converter.registeredExtensions:
         if isinstance(extension, HighlightExtension):
-            settings = {**extension.get_pymdownx_highlight_settings(), "use_pygments": False}
-            extension.get_pymdownx_highlight_settings = lambda settings=settings: settings
+
+            def unhighlighted(
+                *args: object, highlighter: type = extension.get_pymdownx_highlighter(), **settings: object
+            ) -> object:
+                return highlighter(*args, **{**settings, "use_pygments": False})
+
+            extension.get_pymdownx_highlighter = lambda unhighlighted=unhighlighted: unhighlighted
     return converter
 
 

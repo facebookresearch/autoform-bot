@@ -505,6 +505,15 @@ def test_a_coverage_link_the_site_reads_otherwise_on_a_line_warns_in_audit(
     assert warnings == [("coverage/README.md", warning)]
 
 
+@pytest.mark.parametrize("option", ['title="Top.lean"', 'linenums="1"', 'hl_lines="1"'])
+def test_a_fence_with_an_option_hides_no_link(tmp_path: Path, option: str) -> None:
+    # Material's code-block options: the site takes the fence, and the sections after it, as written.
+    top = f"A sentence.\n\n```lean {option}\ntheorem x : 1 = 1 := rfl\n```\n\n## Depends on\n\n- [Base](base.md)\n\n"
+    blueprint = _vault(tmp_path, top + "## Lean\n\n```lean\nexample : True := trivial\n```\n")
+
+    assert _warnings(blueprint) == []
+
+
 def test_a_page_the_site_s_converter_cannot_read_warns(tmp_path: Path) -> None:
     blueprint = _vault(tmp_path, "## Depends on\n\n" + "- " * 500 + "[Base](base.md)\n")
 
@@ -766,6 +775,27 @@ def test_a_heading_the_site_names_otherwise_warns_once_for_a_reference_link_belo
 def test_a_heading_holding_a_link_is_named_for_it_and_the_links_below(tmp_path: Path, top: str, written: str) -> None:
     # A rule typed straight under a line that holds a link makes that line a heading the site reads.
     assert _warnings(_vault(tmp_path, top, c="# C\n")) == [
+        f"top: {written} as a heading and autoform does not; from 0.9.0 sections follow the site's headings, so the "
+        "links below it leave '## Depends on'"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("comment", "heading", "written"),
+    [
+        ("<!--\n" + "a line\n" * 8 + "-->\n", "Notes\n---", "line 20: the site reads 'Notes' over '---'"),
+        ("<!-- a note\nover two lines -->", "Notes\n---", "line 11: the site reads 'Notes' over '---'"),
+        ("<!--\na line\n-->\n", "> ## Notes", "line 13: the site reads '> ## Notes'"),
+    ],
+    ids=["long", "joining", "quoted"],
+)
+def test_a_heading_below_a_comment_over_several_lines_is_named(
+    tmp_path: Path, comment: str, heading: str, written: str
+) -> None:
+    # The site drops the comment with its line breaks; the heading keeps its own line.
+    top = f"## Depends on\n\n[Lemma](lemma.md)\n\n{comment}\n{heading}\n\n[Base](base.md)\n"
+
+    assert _warnings(_vault(tmp_path, top)) == [
         f"top: {written} as a heading and autoform does not; from 0.9.0 sections follow the site's headings, so the "
         "links below it leave '## Depends on'"
     ]
@@ -1034,21 +1064,27 @@ def test_the_link_converter_is_the_site_s_but_for_highlighting(monkeypatch: pyte
             for registry in found
         ]
 
-    def highlight(converter: object) -> dict[str, object]:
+    def highlight(converter: object) -> HighlightExtension:
         [extension] = [e for e in converter.registeredExtensions if isinstance(e, HighlightExtension)]
-        return extension.get_pymdownx_highlight_settings()
+        return extension
 
     assert processors(links) == processors(site)
     assert [(type(e), e.getConfigs()) for e in links.registeredExtensions] == [
         (type(e), e.getConfigs()) for e in site.registeredExtensions
     ]
-    assert highlight(links) == {**highlight(site), "use_pygments": False}
-    assert highlight(site)["use_pygments"]
-    # The links it reads are the site converter's, on pages with fences and indented code too.
+    # Superfences takes the fences the site takes; only the highlighter it builds skips Pygments.
+    assert highlight(links).get_pymdownx_highlight_settings() == highlight(site).get_pymdownx_highlight_settings()
+    assert highlight(site).get_pymdownx_highlight_settings()["use_pygments"]
+    assert not highlight(links).get_pymdownx_highlighter()(use_pygments=True).use_pygments
+    # The links it reads are the site converter's, on pages with fences, fences with options and indented code too.
     pages = [page for page, _ in LINK_CORPUS + LINK_DESTINATIONS]
     pages.append(
         "```lean\ntheorem x : 1 = 1 := rfl\n```\n\n    [code](c.md)\n\n> ```\n> [q](q.md)\n> ```\n\n[a](a.md)\n"
     )
+    for option in ('title="A.lean"', 'linenums="1"', 'hl_lines="1"', 'linenums="2" hl_lines="1" title="A.lean"'):
+        pages.append(
+            f"```lean {option}\nexample : True := trivial\n```\n\n## Depends on\n\n- [a](a.md)\n\n```lean\n```\n"
+        )
     unhighlighted = [site_links(page) for page in pages]
     monkeypatch.setattr(markdown_module, "_link_converter", markdown_module._converter)
     assert unhighlighted == [site_links(page) for page in pages]

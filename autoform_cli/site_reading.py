@@ -36,8 +36,10 @@ from .markdown import (
     PAGE_HEADER,
     SiteLink,
     SiteReadingError,
+    _comments_blanked,
     _heading_text,
     _is_hidden_path,
+    _page_start,
     _site_tree,
     content_lines,
     local_target_issue,
@@ -175,7 +177,8 @@ def warnings(
         text, links, _ = site_read[node_id]
         lines = text.splitlines()
         shown_lines = content_lines(text)
-        names = cache(partial(_site_heading_name, published_page(text).removeprefix(PAGE_HEADER).split("\n")))
+        page = published_page(text).removeprefix(PAGE_HEADER)
+        names = cache(partial(_site_heading_name, _published_lines(text), page))
         grouped: dict[tuple[object, ...], tuple[int, str, list[tuple[str | None, str | None]]]] = {}
         placed: list[tuple[_Change, tuple[int, str | None, str | None] | None]] = []
         # A link the loader reads under another heading that the site refuses there warns once, at the link.
@@ -583,11 +586,20 @@ def _heading(
     )
 
 
-def _site_heading_name(published: list[str], index: int) -> str | None:
-    """The name the site gives a heading written on line *index* of a page, *published* as :func:`published_page`
-    gives it, header gone: the site's converter reads that line, and the rule under it for a setext heading, alone.
-    The page follows when the line holds a '[', for the definitions a reference in it reads. None where the line
-    makes no heading."""
+def _published_lines(text: str) -> list[str]:
+    """The lines of the page :func:`published_page` publishes for *text*, header gone, each at its line in *text*:
+    the frontmatter and the comments it leaves out are blanked in place, a comment over several lines too."""
+
+    lines = text.removeprefix("\ufeff").splitlines()
+    start = _page_start(lines)
+    return [""] * start + _comments_blanked(lines[start:])
+
+
+def _site_heading_name(published: list[str], page: str, index: int) -> str | None:
+    """The name the site gives a heading written on line *index* of a page, whose lines :func:`_published_lines`
+    gives as *published* and whose published text, header gone, is *page*: the site's converter reads that line, and
+    the rule under it for a setext heading, alone. The page follows when the line holds a '[', for the definitions a
+    reference in it reads. None where the line makes no heading."""
 
     below = published[index + 1] if index + 1 < len(published) else ""
     # Alone, a heading in a list item would start indented code; no line of code is asked about.
@@ -596,7 +608,7 @@ def _site_heading_name(published: list[str], index: int) -> str | None:
         tree = _site_tree(written)
         if "[" in written and any(element.tag in _HEADING_TAGS for element in tree.iter()):
             # Below the line, the page changes nothing in how it is read but a reference, and its headings come after.
-            tree = _site_tree(f"{written}\n\n" + "\n".join(published))
+            tree = _site_tree(f"{written}\n\n{page}")
     except SiteReadingError:
         return None
     return next((_heading_text(element).strip() for element in tree.iter() if element.tag in _HEADING_TAGS), None)
