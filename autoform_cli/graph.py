@@ -247,7 +247,7 @@ class Graph:
     links_sha256: str | None = None
     #: With ``load_graph(site_reading=True)``, each warning about a link that
     #: reading links as the site does would count otherwise from 0.9.0, as
-    #: ``(node id, warning)``; check and audit give them. Empty otherwise.
+    #: ``(node id, warning)``; check gives them. Empty otherwise.
     site_reading_warnings: tuple[tuple[str, str], ...] = ()
 
     @property
@@ -306,7 +306,7 @@ def load_graph(blueprint_dir: str | Path, *, frontmatter_facts: bool = False, si
     that move facts out of frontmatter, ``migrate links`` and ``links set``: with
     it, an article with no annotation takes its facts from its frontmatter, as
     before 0.8.0, so they can compare an article before and after the move.
-    *site_reading*, for check and audit, also reads each article's links as
+    *site_reading*, for check, also reads each article's links as
     the site does and fills :attr:`Graph.site_reading_warnings`; the graph
     is the same either way.
     """

@@ -205,7 +205,7 @@ def audit_blueprint(
     resolved = _directory_path(given)
     blueprint = resolved or given.absolute()
     try:
-        graph = load_graph(blueprint, site_reading=True)
+        graph = load_graph(blueprint)
     except GraphValidationError as error:
         graph, invalid = None, error.issues
     # The graph names the folders render leaves out, which coverage may not link into.
@@ -432,11 +432,7 @@ def audit_graph(
         if not any(node.path.is_relative_to(folder) for folder in graph.unpublished)
         for warning in node.site_heading_warnings
     )
-    # The links reading as the site does would count otherwise from 0.9.0, as check words them, less the node id.
-    warnings.extend(
-        AuditWarning(_relative_path(graph.nodes[node_id].path, graph.blueprint_dir), "site-reading", warning, ())
-        for node_id, warning in graph.site_reading_warnings
-    )
+    # The coverage links reading as the site does would judge otherwise from 0.9.0; check warns about articles' links.
     warnings.extend(
         AuditWarning(_relative_path(path, graph.blueprint_dir), "site-reading", warning, ())
         for path, warning in _coverage_site_reading(graph.blueprint_dir, graph.unpublished)

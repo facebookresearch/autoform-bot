@@ -245,6 +245,7 @@ def test_a_line_where_both_readers_part_on_several_links_pairs_one_and_keeps_the
 
 
 def test_a_coverage_link_only_the_site_shows_warns_in_audit(tmp_path: Path) -> None:
+    # The article's link warns in check only.
     blueprint = _vault(tmp_path, "## Depends on\n\n- See [b].\n- [b]: base.md\n")
     (blueprint / "coverage").mkdir()
     (blueprint / "coverage" / "README.md").write_text("# Coverage\n\nSee [m].\n\n- [m]: missing.md\n", encoding="utf-8")
@@ -256,12 +257,7 @@ def test_a_coverage_link_only_the_site_shows_warns_in_audit(tmp_path: Path) -> N
             "coverage/README.md",
             "line 3: the site shows a link to 'missing.md' that autoform does not read; from 0.9.0 audit reports it: "
             "coverage link does not resolve to a file",
-        ),
-        (
-            "roadmap/top.md",
-            "line 7: the site shows a link to 'base.md' under '## Depends on' that autoform does not read; from 0.9.0 "
-            "it counts as a dependency",
-        ),
+        )
     ]
 
 
@@ -959,7 +955,7 @@ def test_a_page_both_readers_count_alike_warns_about_nothing(tmp_path: Path) -> 
     assert _warnings(blueprint) == []
 
 
-def test_check_and_audit_give_the_warnings_and_other_readers_do_not(
+def test_check_gives_an_article_s_warnings_and_audit_and_other_readers_do_not(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     blueprint = _vault(tmp_path, "## Depends on\n\n- See [base].\n- [base]: base.md\n")
@@ -970,8 +966,8 @@ def test_check_and_audit_give_the_warnings_and_other_readers_do_not(
 
     assert main(["check", str(blueprint), "--no-site-warnings"]) == 0
     assert f"warning: top: {warning}\n" in capsys.readouterr().out
-    audit = [(w.article_path, w.code, w.message) for w in audit_blueprint(blueprint).warnings]
-    assert ("roadmap/top.md", "site-reading", warning) in audit
+    # Audit warns about coverage links, which check does not read.
+    assert [w for w in audit_blueprint(blueprint).warnings if w.code == "site-reading"] == []
     assert load_graph(blueprint).site_reading_warnings == ()
 
 
