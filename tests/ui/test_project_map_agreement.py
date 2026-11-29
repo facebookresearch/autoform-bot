@@ -255,11 +255,17 @@ def _crossing(tree: _Map, look: dict, part: str) -> set[tuple[str, str]]:
 
 
 def _shown(tree: _Map, look: dict, node: str) -> str:
-    """The part whose box the map draws for ``node``: its own, or that of the closed part hiding it; else ``node``."""
+    """The part whose box the map draws for ``node``: its own, or that of the closed part hiding it. Off the stage,
+    where it draws no boxes, the part an arrow's key names stands for what it holds; else ``node``."""
     if node in look["parts"]:
         return node
-    drawn = [part for part in tree.chain(node) if part in look["parts"]]
-    return drawn[-1] if drawn else node
+    chain = tree.chain(node)
+    drawn = [part for part in chain if part in look["parts"]]
+    if drawn:
+        return drawn[-1]
+    keyed = {str(path["key"]).split(":", 2)[2] for path in look["paths"] if str(path["key"]).startswith("link:")}
+    named = [part for part in chain if part in keyed]
+    return named[-1] if named else node
 
 
 def _named(tree: _Map, links: set[tuple[str, str]]) -> str:
