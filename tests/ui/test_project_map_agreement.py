@@ -179,7 +179,9 @@ class _Map:
         self.named = {self.title[part]: part for part in self.path}
 
     def chain(self, node: str) -> list[str]:
-        """The parts that hold ``node``, outermost first, ending with ``node`` itself when it is a part."""
+        """The parts that hold ``node``, outermost first, ending with ``node`` itself when it is a part. A folder's box of
+        its own results, keyed ``<folder>#results``, counts as the folder."""
+        node = node.removesuffix("#results")
         return self.path[self.home.get(node, node)]
 
     def results(self, part: str) -> list[str]:
@@ -254,6 +256,8 @@ def _crossing(tree: _Map, look: dict, part: str) -> set[tuple[str, str]]:
 
 def _shown(tree: _Map, look: dict, node: str) -> str:
     """The part whose box the map draws for ``node``: its own, or that of the closed part hiding it; else ``node``."""
+    if node in look["parts"]:
+        return node
     drawn = [part for part in tree.chain(node) if part in look["parts"]]
     return drawn[-1] if drawn else node
 
@@ -547,7 +551,7 @@ def _misses(tree: _Map, path: dict, ends: list[str], boxes: list[list[float]]) -
     for point, end, rect in zip(_ends(path["d"]), ends, boxes):
         inside, outside = _inside(point, rect), _outside(point, rect)
         if inside > _TOUCH or outside > _TOUCH:
-            wrong.append(f"{path['key']}: an end {inside:.0f} px inside and {outside:.0f} px outside {tree.title[end]}")
+            wrong.append(f"{path['key']}: an end {inside:.0f} px inside and {outside:.0f} px outside {tree.title.get(end, end)}")
     return wrong
 
 
