@@ -553,10 +553,12 @@
   // focusPart pins the reading pane and trail to a part the reader asked for (ROOT for the whole project) until they
   // move the map themselves; then both follow the part that fills the view.
   // picked: a part chosen with one click, shown where it is with its neighbours (a second click goes inside).
+  // opened: the part a second click went inside, whose arrows show whenever the view is in it (viewPart), until the next
+  // navigation other than the book showing it again.
   // links: the shown part's neighbours by role (uses, used-by, both); linkHover: the neighbour under the pointer in the panel.
   // local: the result whose local graph replaces the map on the stage, with its level, view and layout, and the map's
   // camera and selection from before it opened, which Escape restores.
-  var state = {selected: null, related: null, focusPart: null, facets: null, picked: null, links: null, linkHover: null, error: null, local: null};
+  var state = {selected: null, related: null, focusPart: null, facets: null, picked: null, opened: null, links: null, linkHover: null, error: null, local: null};
   var pending = false;
   function schedule() {
     if (pending) return;
@@ -776,22 +778,24 @@
     return titleOf(route.to) + " uses " + titleOf(route.from) + ": " + num(main) + (main === 1 ? " link" : " links") +
       (route.both ? "; " + titleOf(route.from) + " uses " + titleOf(route.to) + ": " + num(back) + (back === 1 ? " link" : " links") : "");
   }
-  // The picked part's arrows, the only links the map draws between parts, so the overview stays quiet until a reader
-  // asks: straight to each neighbour the map has a box for, in from what it builds on, out to what uses it, thicker for
-  // more results. Dots flow along each from what is used to what uses it. A pair linked both ways gets two arrows,
-  // kept apart. A part inside a closed tile shows only as that tile, on the stage or off it, so its arrows end there:
-  // the arrows that end on one tile become one, and one whose ends both fall in one tile is not drawn. Its count is a
-  // floor when the pane lists only some of that side's parts, unless the tile is the one part a row names and that
-  // row counts all of it: a row names a part at the picked part's depth, counting everything inside it, or, when the
-  // other part is shallower, that part's own results. Tiles are the boxes of the parts this frame drew or left off the
-  // stage, which an arrow between neighbours keeps out of (bow).
+  // The arrows of the picked part, or of the part a second click opened, the only links the map draws between parts,
+  // so the overview stays quiet until a reader asks: straight to each neighbour the map has a box for, in from what it
+  // builds on, out to what uses it, thicker for more results. Dots flow along each from what is used to what uses it.
+  // A pair linked both ways gets two arrows, kept apart. A part inside a closed tile shows only as that tile, on the
+  // stage or off it, so its arrows end there: the arrows that end on one tile become one, and one whose ends both fall
+  // in one tile is not drawn. Its count is a floor when the pane lists only some of that side's parts, unless the tile
+  // is the one part a row names and that row counts all of it: a row names a part at the picked part's depth, counting
+  // everything inside it, or, when the other part is shallower, that part's own results. The arrows of the part the
+  // view is in, as an opened part is, show on the stage (armsBox). Tiles are the boxes of the parts this frame drew or
+  // left off the stage, which an arrow between neighbours keeps out of (bow).
   function drawLinks(tiles) {
-    var record = !state.selected && state.picked ? part(state.picked) : null, links = record && record.data && record.data.links;
+    var opened = state.opened && viewPart() === part(state.opened) ? state.opened : null;
+    var record = state.selected ? null : part(state.picked || opened), links = record && record.data && record.data.links;
     if (!links || !record.box) return;
     function shownAs(id) {
       return part(chainOf(id).filter(function (p) { return !isOpen(part(p), screenBox(part(p).box)); })[0] || id);
     }
-    var home = shownAs(record.id), here = screenBox(home.box), ends = new Map(), most = 1;
+    var home = shownAs(record.id), here = armsBox(screenBox(home.box), home === viewPart()), ends = new Map(), most = 1;
     [["uses", links.uses], ["used-by", links.used_by]].forEach(function (pair) {
       pair[1].forEach(function (row) {
         var tile = part(row[0]) && part(row[0]).box ? shownAs(row[0]) : null;
@@ -817,9 +821,52 @@
         end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + (end.count === 1 ? " uses " : " use ") + title);
     });
   }
+  // The box a picked or opened part's arrows leave from. The part the view is in fills the stage and its neighbours lie
+  // off it, so every side keeps 40 px inside the stage, and the top and the foot 84 px, clear of the title that pins at
+  // the top as the part scrolls off and of the hint and the book's zoom tools. Each arrow shows on its neighbour's side. Another part keeps its sides on the stage, so its ends stay on its edges
+  // while it shows whole, and draws a side off the stage as far inside as it lies outside, up to those margins and the
+  // middle of what shows, so its ends move on as the camera does. An axis too short for both margins keeps its own sides.
+  function armsBox(b, inView) {
+    var low = [40, 84], high = [size.w - 40, size.h - 84], from = [b.x, b.y], to = [b.x + b.w, b.y + b.h];
+    for (var i = 0; i < 2; i++) {
+      var stage = i ? size.h : size.w, mid = (Math.max(from[i], 0) + Math.min(to[i], stage)) / 2;
+      if (high[i] - low[i] < 1) continue;
+      var a = inView ? Math.max(from[i], low[i]) : from[i] < 0 ? Math.min(-from[i], low[i], mid) : from[i];
+      var z = inView ? Math.min(to[i], high[i]) : to[i] > stage ? Math.max(2 * stage - to[i], high[i], mid) : to[i];
+      if (z - a >= 1) { from[i] = a; to[i] = z; }
+    }
+    return {x: from[0], y: from[1], w: to[0] - from[0], h: to[1] - from[1]};
+  }
+  // Where the segment from p to q lies within MARGIN of the stage, the room the map draws in, as [t0, t1] along it; null
+  // when it misses that room.
+  function inRoom(p, q) {
+    var t0 = 0, t1 = 1;
+    for (var i = 0; i < 2; i++) {
+      var d = q[i] - p[i], lo = -MARGIN, hi = (i ? size.h : size.w) + MARGIN;
+      if (!d) { if (p[i] < lo || p[i] > hi) return null; continue; }
+      var a = (lo - p[i]) / d, b = (hi - p[i]) / d;
+      t0 = Math.max(t0, Math.min(a, b)); t1 = Math.min(t1, Math.max(a, b));
+    }
+    return t0 <= t1 ? [t0, t1] : null;
+  }
+  // How far a point lies inside the room the map draws in, MARGIN around the stage; below 0 outside it.
+  function depth(point) { return Math.min(point[0] + MARGIN, size.w + MARGIN - point[0], point[1] + MARGIN, size.h + MARGIN - point[1]); }
+  // A point on a box's edge moved along it so that a line through it, square to `left`, moves `by` px toward `left`:
+  // at most ten times that along the edge, and clear of the corners drawPart rounds.
+  function slide(box, point, left, by) {
+    var i = Math.abs(point[0] - box.x) < 1e-6 || Math.abs(point[0] - box.x - box.w) < 1e-6 ? 1 : 0, moved = point.slice();
+    var lo = (i ? box.y : box.x) + corner(box), hi = (i ? box.y + box.h : box.x + box.w) - corner(box);
+    var along = by * Math.min(10, 1 / Math.max(Math.abs(left[i]), 1e-9)) * (left[i] < 0 ? -1 : 1);
+    moved[i] = clamp(point[i] + along, Math.min(lo, hi), Math.max(lo, hi));
+    return moved;
+  }
   // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Its
   // ends lie where the line between the boxes' middles leaves them, moved clear of the corners drawPart rounds. Boxes
-  // less than 60 px apart with a clear gap between two of their sides get an arrow along that gap instead (gapRun).
+  // less than 60 px apart with a clear gap between two of their sides get an arrow along that gap instead (gapRun). As
+  // an end nears the edge of the room the map draws in, within half its margin, the bow fades and both ends slide along
+  // their edges until the line lies 3 px to its left; past that edge the arrow runs straight along the true bearing,
+  // cut there. So a pair linked both ways shows two lines 6 px apart, closer only where an end cannot slide into a
+  // rounded corner or off a short edge, and no arrow jumps as a part crosses that edge.
   function bow(a, b, both, others) {
     var p = edgeToward(a, [b.x + b.w / 2, b.y + b.h / 2]), q = edgeToward(b, [a.x + a.w / 2, a.y + a.h / 2]);
     var dx = q[0] - p[0], dy = q[1] - p[1], length = Math.hypot(dx, dy) || 1, left = [dy / length, -dx / length];
@@ -829,7 +876,18 @@
       p = run[0]; m = run[1]; q = run[2];
     } else {
       p = alongEdge(a, p, left); q = alongEdge(b, q, left);
-      var bend = Math.min(90, length * 0.18);
+      var fade = clamp(Math.min(depth(p), depth(q)) / (MARGIN / 2), 0, 1);
+      if (fade < 1) {
+        p = slide(a, p, left, 3 * (1 - fade)); q = slide(b, q, left, 3 * (1 - fade));
+        var room = inRoom(p, q);
+        if (room && (room[0] > 0 || room[1] < 1)) {
+          var from = [0, 1].map(function (i) { return p[i] + (q[i] - p[i]) * room[0]; });
+          var to = [0, 1].map(function (i) { return p[i] + (q[i] - p[i]) * room[1]; });
+          return "M" + cx(from[0]).toFixed(1) + "," + cy(from[1]).toFixed(1) + " Q" + cx((from[0] + to[0]) / 2).toFixed(1) + "," +
+            cy((from[1] + to[1]) / 2).toFixed(1) + " " + cx(to[0]).toFixed(1) + "," + cy(to[1]).toFixed(1);
+        }
+      }
+      var bend = Math.min(90, length * 0.18) * fade;
       m = [(p[0] + q[0]) / 2 + dy / length * bend, (p[1] + q[1]) / 2 - dx / length * bend];
     }
     return "M" + cx(p[0]).toFixed(1) + "," + cy(p[1]).toFixed(1) + " Q" + cx(m[0]).toFixed(1) + "," + cy(m[1]).toFixed(1) +
@@ -1165,7 +1223,7 @@
   // ---------------------------------------------------------------- arriving somewhere
   // Each navigation takes a number; one whose files arrive after a newer navigation began gives way to it.
   var navEpoch = 0;
-  function navigation() { endPull(); state.error = null; return ++navEpoch; }
+  function navigation() { endPull(); state.error = null; state.opened = null; return ++navEpoch; }
   function ensureChain(chain) {
     return chain.reduce(function (promise, id, index) {
       return promise.then(function () {
@@ -1198,8 +1256,10 @@
     });
   }
   function goToPart(id, options) {
-    var epoch = navigation();
-    return ensurePart(id).then(function () { if (epoch === navEpoch) return flyToPart(id, Object.assign({}, options, {epoch: epoch})); });
+    // The book showing the opened part again, as when its stage turns, keeps it opened, while its file loads too.
+    var open = state.opened === id, epoch = navigation();
+    if (open) state.opened = id;
+    return ensurePart(id).then(function () { if (epoch === navEpoch) return flyToPart(id, Object.assign({}, options, {epoch: epoch, open: open})); });
   }
   // One click picks a part where it is: the reading pane and the map show what it builds on and what uses it. The
   // neighbours' parts load too, so the map can draw an arrow to each.
@@ -1262,11 +1322,14 @@
     options = options || {};
     var epoch = options.epoch || navigation();
     if (state.picked) { state.picked = null; shownPart = null; }
+    // Opened from the start, so the book showing the part while its file loads keeps it opened (goToPart).
+    if (options.open) state.opened = id;
     return ensureChain(chainOf(id)).then(function () {
       if (epoch !== navEpoch) return;
       var record = part(id);
       leaveLocal();
       state.focusPart = id;
+      state.opened = options.open ? id : null;
       if (options.history !== false) remember(options.replace, options.leaving);
       flyToContent(record);
       showPart(record);
@@ -1944,7 +2007,7 @@
       readerInner.append(linkList("Used by", "used-by", links.used_by, links.used_by_total, most, home, function (row) {
         return num(row[3]) + (row[3] === 1 ? " result" : " results") + " in " + plain(row[1]) + (row[3] === 1 ? " uses it" : " use it");
       }));
-      if (links.uses.length || links.used_by.length) readerInner.append(el("p", "pm-empty pm-link-note", "On the map, the parts in view are outlined, and while this part is picked, arrows run to them with dots flowing from what is used to what uses it. Bars count the results involved."));
+      if (links.uses.length || links.used_by.length) readerInner.append(el("p", "pm-empty pm-link-note", "On the map, the parts in view are outlined, and while this part is picked with one click, or opened with a second, arrows run to them with dots flowing from what is used to what uses it. Bars count the results involved."));
     }
     if (record.kids.length) { readerInner.append(el("h3", "", "Parts (" + num(record.kids.length) + ")")); readerInner.append(listOfParts(record.kids)); }
     if (summary.api && summary.api.length) {
@@ -2321,7 +2384,7 @@
     var partNode = target.closest && target.closest("[data-part]");
     if (partNode) {
       var id = partNode.getAttribute("data-part"), inside = state.focusPart === id || state.focusPart + "#results" === id;
-      if (state.picked === id) flyToPart(id).catch(report); else pick(id).catch(report);
+      if (state.picked === id) flyToPart(id, {open: true}).catch(report); else pick(id).catch(report);
       // A click in the part the view is already in, between its cards or its own results' cards, leaves the reader on
       // its page.
       if (!inside) tell(id);
