@@ -560,6 +560,9 @@ def test_a_picked_parts_arrows_start_and_end_on_the_borders_of_the_boxes_they_jo
         held["look"] for walk in walks.values() for held in walk["holders"].values()]
     wrong, neighbours, hidden = [], 0, 0
     for look in looks:
+        # The closed tiles hiding a neighbour the pane lists: an arrow to it may be keyed by the neighbour or the tile.
+        hiding = {_shown(tree, look, part) for title in look["pane"]["uses"] + look["pane"]["usedBy"]
+                  if (part := tree.named.get(title)) and _shown(tree, look, part) != part}
         for path in look["paths"]:
             if not path["key"].startswith("link:"):
                 continue
@@ -569,7 +572,7 @@ def test_a_picked_parts_arrows_start_and_end_on_the_borders_of_the_boxes_they_jo
             if not all(rect and _on_stage(rect) for rect in boxes):
                 continue  # an end off the stage
             neighbours += _apart(*boxes) < _NEIGHBOURS
-            hidden += ends != nodes
+            hidden += ends != nodes or not hiding.isdisjoint(ends)
             wrong += _misses(tree, path, ends, boxes)
     if not neighbours or not hidden:
         raise _Drift("the walks drew no arrow " + ("between neighbours in the grid" if not neighbours else
