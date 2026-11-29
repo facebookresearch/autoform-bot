@@ -284,7 +284,8 @@ def test_implied_links_are_routed_when_first_read() -> None:
     const edges = [['c', 'b', 1, 0], ['b', 'a', 1, 0], ['c', 'a', 1, 0]];
     const view = L.layoutCommunity(results, edges, [], {x: 0, y: 0, w: 520, h: 600, unit: 1});
     // The view holds what a draw reads, and none of the layout's scratch state.
-    assert.deepEqual(Object.keys(view).sort(), ['cards', 'fold', 'implied', 'routes', 'stubs']);
+    assert.deepEqual(Object.keys(view).sort(), ['cards', 'fold', 'implied', 'impliedLinks', 'routes', 'stubs']);
+    assert.deepEqual(view.impliedLinks, [['c', 'a', 1, 0]]);
     // A draw reads them only around a selected result, so laying out a part routes none of them:
     // a card dropped before the first read takes its implied link with it.
     const early = L.layoutCommunity(results, edges, [], {x: 0, y: 0, w: 520, h: 600, unit: 1});
@@ -294,6 +295,39 @@ def test_implied_links_are_routed_when_first_read() -> None:
     assert.strictEqual(view.implied, implied, 'routed once');
     assert.deepEqual(implied.map(r => [r.from, r.to].sort().join()), ['a,c']);
     checkRoutes(implied, view.cards);
+    """)
+
+
+def test_only_statement_links_imply_a_statement_link() -> None:
+    # #884: a link used only in a proof says nothing about what a statement needs, so it never hides a statement link.
+    _run(r"""
+    const box = {x: 0, y: 0, w: 1300, h: 800, unit: 1};
+    const lay = (ids, edges) => L.layoutCommunity(ids.map(id => ({id, title: id})), edges, [], box);
+    const drawn = view => view.routes.map(r => r.to + ' uses ' + r.from).sort();
+    const left = view => view.impliedLinks.map(e => e[0] + ' uses ' + e[1]).sort();
+    // c uses b only in its proof and b uses a, so c's statement still needs a link to a.
+    let view = lay(['c', 'b', 'a'], [['c', 'b', 0, 1], ['b', 'a', 1, 0], ['c', 'a', 1, 0]]);
+    assert.deepEqual(drawn(view), ['b uses a', 'c uses a', 'c uses b']);
+    assert.deepEqual(left(view), []);
+    // A link used only in proofs is implied by any chain.
+    view = lay(['c', 'b', 'a'], [['c', 'b', 1, 0], ['b', 'a', 1, 0], ['c', 'a', 0, 1]]);
+    assert.deepEqual(drawn(view), ['b uses a', 'c uses b']);
+    assert.deepEqual(left(view), ['c uses a']);
+    // ATLAS's Horn satisfiability folder: Horn formula's three statement links all show, as in its local graph. Only
+    // proof links are left out.
+    const horn = ['is-horn', 'body-in', 'derive', 'close', 'least-model', 'least-model-le', 'satisfies-least-model-iff',
+      'horn-sat', 'horn-sat-eq-true-iff'];
+    const S = 'satisfies-least-model-iff', T = 'horn-sat-eq-true-iff', LE = 'least-model-le';
+    view = lay(horn, [['derive', 'body-in', 1, 0], [LE, 'body-in', 0, 1], [S, 'body-in', 0, 1], ['least-model', 'close', 1, 0],
+      [LE, 'close', 0, 1], [S, 'close', 0, 1], ['close', 'derive', 1, 0], [LE, 'derive', 0, 1], [S, 'derive', 0, 1],
+      [T, 'horn-sat', 1, 0], [T, 'is-horn', 1, 0], [LE, 'is-horn', 1, 0], [S, 'is-horn', 1, 0], ['horn-sat', 'least-model', 1, 0],
+      [T, 'least-model', 0, 1], [LE, 'least-model', 1, 0], [S, 'least-model', 1, 0], [S, LE, 0, 1], [T, S, 0, 1]]);
+    assert.deepEqual(drawn(view).filter(link => link.endsWith(' uses is-horn')), [T + ' uses is-horn', LE + ' uses is-horn', S + ' uses is-horn']);
+    assert.equal(view.routes.length, 12);
+    assert.deepEqual(left(view), [LE + ' uses body-in', LE + ' uses close', LE + ' uses derive', S + ' uses body-in', S + ' uses close',
+      S + ' uses derive', T + ' uses least-model'].sort());
+    assert(view.impliedLinks.every(edge => !edge[2]), 'only proof links are left out');
+    checkRoutes(view.routes, view.cards);
     """)
 
 

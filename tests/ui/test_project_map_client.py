@@ -633,6 +633,451 @@ def test_one_click_picks_a_part_in_place_and_its_neighbours_are_a_row_away(tmp_p
     """)
 
 
+# A picked part's arrows as drawn: `arrows(home)` reads each from its key, with `home` the tile the picked part shows as,
+# and an arrow runs from what is used to what uses it. With the geometry the arrow tests below check them by.
+_PICKED_ARROWS = r"""
+const tile = id => $$('.pm-part').find(node => node.getAttribute('data-part') === id);
+const box = id => { const r = tile(id).querySelector('rect');
+  return {x: +r.getAttribute('x'), y: +r.getAttribute('y'), w: +r.getAttribute('width'), h: +r.getAttribute('height'), rx: +r.getAttribute('rx')}; };
+const tap = async id => {
+  const rect = tile(id).querySelector('rect');
+  emit(rect, 'pointerdown', {button: 0, clientX: 30, clientY: 30, pointerId: 1});
+  emit(rect, 'pointerup', {button: 0, clientX: 30, clientY: 30, pointerId: 1});
+  await wait(60);
+};
+// How far a point lies off a box's outline, inside it or out; how far along its edge from the nearer corner; whether it
+// lies inside the outline drawPart rounds; and the gap between two boxes.
+const off = (b, [x, y]) => {
+  const dx = Math.max(b.x - x, 0, x - b.x - b.w), dy = Math.max(b.y - y, 0, y - b.y - b.h);
+  return dx || dy ? Math.hypot(dx, dy) : Math.min(x - b.x, b.x + b.w - x, y - b.y, b.y + b.h - y);
+};
+const upright = (b, [x]) => Math.abs(x - b.x) <= 0.1 || Math.abs(x - b.x - b.w) <= 0.1;
+const fromCorner = (b, [x, y]) => upright(b, [x, y]) ? Math.min(y - b.y, b.y + b.h - y) : Math.min(x - b.x, b.x + b.w - x);
+const inside = (b, [x, y]) => x > b.x && x < b.x + b.w && y > b.y && y < b.y + b.h && Math.hypot(
+  x - Math.min(Math.max(x, b.x + b.rx), b.x + b.w - b.rx), y - Math.min(Math.max(y, b.y + b.rx), b.y + b.h - b.rx)) < b.rx;
+const gap = (a, b) => Math.hypot(Math.max(a.x - b.x - b.w, 0, b.x - a.x - a.w), Math.max(a.y - b.y - b.h, 0, b.y - a.y - a.h));
+const length = (p, q) => Math.hypot(q[0] - p[0], q[1] - p[1]);
+const turn = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+const arrows = home => $$('.pm-link').filter(path => !path.getAttribute('class').includes('pm-flowing')).map(path => {
+  const [, role, other] = path.dataset.key.split(':'), n = path.getAttribute('d').match(/-?[\d.]+/g).map(Number);
+  return {key: path.dataset.key, d: path.getAttribute('d'), title: path.querySelector('title').textContent,
+    from: role === 'uses' ? other : home, to: role === 'uses' ? home : other, start: n.slice(0, 2), control: n.slice(2, 4), end: n.slice(4, 6)};
+});
+// Each end lies on the edge of a tile the map draws, clear of its rounded corners.
+const onEdges = list => list.forEach(a => {
+  for (const [id, point, end] of [[a.from, a.start, 'starts'], [a.to, a.end, 'ends']]) {
+    assert(tile(id), a.key + ' ' + end + ' on ' + id + ', which the map does not draw');
+    assert(off(box(id), point) <= 0.1, a.key + ' ' + end + ' ' + off(box(id), point) + ' off the edge of ' + id);
+    assert(fromCorner(box(id), point) >= box(id).rx - 0.1, a.key + ' ' + end + ' where a corner of ' + id + ' rounds: ' + a.d);
+  }
+});
+// An arrow between neighbours runs along the gap between them: out of every part but those around both, it bends
+// halfway across the gap and arrives square to the edge it ends on, so its head points in.
+const alongGap = a => {
+  assert(gap(box(a.from), box(a.to)) <= 16.5 * Math.SQRT2, a.key + ' joins neighbours, not parts ' + gap(box(a.from), box(a.to)) + ' apart');
+  const parts = $$('.pm-part').map(node => node.getAttribute('data-part'))
+    .filter(id => !a.from.startsWith(id + '/') && !a.to.startsWith(id + '/'));
+  for (let t = 0.05; t < 1; t += 0.05) {
+    const at = [0, 1].map(k => (1 - t) * (1 - t) * a.start[k] + 2 * (1 - t) * t * a.control[k] + t * t * a.end[k]);
+    const into = parts.find(id => inside(box(id), at));
+    assert(!into, a.key + ' runs into ' + into + ' at ' + at + ': ' + a.d);
+  }
+  const along = upright(box(a.to), a.end) ? 1 : 0, across = 1 - along;
+  assert(Math.abs(a.control[along] - a.end[along]) <= 0.1, a.key + ' lands square: ' + a.d);
+  assert(Math.abs(2 * Math.abs(a.control[across] - a.end[across]) - Math.abs(a.start[across] - a.end[across])) <= 0.3,
+    a.key + ' bends halfway across the gap: ' + a.d);
+  assert(!inside(box(a.from), a.control) && !inside(box(a.to), a.control), a.key + ' bends inside the gap: ' + a.d);
+};
+// A lone arrow along a gap centres on the stretch where the two edges face each other, clear of their rounded corners,
+// or on the gaps' crossing when they do not, and runs 4 + 0.6 x (60 - the gap) px along it.
+const lone = a => {
+  const A = box(a.from), B = box(a.to), j = upright(B, a.end) ? 1 : 0, across = Math.abs(a.end[1 - j] - a.start[1 - j]);
+  const lo = b => (j ? b.y : b.x) + b.rx, hi = b => (j ? b.y + b.h : b.x + b.w) - b.rx;
+  const middle = (Math.max(lo(A), lo(B)) + Math.min(hi(A), hi(B))) / 2;
+  assert(Math.abs((a.start[j] + a.end[j]) / 2 - middle) <= 0.5, a.key + ' centres on ' + middle + ': ' + a.d);
+  assert(Math.abs(Math.abs(a.end[j] - a.start[j]) - (4 + 0.6 * (60 - across))) <= 0.5, a.key + ' runs its length along the gap: ' + a.d);
+};
+// Where the two boxes face each other along their edges' straight parts, neither end lies across the gap from a third
+// part: one whose extent along the edge holds the end and that reaches within the gap's width of it.
+const clearAcross = a => {
+  const A = box(a.from), B = box(a.to), j = upright(B, a.end) ? 1 : 0, k = 1 - j, g = Math.abs(a.end[k] - a.start[k]);
+  const lo = b => (j ? b.y : b.x) + b.rx, hi = b => (j ? b.y + b.h : b.x + b.w) - b.rx;
+  if (Math.min(hi(A), hi(B)) < Math.max(lo(A), lo(B))) return;
+  const parts = $$('.pm-part').map(node => node.getAttribute('data-part'))
+    .filter(id => id !== a.from && id !== a.to && !a.from.startsWith(id + '/') && !a.to.startsWith(id + '/'));
+  for (const [point, toward, end] of [[a.start, a.end, 'starts'], [a.end, a.start, 'ends']]) {
+    const reach = [point[k], point[k] + Math.sign(toward[k] - point[k]) * (g + 0.5)].sort((x, y) => x - y);
+    const third = parts.find(id => {
+      const o = box(id), p0 = j ? o.y : o.x, p1 = p0 + (j ? o.h : o.w), o0 = k ? o.y : o.x, o1 = o0 + (k ? o.h : o.w);
+      return point[j] > p0 + 0.5 && point[j] < p1 - 0.5 && o1 >= reach[0] && o0 <= reach[1];
+    });
+    assert(!third, a.key + ' ' + end + ' across the gap from ' + third + ': ' + a.d);
+  }
+};
+// A pair linked both ways along a gap keeps its ends 8 px apart, to within the paths' rounding, and the two do not
+// cross.
+const apart = (there, back) => {
+  assert(length(there.start, back.end) >= 7.85 && length(there.end, back.start) >= 7.85, there.d + ' and ' + back.d + ' meet');
+  assert(turn(there.start, there.end, back.start) * turn(there.start, there.end, back.end) > 0 ||
+    turn(back.start, back.end, there.start) * turn(back.start, back.end, there.end) > 0, there.d + ' crosses ' + back.d);
+};
+"""
+
+
+@pytest.mark.parametrize(("sizes", "back", "zoom_outs", "neighbours"), [
+    # Uneven chapters pack in offset rows: c2 and c4 lean over c0's top edge, and c1 sits square beside it.
+    ((3, 6, 1, 4, 2, 5), (1, 3), 0, ("used-by:c1", "uses:c1", "uses:c2", "uses:c4")),
+    # Small chapters share a short row. Zoomed out as far as the map goes, the arrows between c0 and c1 reach the ends
+    # of their edges, and c5, meeting c0 only at a corner, runs through the gaps' crossing.
+    ((2, 2, 40, 2, 40, 40), (1,), 6, ("used-by:c1", "uses:c1", "uses:c4", "uses:c5")),
+    # Every link runs both ways: c1 sits beside c0, and c2 and c3 below it.
+    ((3, 6, 1, 4, 2, 5), (1, 2, 3, 4, 5), 0, ("used-by:c1", "uses:c1", "used-by:c2", "uses:c2", "used-by:c3", "uses:c3")),
+    # Every link runs both ways, zoomed out once: c1 sits beside c0 and c3 below it, and c4 meets c0 only at a corner,
+    # with c1 in the wider gap between them, so its pair crosses the other gap, its ends just 8 px apart.
+    ((6, 2, 38, 16, 34, 28), (1, 2, 3, 4, 5), 1,
+     ("used-by:c1", "uses:c1", "used-by:c3", "uses:c3", "used-by:c4", "uses:c4")),
+], ids=["offset-rows", "short-row-zoomed-out", "both-ways", "corner-pair-zoomed-out"])
+def test_a_picked_parts_arrows_start_and_end_on_edges_even_between_neighbours(
+    tmp_path: Path, sizes: tuple[int, ...], back: tuple[int, ...], zoom_outs: int, neighbours: tuple[str, ...],
+) -> None:
+    """Chapter c0 uses the others, and some use it back. Picked, it has neighbours a gap apart and chapters further off.
+    Every arrow starts and ends on parts' edges, clear of their rounded corners, and is long enough to read. Between
+    neighbours an arrow runs along the gap, and a pair linked both ways keeps its ends apart and does not cross; a pair
+    further off shares its ends and bows apart."""
+    chapters = tmp_path / "chapters"
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    for chapter, size in enumerate(sizes):
+        records.append({"id": f"c{chapter}", "kind": "scope", "title": f"Chapter {chapter}", "parent": "roadmap", "result": False})
+        records += [{"id": f"c{chapter}/r{index}", "kind": "node", "title": f"Result {chapter}.{index}", "parent": f"c{chapter}",
+                     "result": True, "status": "planned"} for index in range(size)]
+    relations = [("c0/r0", f"c{chapter}/r0", 1, 0) for chapter in range(1, len(sizes))]
+    relations += [(f"c{chapter}/r{min(1, sizes[chapter] - 1)}", "c0/r1", 1, 0) for chapter in back]
+    project_map.write_project_map(chapters, project_map.build_project_map(records, relations))
+    keys = sorted([f"link:uses:c{chapter}" for chapter in range(1, len(sizes))] + [f"link:used-by:c{chapter}" for chapter in back])
+    setup = {"KEYS": keys, "NEIGHBOURS": sorted(neighbours), "OUTS": zoom_outs}
+    _walk(tmp_path, _PICKED_ARROWS + "".join(f"const {name} = {json.dumps(value)};\n" for name, value in setup.items()) + r"""
+      await wait(20);
+      await tap('c0');
+      const zoomOut = $$('button').find(button => button.getAttribute('aria-label') === 'Zoom out');
+      for (let step = 0; step < OUTS; step++) { emit(zoomOut, 'click'); await wait(10); }
+      assert(tile('c0').getAttribute('class').includes('pm-picked'), 'c0 stays picked');
+      const drawn = arrows('c0'), arrow = key => drawn.find(a => a.key === 'link:' + key);
+      assert.deepStrictEqual(drawn.map(a => a.key).sort(), KEYS);
+      onEdges(drawn);
+      for (const a of drawn) {
+        assert(length(a.start, a.end) >= 24, a.key + ' is ' + length(a.start, a.end) + ' long');
+        assert.strictEqual($('[data-key="flow:' + a.key.slice(5) + '"]').getAttribute('d'), a.d, 'the dots flow along ' + a.key);
+      }
+      assert(drawn.some(a => gap(box(a.from), box(a.to)) >= 60), 'some chapter is further off');
+      NEIGHBOURS.map(arrow).forEach(alongGap);
+      NEIGHBOURS.map(arrow).forEach(clearAcross);
+      const reverse = key => (key.startsWith('uses:') ? 'used-by:' : 'uses:') + key.split(':')[1];
+      NEIGHBOURS.filter(key => !arrow(reverse(key))).map(arrow).forEach(lone);
+      // Neighbours that meet only at a corner: the arrow crosses the wider gap, the one across x on a tie, unless a
+      // third part lies in that gap between them.
+      const meets = (o, r) => Math.min(o.x + o.w, r.x + r.w) > Math.max(o.x, r.x) && Math.min(o.y + o.h, r.y + r.h) > Math.max(o.y, r.y);
+      for (const a of NEIGHBOURS.map(arrow)) {
+        const A = box(a.from), B = box(a.to);
+        const gx = Math.max(A.x - B.x - B.w, B.x - A.x - A.w), gy = Math.max(A.y - B.y - B.h, B.y - A.y - A.h);
+        if (!(gx > 0 && gy > 0)) continue;
+        const wider = gx >= gy - 1e-3, x0 = Math.min(A.x, B.x), y0 = Math.min(A.y, B.y);
+        const x1 = Math.max(A.x + A.w, B.x + B.w), y1 = Math.max(A.y + A.h, B.y + B.h);
+        const strip = wider ? {x: Math.min(A.x + A.w, B.x + B.w), y: y0, w: gx, h: y1 - y0}
+          : {x: x0, y: Math.min(A.y + A.h, B.y + B.h), w: x1 - x0, h: gy};
+        const third = $$('.pm-part').map(node => node.getAttribute('data-part'))
+          .find(id => id !== a.from && id !== a.to && meets(box(id), strip));
+        assert.strictEqual(upright(B, a.end), wider !== !!third, a.key + ' crosses the wider gap unless ' + third + ' lies in it: ' + a.d);
+      }
+      // A pair linked both ways keeps its arrows apart: along a gap their ends lie apart and they do not cross; further
+      // apart they share their ends and bow to either side.
+      for (const key of drawn.map(a => a.key.slice(5)).filter(key => key.startsWith('uses:') && arrow('used-by:' + key.slice(5)))) {
+        const there = arrow(key), back = arrow('used-by:' + key.slice(5));
+        if (NEIGHBOURS.includes(key)) apart(there, back);
+        else {
+          assert(length(there.start, back.end) <= 0.1 && length(there.end, back.start) <= 0.1, there.d + ' and ' + back.d + ' share their ends');
+          assert(turn(there.start, there.end, there.control) * turn(there.start, there.end, back.control) < 0, there.d + ' and ' + back.d + ' bow apart');
+        }
+      }
+    """, chapters)
+
+
+def _sectioned(sections: tuple[tuple[int | tuple[int, ...], ...], ...]) -> list[dict[str, object]]:
+    """Records for chapters of sections of the given sizes, a tuple standing for a section of sub-sections of those
+    sizes: Chapter c (id ``c{c}``), Section c.s (``c{c}/s{s}``), Section c.s.t (``c{c}/s{s}/s{t}``), and results
+    ``r0``, ``r1``, ... in each section or sub-section."""
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+
+    def scope(pid: str, title: str, parent: str, results: int) -> None:
+        records.append({"id": pid, "kind": "scope", "title": title, "parent": parent, "result": False})
+        records.extend({"id": f"{pid}/r{index}", "kind": "node", "title": f"{title}, result {index}", "parent": pid,
+                        "result": True, "status": "planned"} for index in range(results))
+
+    for chapter, sizes in enumerate(sections):
+        scope(f"c{chapter}", f"Chapter {chapter}", "roadmap", 0)
+        for section, size in enumerate(sizes):
+            scope(f"c{chapter}/s{section}", f"Section {chapter}.{section}", f"c{chapter}", size if isinstance(size, int) else 0)
+            for sub, count in enumerate(() if isinstance(size, int) else size):
+                scope(f"c{chapter}/s{section}/s{sub}", f"Section {chapter}.{section}.{sub}", f"c{chapter}/s{section}", count)
+    return records
+
+
+@pytest.mark.parametrize(("sections", "picked", "other", "both", "clear"), [
+    # Section 0.0 sits over the right end of the wider Section 0.2; the line between their middles leaves it through
+    # its left edge.
+    (((4, 9, 6), (43, 58), (52, 37, 7, 12, 19, 2, 6, 37, 1), (49, 2, 2, 30)), "c0/s0", "c0/s2", True, True),
+    # Section 0.1 ends a row over Section 0.2, which spans the chapter, and Section 0.6 lies beside the gap between them.
+    (((29, 1, 57, 5, 11, 9, 25), (1, 1, 7)), "c0/s1", "c0/s2", True, True),
+    # Narrow Section 4.3 sits over the right end of Section 4.4: each head goes toward the other's middle, where its
+    # edge has room.
+    (((32, 41), (1, 55, 44, 12, 1, 14), (60, 39, 3, 33, 1), (37, 1, 17, 3, 39), (3, 11, 8, 1, 29, 35),
+      (23, 27, 29, 2, 14, 37, 18, 21, 5), (3, 2, 1)), "c4/s3", "c4/s4", True, True),
+    # Short Section 2.4 sits beside the foot of tall Section 2.8, between sections level with it. Kept off the stretches
+    # those face, the pair's arrows would be under 24 px, so they run past them, splitting where both heads have room.
+    (((30, 8, 13, 9, 3, 34, 25), (1, 54, 1, 37, 37, 43, 13), (42, 15, 7, 30, 1, 15, 15, 15, 54)), "c2/s4", "c2/s8", True,
+     False),
+    # Section 0.4 meets Section 0.2 only at a corner, and Section 0.5 lies in the gap whose sides come closer: the lone
+    # arrow takes the other gap.
+    (((21, 4, 2, 5, 26, 3, 35, 9), (8, 4, 2, 40, 3, 21, 17), (1, 1, 19), (2, 21, 11, 1, 51)), "c0/s4", "c0/s2", False, True),
+    # Section 0.0.0, inside the open Section 0.0, sits over Section 0.1, past its parent's edge, and Section 0.2 reaches
+    # into the gap beside it: the pair keeps to where the two face each other.
+    ((((26, 6, 10), 47, 11), (50, 56), (6, 5), ((30, 30), 45, 14)), "c0/s0/s0", "c0/s1", True, True),
+], ids=["over-an-end", "over-a-wide-row", "over-a-short-end", "beside-a-tall-one", "corner-past-a-third", "past-its-parent"])
+def test_a_picked_sections_arrows_to_a_neighbour_run_along_the_gap(
+    tmp_path: Path, sections: tuple[tuple[int | tuple[int, ...], ...], ...], picked: str, other: str, both: bool, clear: bool,
+) -> None:
+    """Each chapter holds sections of the given sizes, a tuple standing for a section of sub-sections, and at the opening
+    pose the picked part's chapter and section are open. The picked part uses a neighbour, which uses it back when
+    ``both``. Picked, its arrows to that neighbour run along the gap between them, at least 24 px long, and on the
+    edges that face each other when the two do; when ``clear``, off any stretch a third part faces across the gap. A
+    lone arrow centres on the stretch where those edges face each other, or on the gaps' crossing; a pair keeps its
+    ends apart and does not cross."""
+    path = tmp_path / "sections"
+    relations = [(f"{picked}/r0", f"{other}/r0", 1, 0)] + ([(f"{other}/r1", f"{picked}/r0", 1, 0)] if both else [])
+    project_map.write_project_map(path, project_map.build_project_map(_sectioned(sections), relations))
+    setup = {"PICKED": picked, "OTHER": other, "BOTH": both, "CLEAR": clear}
+    _walk(tmp_path, _PICKED_ARROWS + "".join(f"const {name} = {json.dumps(value)};\n" for name, value in setup.items()) + r"""
+      await wait(30);
+      assert(tile(PICKED) && tile(OTHER), 'the chapter is open');
+      await tap(PICKED);
+      const drawn = arrows(PICKED), arrow = role => drawn.find(a => a.key === 'link:' + role + ':' + OTHER);
+      assert.deepStrictEqual(drawn.map(a => a.key).sort(), (BOTH ? ['link:used-by:' + OTHER] : []).concat(['link:uses:' + OTHER]));
+      onEdges(drawn);
+      for (const a of drawn) {
+        assert(length(a.start, a.end) >= 24, a.key + ' is ' + length(a.start, a.end) + ' long');
+        alongGap(a);
+        if (CLEAR) clearAcross(a);
+        // Boxes that overlap along one axis face each other across the other, and the ends lie on the facing edges.
+        const A = box(a.from), B = box(a.to), lo = (b, k) => k ? b.y : b.x, hi = (b, k) => k ? b.y + b.h : b.x + b.w;
+        for (const k of [0, 1].filter(k => Math.min(hi(A, k), hi(B, k)) > Math.max(lo(A, k), lo(B, k)))) {
+          const j = 1 - k, [from, to] = hi(A, j) <= lo(B, j) ? [hi(A, j), lo(B, j)] : [lo(A, j), hi(B, j)];
+          assert(Math.abs(a.start[j] - from) <= 0.1 && Math.abs(a.end[j] - to) <= 0.1, a.key + ' joins the facing edges: ' + a.d);
+        }
+      }
+      if (BOTH) apart(arrow('uses'), arrow('used-by'));
+      else lone(arrow('uses'));
+    """, path)
+
+
+def _hidden_sections(path: Path, sections: int, extra: int = 0) -> Path:
+    """Chapters 0 and 2 of two heavy sections each, and Chapter 1 of ``sections`` light ones. Section 0.0 uses Sections
+    1.1, 1.2 and 0.1 and Section 2.1; Sections 1.3 and 2.0 use Sections 0.0 and 1.1; Section 1.1 uses Section 1.4.
+    Section 0.0 also uses the ``extra`` sections of Chapter 1 from Section 1.5 on."""
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    for chapter, count in enumerate((2, sections, 2)):
+        records.append({"id": f"c{chapter}", "kind": "scope", "title": f"Chapter {chapter}", "parent": "roadmap", "result": False})
+        for section in range(count):
+            records.append({"id": f"c{chapter}/s{section}", "kind": "scope", "title": f"Section {chapter}.{section}",
+                            "parent": f"c{chapter}", "result": False})
+            size = 50 if chapter != 1 else 3 if section == 1 else 1
+            records += [{"id": f"c{chapter}/s{section}/r{index}", "kind": "node", "title": f"Result {chapter}.{section}.{index}",
+                         "parent": f"c{chapter}/s{section}", "result": True, "status": "planned"} for index in range(size)]
+    relations = [("c0/s0/r0", "c1/s1/r0", 1, 0), ("c0/s0/r1", "c1/s2/r0", 1, 0), ("c0/s0/r2", "c0/s1/r0", 1, 0),
+                 ("c1/s3/r0", "c0/s0/r3", 1, 0), ("c1/s1/r1", "c1/s4/r0", 1, 0), ("c2/s0/r1", "c1/s1/r2", 1, 0),
+                 ("c0/s0/r4", "c2/s1/r0", 1, 0)]
+    relations += [(f"c0/s0/r{5 + k}", f"c1/s{5 + k}/r0", 1, 0) for k in range(extra)]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    return path
+
+
+def test_a_picked_parts_arrows_end_on_the_closed_tile_that_hides_a_part(tmp_path: Path) -> None:
+    """Chapter 1 has 28 small sections, so it stays one closed tile while the heavier chapters 0 and 2 open. Section 0.0
+    uses two of its sections, and a third uses Section 0.0. Picked, Section 0.0's arrows to them end on Chapter 1's edge,
+    one each way, counting both results, even with Chapter 1 off the stage. Followed from the reading pane, Section 1.1
+    opens Chapter 1 to be picked in place. Zoomed out until Chapter 1 closes again, its arrows start on Chapter 1's edge,
+    and the one to a section inside Chapter 1 goes."""
+    hidden = _hidden_sections(tmp_path / "hidden", 28)
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const opened = id => tile(id).getAttribute('class').includes('pm-open');
+      const keys = list => list.map(a => a.key).sort();
+      assert(tile('c1') && !opened('c1') && !tile('c1/s1') && opened('c0'), 'Chapter 1 is closed and Chapter 0 open');
+      await tap('c0/s0');
+      let drawn = arrows('c0/s0');
+      assert.deepStrictEqual(keys(drawn), ['link:used-by:c1', 'link:uses:c0/s1', 'link:uses:c1', 'link:uses:c2/s1']);
+      onEdges(drawn);
+      assert.strictEqual(drawn.find(a => a.key === 'link:uses:c1').title, 'Section 0.0 uses 2 results in Chapter 1');
+      // Pointing at either section's row in the reading pane lights the arrow they share.
+      const row = name => $$('button', $('.pm-reader')).find(button => button.textContent.includes(name));
+      for (const name of ['Section 1.1', 'Section 1.2']) {
+        emit(row(name), 'mouseenter'); await wait(10);
+        assert($('[data-key="link:uses:c1"]').getAttribute('class').includes('pm-link-hover'), name + ' lights the arrow to Chapter 1');
+        emit(row(name), 'mouseleave'); await wait(10);
+        assert(!$('[data-key="link:uses:c1"]').getAttribute('class').includes('pm-link-hover'), name + ' lets it go');
+      }
+      // Panned until Chapter 1 leaves the stage, the arrows still end on its edge, off the stage, and stay one each way.
+      const canvas = $('.pm-stage').querySelector('svg'), before = box('c1');
+      const pan = before.y + before.h / 2 < 400 ? 'ArrowDown' : 'ArrowUp';
+      let presses = 0;
+      for (; presses < 20 && tile('c1'); presses++) { emit(canvas, 'keydown', {key: pan}); await wait(10); }
+      assert(!tile('c1'), 'Chapter 1 leaves the stage');
+      const gone = Object.assign({}, before, {y: before.y + (pan === 'ArrowDown' ? -80 : 80) * presses});
+      drawn = arrows('c0/s0');
+      assert.deepStrictEqual(keys(drawn), ['link:used-by:c1', 'link:uses:c0/s1', 'link:uses:c1', 'link:uses:c2/s1']);
+      for (const a of drawn.filter(a => a.key.endsWith(':c1'))) {
+        const point = a.from === 'c1' ? a.start : a.end;
+        assert(off(gone, point) <= 0.1, a.key + ' ends ' + off(gone, point) + ' off the edge of Chapter 1: ' + a.d);
+      }
+      // The arrows to Chapter 1, off the stage, and their dots are marked away; the one to Section 0.1 is not.
+      const away = key => $('[data-key="' + key + '"]').getAttribute('class').includes('pm-link-away');
+      for (const key of ['link:uses:c1', 'flow:uses:c1', 'link:used-by:c1', 'flow:used-by:c1']) assert(away(key), key + ' is away');
+      assert(!away('link:uses:c0/s1') && !away('flow:uses:c0/s1'), 'the arrow to Section 0.1 is on the stage');
+      // From the reading pane, Section 1.1 is picked where it sits, with Chapter 1 open around it.
+      emit(row('Section 1.1'), 'click'); await wait(80);
+      assert(opened('c1') && tile('c1/s1').getAttribute('class').includes('pm-picked'), 'Section 1.1 has a tile, picked');
+      drawn = arrows('c1/s1');
+      assert.deepStrictEqual(keys(drawn), ['link:used-by:c0/s0', 'link:used-by:c2/s0', 'link:uses:c1/s4']);
+      onEdges(drawn);
+      // Zoomed out until Chapter 1 closes, Section 1.1 shows as Chapter 1: its arrows start there, and the one to
+      // Section 1.4, inside Chapter 1 too, goes.
+      const zoomOut = $$('button').find(button => button.getAttribute('aria-label') === 'Zoom out');
+      for (let step = 0; step < 8; step++) { emit(zoomOut, 'click'); await wait(10); }
+      assert(!opened('c1') && !tile('c1/s1'), 'Chapter 1 closes');
+      drawn = arrows('c1');
+      assert.deepStrictEqual(keys(drawn), ['link:used-by:c0/s0', 'link:used-by:c2/s0']);
+      onEdges(drawn);
+    """, hidden)
+
+
+def test_a_picked_parts_arrow_ends_on_the_outermost_closed_tile_around_its_neighbour(tmp_path: Path) -> None:
+    """At the opening pose Section 0.0 is open, and Chapter 4, of 28 small sections, closed. Section 0.0.0 uses a
+    sub-section of Chapter 4's last section. Picked, its arrow ends on Chapter 4, the outermost closed tile around that
+    sub-section, not on the section between them, which the map does not draw."""
+    path = tmp_path / "nested"
+    sections = (((26, 6, 10), 47, 11), (50, 56), (6, 5), ((30, 30), 45, 14), (1,) * 27 + ((1, 1),))
+    project_map.write_project_map(path, project_map.build_project_map(_sectioned(sections), [("c0/s0/s0/r0", "c4/s27/s0/r0", 1, 0)]))
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      assert(tile('c0/s0/s0') && tile('c4') && !tile('c4/s27'), 'Section 0.0 is open and Chapter 4 closed');
+      await tap('c0/s0/s0');
+      const drawn = arrows('c0/s0/s0');
+      assert.deepStrictEqual(drawn.map(a => a.key), ['link:uses:c4']);
+      onEdges(drawn);
+    """, path)
+
+
+def test_a_merged_arrow_counts_at_least_the_results_the_pane_lists(tmp_path: Path) -> None:
+    """Section 0.0 uses twelve parts, ten of them in Chapter 1, which stays closed; the reading pane lists only eight,
+    seven of Chapter 1's among them. Picked, Section 0.0's arrow to Chapter 1 counts at least those seven results, and
+    its arrow to Section 0.1, a part the pane lists with a tile of its own, its one result."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      await tap('c0/s0');
+      const drawn = arrows('c0/s0'), title = key => drawn.find(a => a.key === key).title;
+      assert.strictEqual(title('link:uses:c1'), 'Section 0.0 uses at least 7 results in Chapter 1');
+      assert.strictEqual(title('link:uses:c0/s1'), 'Section 0.0 uses 1 result in Section 0.1');
+    """, _hidden_sections(tmp_path / "hidden", 28, extra=8))
+
+
+def test_a_closed_tile_the_pane_lists_for_its_own_results_counts_at_least_them(tmp_path: Path) -> None:
+    """Section 0.0 uses three of Chapter 1's own results and one in a section of it, two results in each of six other
+    sections of Chapter 0, and two of Chapter 2's results, which holds no parts. The pane lists eight of those nine
+    parts: Chapter 1, by its own results, but not its section. Chapter 1 stays closed, so its tile hides that section,
+    and Section 0.0's arrow to it counts at least three results; the arrows to Chapter 2 and to Section 0.1 count
+    exactly."""
+    path = tmp_path / "own"
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    for chapter in range(3):
+        records.append({"id": f"c{chapter}", "kind": "scope", "title": f"Chapter {chapter}", "parent": "roadmap", "result": False})
+    for pid, title, parent, size in [(f"c0/s{s}", f"Section 0.{s}", "c0", 30) for s in range(7)] + [
+            (f"c1/s{s}", f"Section 1.{s}", "c1", 1) for s in range(28)] + [("c1", "", None, 3), ("c2", "", None, 4)]:
+        if parent:
+            records.append({"id": pid, "kind": "scope", "title": title, "parent": parent, "result": False})
+        records += [{"id": f"{pid}/r{index}", "kind": "node", "title": f"Result {pid}.{index}", "parent": pid, "result": True,
+                     "status": "planned"} for index in range(size)]
+    relations = [(f"c0/s0/r{k}", f"c1/r{k}", 1, 0) for k in range(3)] + [("c0/s0/r3", "c1/s0/r0", 1, 0)]
+    relations += [(f"c0/s0/r{4 + 2 * s + k}", f"c0/s{s}/r{k}", 1, 0) for s in range(1, 7) for k in range(2)]
+    relations += [(f"c0/s0/r{20 + k}", f"c2/r{k}", 1, 0) for k in range(2)]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      assert(tile('c1') && !tile('c1/s0') && tile('c0/s1'), 'Chapter 1 is closed and Chapter 0 open');
+      await tap('c0/s0');
+      const drawn = arrows('c0/s0'), title = key => drawn.find(a => a.key === key).title;
+      assert.strictEqual($$('button', $('.pm-reader').querySelector('.pm-uses')).length, 8, 'the pane lists eight parts');
+      assert.strictEqual(title('link:uses:c1'), 'Section 0.0 uses at least 3 results in Chapter 1');
+      assert.strictEqual(title('link:uses:c2'), 'Section 0.0 uses 2 results in Chapter 2');
+      assert.strictEqual(title('link:uses:c0/s1'), 'Section 0.0 uses 2 results in Section 0.1');
+    """, path)
+
+
+@pytest.mark.parametrize("motion", [False, True], ids=["reduced-motion", "motion"])
+def test_a_section_followed_from_the_reading_pane_opens_the_group_around_it(tmp_path: Path, motion: bool) -> None:
+    """Chapter 1's 55 sections fall into two groups. Followed from its group's list, Section 1.1 opens the group and is
+    picked in place, its arrows on its own edges. At exactly the zoom where the group opens, its height times the zoom
+    rounds to 89.99999999999999 against the 90 that opening needs, so the flight aims a hair past it."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      const land = async () => { if (window.clock !== undefined) { window.clock += 1000; await wait(); } };
+      await wait(30); await land();
+      const row = name => $$('button', $('.pm-reader')).find(button => button.querySelector('span') &&
+        button.querySelector('span').textContent === name);
+      emit(row('Section 1.1'), 'click'); await wait(80); await land();
+      assert(tile('c1/~1') && tile('c1/~1').getAttribute('class').includes('pm-open'), 'the group opens');
+      assert(tile('c1/s1') && tile('c1/s1').getAttribute('class').includes('pm-picked'), 'Section 1.1 has a tile, picked');
+      const drawn = arrows('c1/s1');
+      assert.deepStrictEqual(drawn.map(a => a.key).sort(), ['link:used-by:c0/s0', 'link:used-by:c2/s0', 'link:uses:c1/s4']);
+      for (const a of drawn) {
+        const point = a.from === 'c1/s1' ? a.start : a.end;
+        assert(off(box('c1/s1'), point) <= 0.1, a.key + ' ends ' + off(box('c1/s1'), point) + ' off the edge of Section 1.1');
+      }
+    """, _hidden_sections(tmp_path / "hidden", 55), hash="#part=c1%2F~1", before=_MOTION if motion else "")
+
+
+@pytest.mark.parametrize(("tiny", "light"), [(18, 80), (26, 10)], ids=["chapter-sets-the-zoom", "section-width-sets-it"])
+def test_a_subsection_followed_from_the_reading_pane_opens_every_part_around_it(tmp_path: Path, tiny: int, light: int) -> None:
+    """Chapter 1 holds ``tiny`` one-result sections and a last section of two subsections; Chapters 0 and 2 hold two
+    sections of ``light`` results each. The first subsection uses Section 0.0, and Section 2.1 uses it, so its
+    neighbourhood spans the map. Followed from its section's list, it opens every part around it and is picked in place.
+    With 18 sections, Chapter 1's narrow sections need the closest zoom; with 26, the subsections' section is too narrow
+    to open any further out."""
+    path, last = tmp_path / "nested", f"c1/s{tiny}"
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    parts = [(f"c{c}", f"Chapter {c}", "roadmap", 0) for c in range(3)]
+    parts += [(f"c{c}/s{s}", f"Section {c}.{s}", f"c{c}", light) for c in (0, 2) for s in range(2)]
+    parts += [(f"c1/s{s}", f"Section 1.{s}", "c1", 1) for s in range(tiny)] + [(last, f"Section 1.{tiny}", "c1", 0)]
+    parts += [(f"{last}/t{t}", f"Subsection 1.{tiny}.{t}", last, size) for t, size in enumerate((20, 5))]
+    for pid, title, parent, size in parts:
+        records.append({"id": pid, "kind": "scope", "title": title, "parent": parent, "result": False})
+        records += [{"id": f"{pid}/r{index}", "kind": "node", "title": f"{title}, result {index}", "parent": pid, "result": True,
+                     "status": "planned"} for index in range(size)]
+    relations = [(f"{last}/t0/r0", "c0/s0/r0", 1, 0), ("c2/s1/r0", f"{last}/t0/r1", 1, 0)]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    setup = {"SECTION": last, "SUB": f"{last}/t0", "NAME": f"Subsection 1.{tiny}.0"}
+    _walk(tmp_path, _PICKED_ARROWS + "".join(f"const {name} = {json.dumps(value)};\n" for name, value in setup.items()) + r"""
+      await wait(30);
+      const row = name => $$('button', $('.pm-reader')).find(button => button.querySelector('span') &&
+        button.querySelector('span').textContent === name);
+      emit(row(NAME), 'click'); await wait(80);
+      for (const id of ['c1', SECTION]) assert(tile(id) && tile(id).getAttribute('class').includes('pm-open'), id + ' opens');
+      assert(tile(SUB) && tile(SUB).getAttribute('class').includes('pm-picked'), 'the subsection has a tile, picked');
+      const drawn = arrows(SUB);
+      assert.deepStrictEqual(drawn.map(a => a.key.split(':')[1]).sort(), ['used-by', 'uses']);
+      for (const a of drawn) {
+        const point = a.from === SUB ? a.start : a.end;
+        assert(off(box(SUB), point) <= 0.1, a.key + ' ends ' + off(box(SUB), point) + ' off the edge of the subsection');
+      }
+    """, path, hash="#part=" + last.replace("/", "%2F"))
+
+
 def _groups(tmp_path: Path, *, exercises: int = 10, prefix: str = "e") -> Path:
     """A chapter that builds up to Lagrange's theorem through cosets and the index, used by Cauchy, Sylow and Abel
     summation; ten exercises use groups, so groups is a hub. ``exercises`` and ``prefix`` make another build."""
@@ -695,9 +1140,11 @@ def test_a_click_on_a_result_opens_its_local_graph_and_escape_and_back_restore_t
       assert(card('lagrange').getAttribute('class').includes('pm-selected'));
       assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
       assert.strictEqual(history.length, entries + 1);
-      // Cauchy's theorem uses it only in its proof.
+      // Cauchy's theorem uses it only in its proof. Its link to Subgroup, which the index already reaches, is one the
+      // map leaves out.
       const routes = $$('.pm-card-route').map(path => path.querySelector('title').textContent);
-      assert(routes.includes("Cauchy's theorem uses Lagrange's theorem in its proof") && routes.includes("Lagrange's theorem uses Subgroup"), routes.join('; '));
+      assert(routes.includes("Cauchy's theorem uses Lagrange's theorem in its proof") &&
+        routes.includes("Lagrange's theorem uses Subgroup; other links imply it, so the map leaves it out"), routes.join('; '));
       // Level 3 shows the whole ancestry; groups, used by eleven results, is a chip that opens its own graph.
       emit($$('button', panel).find(b => b.textContent === '3'), 'click'); await wait(10);
       assert.strictEqual(level(), '3');
@@ -734,6 +1181,92 @@ def test_a_click_on_a_result_opens_its_local_graph_and_escape_and_back_restore_t
       // Eleven results use it: the eight most used are drawn, and the rest are counted under them.
       assert($$('text').some(text => text.textContent === '+3 more'));
     """, _groups(tmp_path))
+
+
+_HORN = [("is-horn", "Horn formula"), ("body-in", "Body of a clause contained in a set"), ("derive", "Forward-chaining step"),
+         ("close", "Forward-chaining closure"), ("least-model", "Least model candidate"),
+         ("least-model-le", "On Horn formulas, the least model candidate lies below every model"),
+         ("satisfies-least-model-iff", "Horn satisfiability via the least model"), ("horn-sat", "Horn satisfiability test"),
+         ("horn-sat-eq-true-iff", "Correctness of the Horn satisfiability test")]
+
+
+def _horn(tmp_path: Path) -> Path:
+    """ATLAS's Horn satisfiability folder: its nine results and nineteen links, and Horn formula's use of a result in
+    the folder beside it."""
+    horn = tmp_path / "horn"
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Logic", "kind": "scope", "title": "Logic", "parent": "roadmap", "result": False},
+        {"id": "Logic/horn", "kind": "scope", "title": "Horn satisfiability", "parent": "Logic", "result": False},
+        {"id": "Logic/cnf", "kind": "scope", "title": "Conjunctive normal form", "parent": "Logic", "result": False},
+        {"id": "Logic/cnf/cnf", "kind": "node", "title": "CNF formula", "parent": "Logic/cnf", "result": True, "status": "fully_proved"},
+    ]
+    records += [{"id": f"Logic/horn/{name}", "kind": "node", "title": title, "parent": "Logic/horn", "result": True,
+                 "status": "fully_proved"} for name, title in _HORN]
+    s, t, le = "satisfies-least-model-iff", "horn-sat-eq-true-iff", "least-model-le"
+    links = [("derive", "body-in", 1, 0), (le, "body-in", 0, 1), (s, "body-in", 0, 1), ("least-model", "close", 1, 0),
+             (le, "close", 0, 1), (s, "close", 0, 1), ("close", "derive", 1, 0), (le, "derive", 0, 1), (s, "derive", 0, 1),
+             (t, "horn-sat", 1, 0), (t, "is-horn", 1, 0), (le, "is-horn", 1, 0), (s, "is-horn", 1, 0),
+             ("horn-sat", "least-model", 1, 0), (t, "least-model", 0, 1), (le, "least-model", 1, 0), (s, "least-model", 1, 0),
+             (s, le, 0, 1), (t, s, 0, 1)]
+    relations = [(f"Logic/horn/{user}", f"Logic/horn/{used}", statement, proof) for user, used, statement, proof in links]
+    relations.append(("Logic/horn/is-horn", "Logic/cnf/cnf", 1, 0))
+    project_map.write_project_map(horn, project_map.build_project_map(records, relations))
+    return horn
+
+
+def test_a_results_local_graph_draws_solid_the_links_its_folders_map_draws(tmp_path: Path) -> None:
+    # #884: Horn formula showed one link on the map and three in its local graph.
+    _walk(tmp_path, r"""
+      const H = 'Logic/horn/', panel = $('.pm-local');
+      const names = ['is-horn', 'body-in', 'derive', 'close', 'least-model', 'least-model-le', 'satisfies-least-model-iff',
+        'horn-sat', 'horn-sat-eq-true-iff'];
+      const short = id => id.startsWith(H) ? id.slice(H.length) : id;
+      const card = name => $(`.pm-result[data-result="${H}${name}"]`);
+      // "user uses used" for each path drawn under a key starting with `prefix`.
+      const drawn = prefix => $$('path[data-key]').filter(path => path.dataset.key.startsWith(prefix)).map(path => {
+        if (prefix !== 'croute:') return short(path.getAttribute('data-to')) + ' uses ' + short(path.getAttribute('data-from'));
+        const [used, user] = path.dataset.key.slice(prefix.length).split('>');
+        return short(user) + ' uses ' + short(used);
+      }).sort();
+      const touching = (links, name) => links.filter(link => link.startsWith(name + ' uses ') || link.endsWith(' uses ' + name));
+      const here = link => !link.includes('Logic/');
+      // At rest the map draws 12 of the folder's 19 links, among them Horn formula's three, all used in statements.
+      const rest = drawn('croute:');
+      assert.strictEqual(rest.length, 12, rest.join('; '));
+      assert.deepStrictEqual(touching(rest, 'is-horn'), ['horn-sat-eq-true-iff uses is-horn', 'least-model-le uses is-horn',
+        'satisfies-least-model-iff uses is-horn']);
+      const faint = {};
+      for (const name of names) {
+        await press(card(name).querySelector('rect'));
+        assert(!panel.hidden, 'a click on ' + name + ' opened no local graph');
+        // The local graph's solid links inside the folder are the map's; the links the map leaves out are faint.
+        assert.deepStrictEqual(touching(drawn('lr:'), name).filter(here), touching(rest, name), name);
+        faint[name] = drawn('li:');
+        assert(faint[name].every(link => touching([link], name).length), name + ': ' + faint[name].join('; '));
+        $$('path[data-key^="li:"]').forEach(path => {
+          assert(path.getAttribute('class').includes('pm-implied'), path.dataset.key);
+          assert(path.querySelector('title').textContent.endsWith('; other links imply it, so the map leaves it out'));
+        });
+        $$('path[data-key^="lr:"]').forEach(path => assert(!path.getAttribute('class').includes('pm-implied'), path.dataset.key));
+        emit(app, 'keydown', {key: 'Escape'}); await wait(30);
+        assert(panel.hidden);
+      }
+      // Horn formula's link to the folder beside it stays solid, and none of its links are faint.
+      await press(card('is-horn').querySelector('rect'));
+      assert(drawn('lr:').includes('is-horn uses Logic/cnf/cnf'));
+      emit(app, 'keydown', {key: 'Escape'}); await wait(30);
+      assert.deepStrictEqual(faint['is-horn'], []);
+      assert.deepStrictEqual(faint['body-in'], ['least-model-le uses body-in', 'satisfies-least-model-iff uses body-in']);
+      // A result selected on the map draws the same links faint around it.
+      await open('Body of a clause');
+      assert(panel.hidden && card('body-in').getAttribute('class').includes('pm-selected'));
+      const implied = $$('path[data-key^="croute:"]').filter(path => path.getAttribute('class').includes('pm-implied'))
+        .map(path => { const [used, user] = path.dataset.key.slice(7).split('>'); return short(user) + ' uses ' + short(used); }).sort();
+      assert.deepStrictEqual(implied, faint['body-in']);
+      assert.strictEqual($$('path[data-key^="cflow:"]').filter(path => path.dataset.key.includes('least-model-le')).length, 0);
+      assert($(`path[data-key="cflow:${H}body-in>${H}derive"]`), 'no dots flow from body-in to derive');
+    """, _horn(tmp_path), hash="#part=Logic/horn")
 
 
 def test_every_way_out_of_a_local_graph_restores_the_map_and_back_draws_the_graph_where_it_was(tmp_path: Path) -> None:
