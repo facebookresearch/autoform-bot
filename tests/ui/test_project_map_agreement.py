@@ -198,9 +198,10 @@ class _Map:
         return chain[chain.index(part) + 1] if part in chain[:-1] else None
 
 
-# The paths the map draws that join no two nodes: the dots flowing along an arrow or a route, and a local graph's dotted
-# "via n" edge, which stands for results it does not draw.
-_NOT_LINKS = ("flow:", "cflow:", "lv:")
+# The paths that are no link the map draws between two nodes: the dots flowing along an arrow or a route, a local
+# graph's dotted "via n" edge, which stands for results it does not draw, and its faint "li:" links, which the map of
+# the focus's part leaves out, since other links there imply them.
+_NOT_LINKS = ("flow:", "cflow:", "lv:", "li:")
 
 
 def _links(path: dict[str, str | None]) -> list[tuple[str, str]]:
@@ -414,10 +415,6 @@ def atlas(tmp_path_factory: pytest.TempPathFactory) -> tuple[_Map, dict[str | No
 
 # Each point of #884 that still fails, named as the issue's triage names it, and why it fails.
 _POINTS = {
-    1: ("Edge ends inside nodes", "an arrow ends inside a box beside it in the grid, or inside the closed tile that "
-        "hides its neighbour"),
-    3: ("The map and a result's click view disagree", "at rest a folder draws the transitive reduction of its results' "
-        "links, and the click view draws every one"),
     4: ("A part's links vanish once it is opened", "the second click drops the pick, the only state the arrows read"),
     5: ("A folder's own statements get no arrows to its subfolders", "nothing picks them, and no part's links record "
         "their links to the folder's subfolders"),
@@ -460,7 +457,7 @@ def test_the_whole_projects_pane_lists_the_links_its_regions_arrows_draw(atlas: 
 
 
 @pytest.mark.parametrize("folder", [
-    pytest.param(_HORN, id="horn-satisfiability", marks=_xfail(3)),
+    pytest.param(_HORN, id="horn-satisfiability"),
     pytest.param(_CNF, id="conjunctive-normal-form"),
     pytest.param(_PROGRAMS, id="logic-programs"),
 ])
@@ -528,7 +525,7 @@ def test_picking_a_folders_own_statements_draws_an_arrow_to_each_subfolder_they_
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 # Paths carry one decimal place; anything further from a box's border than this does not meet it.
 _TOUCH = 1.5
-# bow() moves an arrow's ends inside their boxes when the two border points are closer than this.
+# bow() runs an arrow between boxes closer than this along the gap between them (gapRun), its ends on their edges.
 _NEIGHBOURS = 60
 
 
@@ -574,7 +571,6 @@ def _misses(tree: _Map, path: dict, ends: list[str], boxes: list[list[float]]) -
     return wrong
 
 
-@_xfail(1)
 def test_a_picked_parts_arrows_start_and_end_on_the_borders_of_the_boxes_they_join(atlas: tuple[_Map, dict]) -> None:
     """An arrow to a neighbour hidden in a closed tile ends on that tile's border. Opened parts are left out: their
     neighbours lie off the stage, where an arrow ends at the stage's edge."""
