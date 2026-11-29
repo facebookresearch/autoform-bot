@@ -11,4 +11,4 @@
   them, as it opens a part; in the book, the click opens the folder's page, as
   before. Their box takes its place in the folder's dependency order instead of
   always coming first, so sections may move too, and a card counts the results
-  it uses outside its box, as it counts those that use it (#884, #PRNUM).
+  it uses outside its box, as it counts those that use it (#884, #889).
