@@ -250,6 +250,8 @@
     root.box = top.root;
     root.kids.forEach(function (id) { part(id).box = top.boxes[id] || null; });
     root.kids.forEach(function (id) { packChildren(part(id)); });
+    // The opened part's opening, for the new packing.
+    if (state.opened && part(state.opened) && part(state.opened).box) openedAt = opening(part(state.opened));
   }
   // A part's children and its own results, once both its box and its file are known.
   function packChildren(record) {
@@ -554,7 +556,7 @@
   // move the map themselves; then both follow the part that fills the view.
   // picked: a part chosen with one click, shown where it is with its neighbours (a second click goes inside).
   // opened: the part a second click went inside, whose arrows show whenever the view is in it (viewPart), until the next
-  // navigation other than the book showing it again.
+  // navigation other than the book showing it again; closing a local graph opened from it brings it back.
   // links: the shown part's neighbours by role (uses, used-by, both); linkHover: the neighbour under the pointer in the panel.
   // local: the result whose local graph replaces the map on the stage, with its level, view and layout, and the map's
   // camera and selection from before it opened, which Escape restores.
@@ -630,6 +632,23 @@
     return b.x <= size.w / 2 && b.x + b.w >= size.w / 2 && b.y <= size.h / 2 && b.y + b.h >= size.h / 2 &&
       Math.min(b.w, size.w) * Math.min(b.h, size.h) >= size.w * size.h * 0.45;
   }
+  // The part opened with a second click is the part the view is in instead, over every part but those inside it, while
+  // it shows over 45% of the share of the stage its opening showed it over and lies no further from the stage's centre
+  // than its opening left it, give or take 40 px, however the opening framed it: a wide, short part opens over less than
+  // half the stage, and one with many small parts inside opens closer, at the stage's top left. A part inside it takes
+  // the view only once it fills the view with the camera closer than the opening. openedAt: the opened part's opening,
+  // taken as it opened (flyToPart) or the world was packed again (packRoot), and kept with a local graph opened from
+  // it: its zoom, the share of the stage it showed the part over, and how far the part lay from the centre.
+  var openedAt = null;
+  function inSight(b) { return Math.max(0, Math.min(b.x + b.w, size.w) - Math.max(b.x, 0)) * Math.max(0, Math.min(b.y + b.h, size.h) - Math.max(b.y, 0)); }
+  function offCentre(b) { return Math.hypot(Math.max(b.x - size.w / 2, 0, size.w / 2 - b.x - b.w), Math.max(b.y - size.h / 2, 0, size.h / 2 - b.y - b.h)); }
+  // Whether the opened part, with its box b on the screen, keeps the view.
+  function holds(b, start) { return covers(b) || inSight(b) >= 0.45 * start.seen * size.w * size.h && offCentre(b) <= start.off + 40; }
+  function opening(record) {
+    var range = limits(), at = contentCamera(record), k = clamp(at.k, range.low, range.high), b = record.box;
+    var shown = {x: (b.x - at.x) * k + size.w / 2, y: (b.y - at.y) * k + size.h / 2, w: b.w * k, h: b.h * k};
+    return {id: record.id, k: k, seen: inSight(shown) / (size.w * size.h), off: offCentre(shown)};
+  }
   var deepestAtCenter = null;
   // The part the view is in: the pinned title and the empty-stage hint follow it. The panel and trail follow a picked part.
   function viewPart() { return state.focusPart ? part(state.focusPart) || part(ROOT) : deepestAtCenter; }
@@ -643,28 +662,36 @@
     deepestAtCenter = part(ROOT);
     var onPath = state.selected && model.results.get(state.selected) ? new Set(chainOf(model.results.get(state.selected).home)) : null;
     var labelBoxes = {}, closed = {}, communities = [], drawn = new Set(), tiles = [];
-    (function visit(record) {
+    // start: the opened part's opening (above); keeps: whether the opened part keeps the view; inside: whether the part
+    // visited lies inside it.
+    var start = openedAt && openedAt.id === state.opened ? openedAt : null, keeps = false;
+    (function visit(record, inside) {
       if (!record.box) return;
       var b = screenBox(record.box);
       // A part off the stage is not drawn, but its box still keeps arrows between neighbours out (bow).
       if (record.id !== ROOT && !onScreen(b)) { tiles.push(b); return; }
       if (record.id !== ROOT && !holdLoads && !record.data && b.w >= OPEN_W && b.h >= OPEN_H && !(record.retryAt > performance.now())) load(record.id).catch(report);
-      var open = isOpen(record, b);
+      var open = isOpen(record, b), opened = Boolean(start) && record.id === start.id;
       if (record.id !== ROOT) {
-        if (open && covers(b)) deepestAtCenter = record;
+        if (opened) keeps = holds(b, start);
+        else if (open && covers(b) && (!inside || camera.k > start.k * 1.01)) deepestAtCenter = record;
         drawPart(record, b, open, onPath);
         drawn.add(record.id); tiles.push(b);
         if (b.w >= LABEL_MIN_W) labelBoxes[record.id] = record.box;
         if (!open) closed[record.id] = true;
       }
       if (!open) return;
-      record.kids.forEach(function (id) { visit(part(id)); });
+      record.kids.forEach(function (id) { visit(part(id), inside || opened); });
       var ownTile = drawOwnBox(record);
       if (ownTile) tiles.push(ownTile);
+      // A part's own results opened ("<part>#results") keep the view by their own box, which visit passes by.
+      if (ownTile && start && start.id === record.id + "#results") keeps = holds(ownTile, start);
       if (record.view) communities.push(record);
       // Beside other children, a part's own results have a band of their own to name them.
       if (record.ownBox && record.ownBox.band && record.kids.length && screenBox(record.ownBox).w >= LABEL_MIN_W) labelBoxes[record.id + "#results"] = record.ownBox;
-    })(part(ROOT));
+    })(part(ROOT), false);
+    // Once every part is visited, so no part outside the opened one takes the view from it for coming later.
+    if (keeps && chainOf(deepestAtCenter.id).indexOf(start.id) < 0) deepestAtCenter = part(start.id);
     // Titles keep below the pinned title, in the room the layout module leaves for it.
     var pinnedPart = pinned(), slots = L.placeLabels(labelBoxes, cornerCamera(),
       pinnedPart ? {w: size.w, h: size.h, top: L.constants.TITLE_ROOM, pinned: pinnedPart.id} : size, closed);
@@ -821,11 +848,12 @@
         end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + (end.count === 1 ? " uses " : " use ") + title);
     });
   }
-  // The box a picked or opened part's arrows leave from. The part the view is in fills the stage and its neighbours lie
-  // off it, so every side keeps 40 px inside the stage, and the top and the foot 84 px, clear of the title that pins at
-  // the top as the part scrolls off and of the hint and the book's zoom tools. Each arrow shows on its neighbour's side. Another part keeps its sides on the stage, so its ends stay on its edges
-  // while it shows whole, and draws a side off the stage as far inside as it lies outside, up to those margins and the
-  // middle of what shows, so its ends move on as the camera does. An axis too short for both margins keeps its own sides.
+  // The box a picked or opened part's arrows leave from. The part the view is in can fill the stage, with its neighbours
+  // off it, so a side keeps 40 px inside the stage, and the top and the foot 84 px, clear of the title that pins at the
+  // top as the part scrolls off and of the hint and the book's zoom tools: each arrow shows on its neighbour's side.
+  // Another part keeps its sides on the stage, so its ends stay on its edges while it shows whole, and draws a side off
+  // the stage as far inside as it lies outside, up to those margins and the middle of what shows, so its ends move on as
+  // the camera does. An axis too short for both margins keeps its own sides.
   function armsBox(b, inView) {
     var low = [40, 84], high = [size.w - 40, size.h - 84], from = [b.x, b.y], to = [b.x + b.w, b.y + b.h];
     for (var i = 0; i < 2; i++) {
@@ -1256,7 +1284,9 @@
     });
   }
   function goToPart(id, options) {
-    // The book showing the opened part again, as when its stage turns, keeps it opened, while its file loads too.
+    // The book showing the opened part again, as when its stage turns, keeps it opened, while its file loads too. Its
+    // own results opened are on its page (tell), so the book showing that page keeps them opened.
+    if (state.opened && state.opened === id + "#results") id = state.opened;
     var open = state.opened === id, epoch = navigation();
     if (open) state.opened = id;
     return ensurePart(id).then(function () { if (epoch === navEpoch) return flyToPart(id, Object.assign({}, options, {epoch: epoch, open: open})); });
@@ -1330,6 +1360,7 @@
       leaveLocal();
       state.focusPart = id;
       state.opened = options.open ? id : null;
+      if (options.open) openedAt = opening(record);
       if (options.history !== false) remember(options.replace, options.leaving);
       flyToContent(record);
       showPart(record);
@@ -1385,11 +1416,14 @@
   // result is selected as a click selects it, so the book or the reading pane shows it.
   function openLocal(id, level, options) {
     options = options || {};
-    var epoch = navigation(), leaving = viewState();
+    // The opened part outlasts the navigation, so a second card pressed while the first one's graph loads keeps it too.
+    var opened = state.opened, epoch = navigation(), leaving = viewState();
+    state.opened = opened;
     // page: the book's page then, which the book going back to restores the map; stage: the shape the world was packed
     // for then.
     var before = options.before || (state.local ? state.local.before : {camera: settled(), selected: state.selected,
-      focusPart: state.focusPart, picked: state.picked, page: embedded ? book.getAttribute("data-map-start") || "" : null,
+      focusPart: state.focusPart, view: viewPart() ? viewPart().id : null, picked: state.picked, opened: opened,
+      openedAt: openedAt && openedAt.id === opened ? openedAt : null, page: embedded ? book.getAttribute("data-map-start") || "" : null,
       stage: {w: stageSize.w, h: stageSize.h}});
     return Promise.all([loadSearch(), loadGraph()]).then(function () {
       if (epoch !== navEpoch) return;
@@ -1450,8 +1484,8 @@
   }
   // Escape: the map as it was before the local graph opened, with its camera and selection, the cards flying home.
   // Where the world was packed again for a turned stage since, that camera looks at something else: the map goes to the
-  // selection, the pick or the part instead. Focus in the panel, or on a card the map does not draw, goes to the
-  // selection's card or the map.
+  // selection, the pick or the part the view was in instead. Focus in the panel, or on a card the map does not draw,
+  // goes to the selection's card or the map.
   function closeLocal(options) {
     options = options || {};
     var before = state.local.before, leaving = viewState(), active = document.activeElement;
@@ -1463,10 +1497,12 @@
       leaveLocal();
       state.focusPart = before.focusPart || null;
       state.picked = before.picked && part(before.picked) ? before.picked : null; shownPart = null;
+      state.opened = before.opened && part(before.opened) ? before.opened : null;
+      if (state.opened) openedAt = home ? before.openedAt || null : opening(part(state.opened));
       selected = selected && model.results.has(selected) ? selected : null;
       select(selected, {history: false, focus: false});
       if (options.history !== false) remember(false, leaving);
-      var entry = selected && model.results.get(selected), picked = state.picked && part(state.picked), at = part(state.focusPart);
+      var entry = selected && model.results.get(selected), picked = state.picked && part(state.picked), at = part(state.focusPart || before.view);
       if (home) jumpTo(before.camera);
       else if (entry && entry.box && entry.box.w > 0 && part(entry.home)) jumpTo(cardCamera(entry, part(entry.home)));
       else if (picked) flyToNeighbourhood(picked, part(picked.parent));
