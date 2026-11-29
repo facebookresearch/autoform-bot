@@ -152,7 +152,8 @@ def test_overview_search_arrival_pivot_back_and_whole_project(tmp_path: Path) ->
       assert.deepStrictEqual(names, ['Abel summation for ℝ', "Cauchy's theorem"]);
       // Its card carries its title, and the link from Cauchy's theorem, inside the part, is highlighted.
       assert($$('.pm-card').length >= 2, 'cards carry titles at this zoom');
-      assert($$('.pm-involved').length >= 1, 'selection highlights its links');
+      const route = $('path[data-key="croute:Algebra/groups/lagrange>Algebra/groups/cauchy"]');
+      assert(route && route.getAttribute('class').includes('pm-involved'), 'selection highlights its links');
       // Following one pivots the focus; Back restores the previous selection.
       const cauchy = $$('button', usedBy[usedBy.length - 1]).find(b => b.textContent.includes('Cauchy'));
       emit(cauchy, 'click'); await wait(40);
