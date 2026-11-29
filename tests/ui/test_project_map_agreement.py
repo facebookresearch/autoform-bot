@@ -254,6 +254,17 @@ def _crossing(tree: _Map, look: dict, part: str) -> set[tuple[str, str]]:
     return out
 
 
+def _reach(tree: _Map, look: dict, part: str, pane: dict) -> set[tuple[str, str]]:
+    """What ``_crossing`` finds, each end read as the neighbours ``pane`` lists that it stands for: itself, or those it
+    holds. A closed tile shallower than ``part`` hides neighbours that a closer view draws as tiles of their own."""
+    listed = [(side, tree.named[title]) for side, role in (("uses", "uses"), ("used by", "usedBy"))
+              for title in pane[role] if title in tree.named]
+    out: set[tuple[str, str]] = set()
+    for side, other in _crossing(tree, look, part):
+        out |= {(side, near) for role, near in listed if role == side and other in tree.chain(near)} or {(side, other)}
+    return out
+
+
 def _shown(tree: _Map, look: dict, node: str) -> str:
     """The part whose box the map draws for ``node``: its own, or that of the closed part hiding it. Off the stage,
     where it draws no boxes, the part an arrow's key names stands for what it holds; else ``node``."""
@@ -481,15 +492,17 @@ def test_inside_a_folder_the_map_links_each_result_to_what_its_click_view_shows(
 def test_a_part_opened_by_a_second_click_keeps_its_links_to_other_parts(
     atlas: tuple[_Map, dict], at: str | None, part: str,
 ) -> None:
-    """What a picked part's arrows reach, against what is drawn crossing its border once a second click opens it."""
+    """What a picked part's arrows reach, against what is drawn crossing its border once a second click opens it, each
+    read as the neighbours the picked part's pane lists."""
     tree, walks = atlas
     states = walks[at]["kids"][part]
-    picked = _crossing(tree, states["picked"], part)
+    pane = states["picked"]["pane"]
+    picked = _reach(tree, states["picked"], part, pane)
     if not picked:
         raise _Drift(f"picking {tree.title[part]} drew no arrow")
     if unquote(states["opened"]["hash"].removeprefix("#part=")) != part:
         raise _Drift(f"a second click on {tree.title[part]} did not open it")
-    opened = _crossing(tree, states["opened"], part)
+    opened = _reach(tree, states["opened"], part, pane)
     assert opened == picked, f"picked, arrows to {_named(tree, picked)}; opened, links to {_named(tree, opened)}"
 
 
