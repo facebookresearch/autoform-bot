@@ -655,7 +655,8 @@
       }
       if (!open) return;
       record.kids.forEach(function (id) { visit(part(id)); });
-      drawOwnBox(record);
+      var ownTile = drawOwnBox(record);
+      if (ownTile) tiles.push(ownTile);
       if (record.view) communities.push(record);
       // Beside other children, a part's own results have a band of their own to name them.
       if (record.ownBox && record.ownBox.band && record.kids.length && screenBox(record.ownBox).w >= LABEL_MIN_W) labelBoxes[record.id + "#results"] = record.ownBox;
@@ -721,12 +722,13 @@
   }
   // An open part's own results beside its children, as a part of their own (ownPart): a box under their cards, which a
   // click beside the cards picks. Transparent, it is outlined only while hovered, focused, picked, the view's part, or
-  // a neighbour of the part shown (project-map.css).
+  // a neighbour of the part shown (project-map.css). Returns its box on the screen, drawn or off the stage, which keeps
+  // arrows between neighbours out as a part's tile does (bow).
   function drawOwnBox(record) {
     var own = part(record.id + "#results");
-    if (!own || !own.box) return;
+    if (!own || !own.box) return null;
     var b = screenBox(own.box);
-    if (!onScreen(b)) return;
+    if (!onScreen(b)) return b;
     // As wide as the stage, its outline would read as a rule across it, as on a part (drawPart).
     var wide = b.x <= 0 && b.x + b.w >= size.w;
     var holder = keep(partLayer, "part:" + own.id, "g", {
@@ -737,8 +739,9 @@
       tabindex: 0, role: "button", "data-part": own.id, "aria-label": plain(own.summary.title) + ", " + num(own.summary.results) + " results"});
     var shape = holder.firstChild || holder.appendChild(svg("rect"));
     placeRect(shape, b);
-    shape.setAttribute("rx", clamp(Math.min(b.w, b.h) * 0.05, 1.5, 10));
+    shape.setAttribute("rx", corner(b));
     if (!holder.querySelector("title")) holder.appendChild(svg("title")).textContent = plain(own.summary.title);
+    return b;
   }
   // An orthogonal route as a screen path, its corners rounded to radius.
   function routePath(points, radius) {

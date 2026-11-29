@@ -1327,6 +1327,43 @@ def test_a_cards_status_line_stops_at_the_first_part_that_does_not_fit(tmp_path:
     """, _kinds(tmp_path / "kinds"), hash="#part=notes%23results")
 
 
+def test_an_arrow_between_neighbours_keeps_off_a_folders_own_results(tmp_path: Path) -> None:
+    """Chapter 0 holds three results straight in it, beside five sections of 14, 13, 9, 13 and 38 results. Each section
+    uses every later one, and Sections 0.2 and 0.4 also use earlier ones back, Section 0.4 using Section 0.3. The pair's
+    arrows run along the gap between them, which the chapter's own results face from beside one of them: they keep off
+    that stretch, as off any part's."""
+    path = tmp_path / "chapter"
+    sizes = (14, 13, 9, 13, 38)
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "c0", "kind": "scope", "title": "Chapter 0", "parent": "roadmap", "result": False},
+    ]
+    records += [{"id": f"c0/r{k}", "kind": "node", "title": f"Chapter 0, result {k}", "parent": "c0", "result": True,
+                 "status": "planned"} for k in range(3)]
+    for s, size in enumerate(sizes):
+        records.append({"id": f"c0/s{s}", "kind": "scope", "title": f"Section 0.{s}", "parent": "c0", "result": False})
+        records += [{"id": f"c0/s{s}/r{k}", "kind": "node", "title": f"Section 0.{s}, result {k}", "parent": f"c0/s{s}",
+                     "result": True, "status": "planned"} for k in range(size)]
+    relations = [(f"c0/s{i}/r0", f"c0/s{j}/r0", 1, 0) for i in range(len(sizes)) for j in range(i + 1, len(sizes))]
+    relations += [(f"c0/s{user}/r1", f"c0/s{used}/r1", 1, 0) for user, used in ((4, 0), (2, 1), (4, 3))]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      assert(tile('c0#results') && tile('c0/s3') && tile('c0/s4'), 'the chapter is open, with its own results');
+      await tap('c0/s3');
+      const drawn = arrows('c0/s3').filter(a => a.from === 'c0/s4' || a.to === 'c0/s4');
+      const arrow = role => drawn.find(a => a.key === 'link:' + role + ':c0/s4');
+      assert.deepStrictEqual(drawn.map(a => a.key).sort(), ['link:used-by:c0/s4', 'link:uses:c0/s4']);
+      onEdges(drawn);
+      for (const a of drawn) {
+        assert(length(a.start, a.end) >= 24, a.key + ' is ' + length(a.start, a.end) + ' long');
+        alongGap(a);
+        clearAcross(a);
+      }
+      apart(arrow('uses'), arrow('used-by'));
+    """, path, hash="#part=c0")
+
+
 @pytest.mark.parametrize(("tiny", "light"), [(18, 80), (26, 10)], ids=["chapter-sets-the-zoom", "section-width-sets-it"])
 def test_a_subsection_followed_from_the_reading_pane_opens_every_part_around_it(tmp_path: Path, tiny: int, light: int) -> None:
     """Chapter 1 holds ``tiny`` one-result sections and a last section of two subsections; Chapters 0 and 2 hold two
