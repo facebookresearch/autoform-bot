@@ -267,17 +267,19 @@
     ownPart(record);
     record.kids.forEach(function (id) { if (part(id).data) packChildren(part(id)); });
   }
-  // As many neighbours as the server lists in each direction of a part's links (project_map.TOP_LINKS).
-  var LINKS_LISTED = 8;
+  // As many neighbours as the server lists in each direction of a part's links (project_map.TOP_LINKS), and as many
+  // results as it lists as a part's most used (project_map.TOP_EXPORTS).
+  var LINKS_LISTED = 8, EXPORTS_LISTED = 8;
   // A part's own results beside its children are a part of their own on the map, "<part>#results", which a click picks
   // and opens as it does a part. The server files no link for them (a result straight in a part and one in a child of
   // it have that part as their common ancestor), so their links come from the part's boundary edges and the chain of
   // parts around each edge's other end. They sit one level below the part, beside its children, and name what the
   // server's links name for a part there: the other end's part at that depth, or its deepest part where that is
   // shallower, which, for a result straight in a part around this one, is that part's own results. So the rows depend
-  // only on the part's file; titles the map has not loaded come with search (titleOwn). The parts inside it that its
-  // results link with list it in turn (linksFromOwn). The record stays out of the part's kids, which the layout packs
-  // and the map draws as parts.
+  // only on the part's file. They get their titles when the pane shows them (showPart, titleOwn), so loading a part
+  // never reads search. The parts inside it that its results link with list it in turn (linksFromOwn). Its most-used
+  // results count the edges into each from outside them, as the server counts a part's. The record stays out of the
+  // part's kids, which the layout packs and the map draws as parts.
   function ownPart(record) {
     var id = record.id + "#results", own = part(id), data = record.data, results = data.results || [];
     if (!record.ownBox || !record.kids.length || !results.length) { if (own) own.box = null; return; }
@@ -306,16 +308,22 @@
         return Array.from(table.keys()).map(function (at) { return [at, null, null, table.get(at).size]; })
           .sort(function (a, b) { return b[3] - a[3] || rank(a[0]) - rank(b[0]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); });
       };
-      var uses = rows(named.uses), usedBy = rows(named.used_by), status = {};
+      var uses = rows(named.uses), usedBy = rows(named.used_by), status = {}, exported = new Map();
       results.forEach(function (row) { status[String(row.status)] = (status[String(row.status)] || 0) + 1; });
+      (data.boundary_edges || []).forEach(function (edge) {
+        if (mine.has(edge[1]) && !mine.has(edge[0])) exported.set(edge[1], (exported.get(edge[1]) || 0) + 1);
+      });
+      // Most used first, then in the part's reading order.
+      var api = results.filter(function (row) { return exported.has(row.id); })
+        .map(function (row) { return [row.id, row.title, exported.get(row.id)]; })
+        .sort(function (a, b) { return b[2] - a[2]; });
       own = {id: id, parent: record.id, loading: null, box: null, ownBox: null, view: null, kids: [], results: [], back: back,
         parents: parents, titles: titles,
         summary: {id: id, title: record.summary.title + " itself", results: results.length, status: status, parts: 0,
-          api: [], api_total: 0, imports_total: 0, file: record.summary.file},
+          api: api.slice(0, EXPORTS_LISTED), api_total: api.length, imports_total: 0, file: record.summary.file},
         data: {links: {uses: uses.slice(0, LINKS_LISTED), uses_total: uses.length,
           used_by: usedBy.slice(0, LINKS_LISTED), used_by_total: usedBy.length}}};
       model.parts.set(id, own);
-      titleOwn(own);
       back.forEach(function (counts, holder) { if (part(holder) && part(holder).data) linksFromOwn(part(holder)); });
     }
     own.box = record.ownBox;
@@ -982,12 +990,15 @@
     }
     return true;
   }
-  // A status line's parts, joined while they fit in chars, so each shows whole or not at all; a first part longer than
-  // the line is cut where it is drawn.
+  // A status line's parts, joined up to the first that does not fit in chars, so each shows whole or not at all and
+  // none without those before it; a first part longer than the line is cut where it is drawn.
   function wholeParts(parts, chars) {
-    return parts.filter(Boolean).reduce(function (line, text) {
-      return !line ? text : line.length <= chars && line.length + 3 + text.length <= chars ? line + " · " + text : line;
-    }, "");
+    var line = "";
+    for (var texts = parts.filter(Boolean), i = 0; i < texts.length; i++) {
+      if (line && line.length + 3 + texts[i].length > chars) break;
+      line = line ? line + " · " + texts[i] : texts[i];
+    }
+    return line;
   }
   // Titles and progress in each box's header band, where the layout module finds room for them. A closed tile's title
   // wraps down the tile, up to the lines the module allows. A title the module puts over a box's content (its band still

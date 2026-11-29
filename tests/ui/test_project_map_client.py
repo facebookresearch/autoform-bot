@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import shutil
 
 import pytest
@@ -1138,6 +1139,11 @@ def test_a_folders_own_results_are_picked_as_a_part_with_arrows_to_its_sections(
       // Fages's card counts the links it makes outside the folder's own results, as cards count those into them.
       assert.strictEqual($('[data-key="cm:logic/pl/fages"]').textContent, 'uses 3 elsewhere');
       assert.strictEqual($('[data-key="cm:logic/pl/compact"]').textContent, 'used 2× elsewhere');
+      // Their pane ends with their most-used results, as a part's does.
+      const most = $('.pm-reader').querySelector('details.pm-more');
+      assert.strictEqual(most.querySelector('summary').textContent, 'Most-used results (1)');
+      assert.deepStrictEqual($$('li', most).map(li => [li.querySelector('span').textContent, li.querySelector('small').textContent]),
+        [['Compactness', 'used 2 times']]);
     """, own, hash="#part=logic%2Fpl%23results")
     # A folder that holds results only keeps them as its whole content, with no part of their own.
     _walk(tmp_path, r"""
@@ -1253,6 +1259,72 @@ def test_a_folders_own_results_link_with_the_own_results_of_the_folder_around_it
       assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Logic itself');
       assert.deepStrictEqual(names('uses'), ['Propositional logic']);
     """, _own_statements(tmp_path / "nested", nested=True), hash="#part=logic%2Fpl")
+
+
+def test_picking_a_folder_whose_own_results_link_far_reads_no_search_file(tmp_path: Path) -> None:
+    """Fages's theorem uses a result in each of twelve sections of Sets, so Propositional logic's own results name parts
+    the map has no title for until search loads. Opening Logic and picking Propositional logic reads no search file:
+    the own results get their titles only when their pane shows."""
+    wide = _own_statements(tmp_path / "wide", wide=12)
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(40);
+      await tap('logic/pl');
+      await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Propositional logic');
+      assert(net.log.filter(name => name.startsWith('parts/')).length >= 2, 'part files: ' + net.log.join(' '));
+      assert(!net.log.includes('search.json'), 'search.json was read: ' + net.log.join(' '));
+    """, wide, hash="#part=logic")
+
+
+def _kinds(path: Path) -> Path:
+    """Notes holds twenty results straight in it, beside its sections Users and Used, in a project that tracks no Lean,
+    so a card's status line starts with the result's kind. Their kinds are 1, 3, ..., 39 letters long. The twelve
+    results in Users use each of them, and each uses the three in Used."""
+    kinds = range(1, 40, 2)
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "notes", "kind": "scope", "title": "Notes", "parent": "roadmap", "result": False},
+        {"id": "notes/users", "kind": "scope", "title": "Users", "parent": "notes", "result": False},
+        {"id": "notes/used", "kind": "scope", "title": "Used", "parent": "notes", "result": False},
+    ]
+    records += [{"id": f"notes/k{n}", "kind": "node", "title": f"Note {n}", "parent": "notes", "result": True,
+                 "status": "planned", "caption": "k" * n} for n in kinds]
+    records += [{"id": f"notes/users/u{k}", "kind": "node", "title": f"User {k}", "parent": "notes/users", "result": True,
+                 "status": "planned", "caption": "Use"} for k in range(12)]
+    records += [{"id": f"notes/used/v{k}", "kind": "node", "title": f"Used {k}", "parent": "notes/used", "result": True,
+                 "status": "planned", "caption": "Fact"} for k in range(3)]
+    relations = [(f"notes/users/u{k}", f"notes/k{n}", 1, 0) for k in range(12) for n in kinds]
+    relations += [(f"notes/k{n}", f"notes/used/v{k}", 1, 0) for n in kinds for k in range(3)]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations, tracks_lean=False))
+    return path
+
+
+def test_a_cards_status_line_stops_at_the_first_part_that_does_not_fit(tmp_path: Path) -> None:
+    """A card's status line names the result's kind, how often it is used outside its box and how many results it uses
+    there, each whole or not at all. The line stops at the first part that does not fit, so no part shows without those
+    before it. Notes' kinds run long enough that some card has room for its kind and the last part, but not for the
+    middle one."""
+    script = dict(render._map_assets("Library"))[site_files.MAP_SCRIPT]
+    em = re.search(r"CARD_META_EM = ([\d.]+)", script)
+    assert em, "the map script names no CARD_META_EM"
+    _walk(tmp_path, f"const EM = {em.group(1)};\n" + r"""
+      await wait(40);
+      let seen = 0, skips = 0;
+      for (const card of $$('.pm-card').filter(node => /^notes\/k\d+$/.test(node.getAttribute('data-result')))) {
+        const id = card.getAttribute('data-result'), meta = $('[data-key="cm:' + id + '"]');
+        if (!meta) continue;
+        seen++;
+        // As drawCard counts the characters a status line holds.
+        const chars = Math.max(4, Math.floor((+card.querySelector('rect').getAttribute('width') - 20) / EM));
+        const parts = ['k'.repeat(+id.slice('notes/k'.length)), 'used 12× elsewhere', 'uses 3 elsewhere'];
+        let line = parts[0];
+        for (const text of parts.slice(1)) { if (line.length + 3 + text.length > chars) break; line += ' · ' + text; }
+        const shown = line.length > chars ? line.slice(0, Math.max(1, chars - 1)) + '…' : line;
+        assert.strictEqual(meta.textContent, shown, id + ' with room for ' + chars + ' characters');
+        if (parts[0].length + 3 + parts[1].length > chars && parts[0].length + 3 + parts[2].length <= chars) skips++;
+      }
+      assert(skips, seen + ' status lines, none with room for the last part but not the middle one');
+    """, _kinds(tmp_path / "kinds"), hash="#part=notes%23results")
 
 
 @pytest.mark.parametrize(("tiny", "light"), [(18, 80), (26, 10)], ids=["chapter-sets-the-zoom", "section-width-sets-it"])
