@@ -816,14 +816,35 @@ def test_a_heading_in_a_list_item_is_named(tmp_path: Path, item: str, effect: st
         ("Informally uses \\#\n---", "'Informally uses \\#' over '---'", "leave '## Depends on'"),
         ("- # Mid", "'- # Mid'", "leave '## Depends on'"),
         ("- > ## Proof depends on", "'- > ## Proof depends on'", "move from '## Depends on' to '## Proof depends on'"),
+        ("We use \\(n \\ge 1\\) here.\n---", "'We use \\(n \\ge 1\\) here.' over '---'", "leave '## Depends on'"),
+        ("Remarks for $n \\ge 1$\n---", "'Remarks for $n \\ge 1$' over '---'", "leave '## Depends on'"),
+        ("Remarks `\\\\`\n---", "'Remarks `\\\\`' over '---'", "leave '## Depends on'"),
+        ("> ## Remarks \\##", "'> ## Remarks \\##'", "leave '## Depends on'"),
+        (
+            "[Proof depends on](lemma.md#a( 'b' ))\n---",
+            "'[Proof depends on](lemma.md#a( 'b' ))' over '---'",
+            "leave '## Depends on'",
+        ),
+        ("Remarks \x021114112\x03\n---", "'Remarks \x021114112\x03' over '---'", "leave '## Depends on'"),
     ],
-    ids=["setext-hashes", "setext-escape", "h1-in-item", "quote-in-item"],
+    ids=[
+        "setext-hashes",
+        "setext-escape",
+        "h1-in-item",
+        "quote-in-item",
+        "setext-math",
+        "setext-dollar-math",
+        "setext-code",
+        "quoted-closing-hashes",
+        "setext-title-in-parentheses",
+        "setext-control-characters",
+    ],
 )
 def test_a_heading_only_the_site_reads_is_named_past_hashes_and_list_markers(
     tmp_path: Path, heading: str, written: str, effect: str
 ) -> None:
-    # A setext heading keeps the '#'s it ends with, and the site reads an escape in it as the character; an item can
-    # hold an H1, or a quote holding a heading.
+    # A setext heading keeps the '#'s it ends with; the site reads an escape in it as the character, but not in math
+    # or code, and leaves out control characters. An item can hold an H1, or a quote holding a heading.
     top = f"## Depends on\n\n[Lemma](lemma.md)\n\n{heading}\n\n[Base](base.md)\n"
 
     assert _warnings(_vault(tmp_path, top)) == [
@@ -868,6 +889,12 @@ def test_a_heading_only_the_site_reads_is_named_past_hashes_and_list_markers(
             "## ![a [b] c](<i(.png>) Proof depends on",
             "Proof depends on",
         ),
+        (
+            "## Depends on\n\n[Lemma](lemma.md)\n\n## Proof depends on\x02\n\n",
+            9,
+            "## Proof depends on\x02",
+            "Proof depends on",
+        ),
     ],
     ids=[
         "strong",
@@ -883,6 +910,7 @@ def test_a_heading_only_the_site_reads_is_named_past_hashes_and_list_markers(
         "three-deep",
         "apostrophes",
         "image-brackets",
+        "control-character",
     ],
 )
 def test_a_heading_whose_markup_the_site_leaves_out_warns_once_that_the_site_names_it_otherwise(

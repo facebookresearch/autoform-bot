@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import os
 import re
+import textwrap
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -32,14 +33,16 @@ from .graph import (
     _resolve_target,
 )
 from .markdown import (
+    PAGE_HEADER,
     SiteLink,
     SiteReadingError,
-    _converter,
-    _ESCAPE,
+    _heading_text,
     _is_hidden_path,
+    _site_tree,
     content_lines,
     local_target_issue,
     markdown_links,
+    published_page,
     site_links,
 )
 
@@ -63,26 +66,9 @@ _CHECK_REFUSES = frozenset(
         "generated-source-target",
     }
 )
-#: A heading's text as written, past quote markers, a list item's marker, ``#`` marks, closing marks (the second
-#: group) and an attribute list.
-_HEADING_TEXT = re.compile(
-    r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*(?=#))?(?:#{1,6}(?!#))?(.*?)([ \t]+#+)?[ \t]*(?:\{[^{}]*\})?[ \t]*$"
-)
 #: An ATX heading's start, in a quote or a list item too, where the site reads one: not indented by one to three blanks.
 _ATX = re.compile(r"^(?![ ]{1,3}#)[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)?#")
-#: A link's destination and title in parentheses: a destination in angle brackets, a quoted title after a blank, an
-#: escape, or balanced parentheses three deep. Each part is read once, so a line that holds none fails fast.
-_PART = r"<[^<>\n]*>|[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*')|\\.|[^()\\]"
-_PARENTHESES = rf"\((?>{_PART})*\)"
-for _ in range(3):
-    _PARENTHESES = rf"\((?>{_PART}|{_PARENTHESES})*\)"
-#: An image in a heading, which the site leaves out of its name, its text holding brackets too, a link, which it names
-#: by its text, and the emphasis and code marks it leaves out.
-_IMAGE_MARKUP = re.compile(rf"!\[(?:[^\[\]]|\[[^\[\]]*\])*\](?:{_PARENTHESES}|\[[^\]]*\])?")
-_LINK_MARKUP = re.compile(rf"\[([^\]]*)\](?:{_PARENTHESES}|\[[^\]]*\])?")
-_EMPHASIS = re.compile(r"[*_`]+")
-#: A character the site escapes, set aside as its converter sets one aside, until the markup around it is gone.
-_ASIDE = re.compile("\x02(\\d+)\x03")
+_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _SETEXT = re.compile(r"^[ \t>]*(?:-+|=+)[ \t]*$")
 _SETEXT_H1 = re.compile(r"^[ \t>]*=+[ \t]*$")
 _H1 = re.compile(r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+[ \t>]*)?#(?!#)")
@@ -189,6 +175,7 @@ def warnings(
         text, links, _ = site_read[node_id]
         lines = text.splitlines()
         shown_lines = content_lines(text)
+        names = cache(partial(_site_heading_name, published_page(text).removeprefix(PAGE_HEADER).split("\n")))
         grouped: dict[tuple[object, ...], tuple[int, str, list[tuple[str | None, str | None]]]] = {}
         placed: list[tuple[_Change, tuple[int, str | None, str | None] | None]] = []
         # A link the loader reads under another heading that the site refuses there warns once, at the link.
@@ -208,7 +195,7 @@ def warnings(
                 continue
             if change.href is None and (moved[0], moved[1], change.target) in refused:
                 continue
-            key, line, cause = _heading(moved, article, lines, shown_lines)
+            key, line, cause = _heading(moved, article, lines, shown_lines, names)
             if change.problem is not None:
                 found.append((node_id, change.line or 0, _link_warning(change, (cause, moved[1]))))
                 continue
@@ -541,10 +528,15 @@ def _moved(
 
 
 def _heading(
-    moved: tuple[int, str | None, str | None], article: _ParsedNode, lines: list[str], shown_lines: list[str]
+    moved: tuple[int, str | None, str | None],
+    article: _ParsedNode,
+    lines: list[str],
+    shown_lines: list[str],
+    names: Callable[[int], str | None],
 ) -> tuple:
     """The heading the readers part on above a moved link, or on its line: a key for it, its line, and the cause,
-    worded. *shown_lines* are *lines* with code and comments masked, where no reader reads a heading."""
+    worded. *shown_lines* are *lines* with code and comments masked, where no reader reads a heading; *names* gives
+    the name the site gives a heading written on a line, by its index."""
 
     line, loader, site = moved
     opening = _loader_section(article, line)[1]
@@ -562,7 +554,7 @@ def _heading(
             heading = _H1.match(text) is not None or (bool(text.strip()) and _SETEXT_H1.match(below) is not None)
         else:
             styled = bool(text.strip()) and (_ATX.match(text) is not None or _SETEXT.match(below) is not None)
-            heading = styled and section_key(_heading_name(text)) == site
+            heading = styled and section_key(names(index)) == site
         if heading:
             shown = index + 1
             break
@@ -591,17 +583,23 @@ def _heading(
     )
 
 
-def _heading_name(text: str) -> str:
-    """The name the site gives the heading on the line *text*: its text, past the markup it leaves out."""
+def _site_heading_name(published: list[str], index: int) -> str | None:
+    """The name the site gives a heading written on line *index* of a page, *published* as :func:`published_page`
+    gives it, header gone: the site's converter reads that line, and the rule under it for a setext heading, alone.
+    The page follows when the line holds a '[', for the definitions a reference in it reads. None where the line
+    makes no heading."""
 
-    heading = _HEADING_TEXT.match(text)
-    # A setext heading's text keeps the '#'s it ends with, which close no ATX heading.
-    written = heading[1] if _ATX.match(text) else heading[1] + (heading[2] or "")
-    # A character the site escapes is itself, which no markup takes.
-    escaped = _converter().ESCAPED_CHARS
-    written = _ESCAPE.sub(lambda found: f"\x02{ord(found[1])}\x03" if found[1] in escaped else found[0], written)
-    named = _EMPHASIS.sub("", _LINK_MARKUP.sub(lambda found: found[1], _IMAGE_MARKUP.sub("", written)))
-    return _ASIDE.sub(lambda found: chr(int(found[1])), named)
+    below = published[index + 1] if index + 1 < len(published) else ""
+    # Alone, a heading in a list item would start indented code; no line of code is asked about.
+    written = textwrap.dedent(f"{published[index]}\n{below}" if _SETEXT.match(below) else published[index])
+    try:
+        tree = _site_tree(written)
+        if "[" in written and any(element.tag in _HEADING_TAGS for element in tree.iter()):
+            # Below the line, the page changes nothing in how it is read but a reference, and its headings come after.
+            tree = _site_tree(f"{written}\n\n" + "\n".join(published))
+    except SiteReadingError:
+        return None
+    return next((_heading_text(element).strip() for element in tree.iter() if element.tag in _HEADING_TAGS), None)
 
 
 def _name(section: str | None) -> str:
