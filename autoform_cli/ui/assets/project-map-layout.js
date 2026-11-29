@@ -588,6 +588,8 @@
       }
       return kept;
     }
+    // Components join every link's ends, so a cycle closed by a link used only in proofs would let a
+    // statement chain run through it; the graph loader refuses dependency cycles, so a blueprint's map has none.
     var stated = components.map(function () { return new Set(); });
     links.forEach(function (edge) {
       var cu = component[at.get(edge[0])], cv = component[at.get(edge[1])];

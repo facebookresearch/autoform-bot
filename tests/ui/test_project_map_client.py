@@ -786,8 +786,9 @@ def test_a_results_local_graph_draws_solid_the_links_its_folders_map_draws(tmp_p
       }).sort();
       const touching = (links, name) => links.filter(link => link.startsWith(name + ' uses ') || link.endsWith(' uses ' + name));
       const here = link => !link.includes('Logic/');
-      // At rest the map draws Horn formula's three links, all used in statements.
+      // At rest the map draws 12 of the folder's 19 links, among them Horn formula's three, all used in statements.
       const rest = drawn('croute:');
+      assert.strictEqual(rest.length, 12, rest.join('; '));
       assert.deepStrictEqual(touching(rest, 'is-horn'), ['horn-sat-eq-true-iff uses is-horn', 'least-model-le uses is-horn',
         'satisfies-least-model-iff uses is-horn']);
       const faint = {};
@@ -819,6 +820,7 @@ def test_a_results_local_graph_draws_solid_the_links_its_folders_map_draws(tmp_p
         .map(path => { const [used, user] = path.dataset.key.slice(7).split('>'); return short(user) + ' uses ' + short(used); }).sort();
       assert.deepStrictEqual(implied, faint['body-in']);
       assert.strictEqual($$('path[data-key^="cflow:"]').filter(path => path.dataset.key.includes('least-model-le')).length, 0);
+      assert($(`path[data-key="cflow:${H}body-in>${H}derive"]`), 'no dots flow from body-in to derive');
     """, _horn(tmp_path), hash="#part=Logic/horn")
 
 

@@ -1306,7 +1306,7 @@
     return layout;
   }
   // The focus's links that the map of its part leaves out, since other links there imply them, as "user>used" rows.
-  // The local graph draws them faint under "li:" keys, so its "lr:" links are the ones the map draws.
+  // The local graph draws them faint under "li:" keys, so the focus's "lr:" links in its part are ones the map draws.
   function leftOut(view) {
     var out = new Set(), rows = model.search.rows, entry = model.results.get(rows[view.focus][3]);
     var record = entry && part(entry.home), implied = record && record.view ? record.view.impliedLinks : [];
