@@ -531,7 +531,8 @@
   // cycle condensed into one layer, links implied by others hidden at rest and kept for selection.
   // Cards keep one size (CARD_W by CARD_H at the zoom where the part is fitted, or smaller when
   // many share the box) and sit in rows of at most `cols`, chosen to fill the box best. Links to
-  // results outside the part become per-card stub counts. Returns {cards, routes, implied, stubs}.
+  // results outside the part become per-card stub counts. Returns {cards, routes, implied,
+  // impliedLinks, stubs, fold}.
   var CARD_W = 200, CARD_H = 64, COL_GAP = 24, ROW_GAP = 40;
   function layoutCommunity(results, resultEdges, boundaryEdges, ownBox) {
     // An own box beside other children keeps its band for its title.
@@ -573,15 +574,28 @@
     var count = components.length, layer = new Array(count).fill(0), next = components.map(function () { return new Set(); });
     for (v = 0; v < n; v++) after[v].forEach(function (u) { if (component[u] !== component[v]) next[component[v]].add(component[u]); });
     for (var c = count - 1; c >= 0; c--) next[c].forEach(function (d) { layer[d] = Math.max(layer[d], layer[c] + 1); });
-    // Transitive reduction between components: keep c -> d unless d is reached another way.
-    var reach = components.map(function () { return new Set(); }), kept = components.map(function () { return new Set(); });
-    for (c = 0; c < count; c++) {
-      var targets = Array.from(next[c]).sort(function (a, b) { return layer[a] - layer[b] || b - a; });
-      targets.forEach(function (d) {
-        if (!reach[c].has(d)) kept[c].add(d);
-        reach[c].add(d); reach[d].forEach(function (e) { reach[c].add(e); });
-      });
+    // Transitive reduction between components: keep c -> d unless d is reached another way. A link
+    // used only in a proof says nothing about what a statement needs, so a statement link is implied
+    // only by a chain of statement links, and a link used only in proofs by any chain.
+    function reduction(next) {
+      var reach = components.map(function () { return new Set(); }), kept = components.map(function () { return new Set(); });
+      for (var c = 0; c < count; c++) {
+        var targets = Array.from(next[c]).sort(function (a, b) { return layer[a] - layer[b] || b - a; });
+        targets.forEach(function (d) {
+          if (!reach[c].has(d)) kept[c].add(d);
+          reach[c].add(d); reach[d].forEach(function (e) { reach[c].add(e); });
+        });
+      }
+      return kept;
     }
+    // Components join every link's ends, so a cycle closed by a link used only in proofs would let a
+    // statement chain run through it; the graph loader refuses dependency cycles, so a blueprint's map has none.
+    var stated = components.map(function () { return new Set(); });
+    links.forEach(function (edge) {
+      var cu = component[at.get(edge[0])], cv = component[at.get(edge[1])];
+      if (edge[2] > 0 && cu !== cv) stated[cv].add(cu);
+    });
+    var kept = reduction(next), keptStated = reduction(stated);
     // Rows: each layer's components in payload order, a cycle's members side by side, wrapped at
     // cols without splitting a cycle that fits one row; then barycentre sweeps.
     var byLayer = [];
@@ -625,11 +639,11 @@
     }
     var rowsOf = best.rows, rowOf = new Array(n), slot = new Array(n);
     rowsOf.forEach(function (row, r) { row.forEach(function (member, k) { rowOf[member] = r; slot[member] = k; }); });
-    // Direct links run inside a cycle or survive the reduction; the others are implied by them.
+    // Direct links run inside a cycle or survive the reduction for their kind; the others are implied by them.
     var direct = [], implied = [];
     links.forEach(function (edge) {
       var cu = component[at.get(edge[0])], cv = component[at.get(edge[1])];
-      (cu === cv || kept[cv].has(cu) ? direct : implied).push(edge);
+      (cu === cv || (edge[2] > 0 ? keptStated : kept)[cv].has(cu) ? direct : implied).push(edge);
     });
     var shown = direct.map(function (edge) { return [at.get(edge[1]), at.get(edge[0])]; });
     for (var sweep = 0; sweep < (best.fold ? 0 : 4); sweep++) {
@@ -666,7 +680,8 @@
       var entry = stubs[inside] || (stubs[inside] = {uses: 0, usedBy: 0});
       if (inside === edge[0]) entry.uses++; else entry.usedBy++;
     });
-    return routeImpliedWhenRead({cards: cards, routes: routes, stubs: stubs, fold: best.fold}, cards, implied, area);
+    // impliedLinks: the implied links themselves, unrouted, for a view that marks what the map leaves out.
+    return routeImpliedWhenRead({cards: cards, routes: routes, stubs: stubs, fold: best.fold, impliedLinks: implied}, cards, implied, area);
   }
 
   // Labels for the boxes on screen at this camera. A box at least MIN_W wide whose band holds a title
