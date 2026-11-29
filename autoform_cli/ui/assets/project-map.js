@@ -530,17 +530,18 @@
     if (state.local) { drawLocal(); sweep(); return; }
     deepestAtCenter = part(ROOT);
     var onPath = state.selected && model.results.get(state.selected) ? new Set(chainOf(model.results.get(state.selected).home)) : null;
-    var labelBoxes = {}, closed = {}, communities = [], drawn = new Set();
+    var labelBoxes = {}, closed = {}, communities = [], drawn = new Set(), tiles = [];
     (function visit(record) {
       if (!record.box) return;
       var b = screenBox(record.box);
-      if (record.id !== ROOT && !onScreen(b)) return;
+      // A part off the stage is not drawn, but its box still keeps arrows between neighbours out (bow).
+      if (record.id !== ROOT && !onScreen(b)) { tiles.push(b); return; }
       if (record.id !== ROOT && !holdLoads && !record.data && b.w >= OPEN_W && b.h >= OPEN_H && !(record.retryAt > performance.now())) load(record.id).catch(report);
       var open = isOpen(record, b);
       if (record.id !== ROOT) {
         if (open && covers(b)) deepestAtCenter = record;
         drawPart(record, b, open, onPath);
-        drawn.add(record.id);
+        drawn.add(record.id); tiles.push(b);
         if (b.w >= LABEL_MIN_W) labelBoxes[record.id] = record.box;
         if (!open) closed[record.id] = true;
       }
@@ -554,7 +555,7 @@
     var pinnedPart = pinned(), slots = L.placeLabels(labelBoxes, cornerCamera(),
       pinnedPart ? {w: size.w, h: size.h, top: L.constants.TITLE_ROOM, pinned: pinnedPart.id} : size, closed);
     communities.forEach(function (record) { if (drawCommunity(record)) drawn.add(record.id + "#results"); });
-    drawLinks();
+    drawLinks(tiles);
     drawLabels(slots);
     drawPin(pinnedPart);
     explainEmpty(drawn);
@@ -595,7 +596,7 @@
         (record.summary.api_total ? ", " + num(record.summary.api_total) + " used elsewhere" : "")});
     var shape = holder.firstChild || holder.appendChild(svg("rect"));
     placeRect(shape, b);
-    shape.setAttribute("rx", clamp(Math.min(b.w, b.h) * 0.05, 1.5, 10));
+    shape.setAttribute("rx", corner(b));
     // Its hover text gives its share and the counts, as the reading pane does, which the book's map does not show.
     if (!holder.querySelector("title")) {
       holder.appendChild(svg("title")).textContent = plain(record.summary.title) + (fully ? " · " + fully.text + " (" + fully.of + ")" : "");
@@ -643,9 +644,13 @@
   // The picked part's arrows, the only links the map draws between parts, so the overview stays quiet until a reader
   // asks: straight to each neighbour the map has a box for, in from what it builds on, out to what uses it, thicker for
   // more results. Dots flow along each from what is used to what uses it. A pair linked both ways gets two arrows,
-  // bowed apart. A part inside a closed tile shows only as that tile, on the stage or off it, so its arrows end there:
-  // the arrows that end on one tile become one, and one whose ends both fall in one tile is not drawn.
-  function drawLinks() {
+  // kept apart. A part inside a closed tile shows only as that tile, on the stage or off it, so its arrows end there:
+  // the arrows that end on one tile become one, and one whose ends both fall in one tile is not drawn. Its count is a
+  // floor when the pane lists only some of that side's parts, unless the tile is the one part a row names and that
+  // row counts all of it: a row names a part at the picked part's depth, counting everything inside it, or, when the
+  // other part is shallower, that part's own results. Tiles are the boxes of the parts this frame drew or left off the
+  // stage, which an arrow between neighbours keeps out of (bow).
+  function drawLinks(tiles) {
     var record = !state.selected && state.picked ? part(state.picked) : null, links = record && record.data && record.data.links;
     if (!links || !record.box) return;
     function shownAs(id) {
@@ -663,56 +668,125 @@
     ends.forEach(function (end, key) {
       var there = screenBox(end.tile.box), pair = end.role === "uses" ? [there, here] : [here, there];
       var away = there.x > size.w || there.y > size.h || there.x + there.w < 0 || there.y + there.h < 0;
-      var d = bow(pair[0], pair[1]), width = (1.5 + 3 * Math.sqrt(end.count / most)).toFixed(2);
+      var both = ends.has((end.role === "uses" ? "used-by:" : "uses:") + end.tile.id);
+      var d = bow(pair[0], pair[1], both, tiles), width = (1.5 + 3 * Math.sqrt(end.count / most)).toFixed(2);
       var path = keep(linkLayer, "link:" + key, "path", {
         d: d, class: "pm-link" + (end.ids.indexOf(state.linkHover) >= 0 ? " pm-link-hover" : "") + (away ? " pm-link-away" : ""),
         "stroke-width": width, "marker-end": arrow(true)});
       keep(linkLayer, "flow:" + key, "path", {d: d, class: "pm-link pm-flowing" + (away ? " pm-link-away" : ""), "stroke-width": width});
       var title = plain(record.summary.title), name = plain(end.tile.summary.title);
-      var count = num(end.count) + (end.count === 1 ? " result" : " results");
+      var some = end.role === "uses" ? links.uses.length < links.uses_total : links.used_by.length < links.used_by_total;
+      var whole = end.ids.join() === end.tile.id && (chainOf(end.tile.id).length === chainOf(record.id).length || !end.tile.summary.parts);
+      var count = (some && !whole ? "at least " : "") + num(end.count) + (end.count === 1 ? " result" : " results");
       setText(path.firstChild || path.appendChild(svg("title")),
         end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + " use " + title);
     });
   }
-  // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Both
-  // ends keep clear of the corners drawPart rounds. Boxes side by side or one above the other, their ends on facing
-  // edges, leave too narrow a gap for an arrow straight across, so then its head slides along its edge away from its
-  // tail (to the arrow's left when the two face square on), and the arrow crosses the gap aslant to land square on
-  // that edge. Boxes that meet only at a corner keep the curve, through the gaps' crossing.
-  function bow(a, b) {
+  // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Its
+  // ends lie where the line between the boxes' middles leaves them, moved clear of the corners drawPart rounds. Boxes
+  // less than 60 px apart with a clear gap between two of their sides get an arrow along that gap instead (gapRun).
+  function bow(a, b, both, others) {
     var p = edgeToward(a, [b.x + b.w / 2, b.y + b.h / 2]), q = edgeToward(b, [a.x + a.w / 2, a.y + a.h / 2]);
-    var dx = q[0] - p[0], dy = q[1] - p[1], length = Math.hypot(dx, dy) || 1, left = [dy / length, -dx / length], m;
-    var tail = alongEdge(a, p, q, left, 0), head = alongEdge(b, q, p, left, 0);
-    var facing = !tail.normal[0] === !head.normal[0];
-    if (length < 60 && facing) head = alongEdge(b, q, p, left, 4 + 0.6 * (60 - length));
-    p = tail.point; q = head.point;
-    if (length < 60 && facing) {
-      // Halfway across the gap, square to the edge the head lands on.
-      var lift = Math.max(2, Math.abs((q[0] - p[0]) * head.normal[0] + (q[1] - p[1]) * head.normal[1]) / 2);
-      m = [q[0] + head.normal[0] * lift, q[1] + head.normal[1] * lift];
+    var dx = q[0] - p[0], dy = q[1] - p[1], length = Math.hypot(dx, dy) || 1, left = [dy / length, -dx / length];
+    var apart = Math.hypot(Math.max(a.x - b.x - b.w, 0, b.x - a.x - a.w), Math.max(a.y - b.y - b.h, 0, b.y - a.y - a.h));
+    var run = apart < 60 ? gapRun(a, b, left, both, others || []) : null, m;
+    if (run) {
+      p = run[0]; m = run[1]; q = run[2];
     } else {
+      p = alongEdge(a, p, left); q = alongEdge(b, q, left);
       var bend = Math.min(90, length * 0.18);
       m = [(p[0] + q[0]) / 2 + dy / length * bend, (p[1] + q[1]) / 2 - dx / length * bend];
     }
     return "M" + cx(p[0]).toFixed(1) + "," + cy(p[1]).toFixed(1) + " Q" + cx(m[0]).toFixed(1) + "," + cy(m[1]).toFixed(1) +
       " " + cx(q[0]).toFixed(1) + "," + cy(q[1]).toFixed(1);
   }
-  // A point on a box's edge, moved along that edge by up to d away from where `other` lies along it, or the way `left`
-  // leans when `other` lies square across, and stopped short of the corners drawPart rounds; with the edge's outward
-  // normal. A point on a corner takes the edge running more the way `left` does, or the upright edge when `left` runs
-  // as much across as down, both to within rounding, so the choice holds while the camera moves.
-  function alongEdge(box, point, other, left, d) {
-    var r = clamp(Math.min(box.w, box.h) * 0.05, 1.5, 10), c = [box.x + box.w / 2, box.y + box.h / 2];
+  // An arrow along the gap between a side of a and the side of b across it, as [tail, bend, head]: its ends lie on
+  // those sides, clear of their rounded corners, up to 4 + 0.6 x (60 - the gap) px apart along it, its head toward
+  // b's middle, or to the arrow's left when the middles line up. It bends halfway across the gap to land square on b.
+  // A lone arrow centres, as far as the sides allow, on where they face each other, or on the gaps' crossing when the
+  // boxes meet only at a corner. A pair linked both ways shares a point there, and each arrow leaves it for its own
+  // side as far as that side has room, so the two never cross; their ends keep 8 px apart where the sides have room.
+  // Where the sides face each other, an end keeps off any stretch of its side that faces, across the gap, a third part
+  // level with the other side, unless that leaves an arrow under 24 px long. With a gap along both axes, as at a
+  // corner, the arrow crosses the wider one it can, the one across x on a tie; null when another part lies in the way
+  // across both. Ties count to within rounding, so the choices hold while the camera moves.
+  function gapRun(a, b, left, both, others) {
+    var best = null, widest = -Infinity;
+    function edge(low, high, r) { return [Math.min(low + r, high - r), Math.max(low + r, high - r)]; }
+    // The offsets from s, times sign, at which a point lies on edge e.
+    function room(e, s, sign) { return sign > 0 ? [e[0] - s, e[1] - s] : [s - e[1], s - e[0]]; }
+    function holds(o, x) { return o.x <= x.x + 0.5 && o.y <= x.y + 0.5 && o.x + o.w >= x.x + x.w - 0.5 && o.y + o.h >= x.y + x.h - 0.5; }
+    for (var k = 0; k < 2; k++) {
+      var j = 1 - k, lo = [a.x, a.y], hi = [a.x + a.w, a.y + a.h], LO = [b.x, b.y], HI = [b.x + b.w, b.y + b.h];
+      var from = hi[k] < LO[k] ? hi[k] : HI[k] < lo[k] ? lo[k] : null, to = hi[k] < LO[k] ? LO[k] : HI[k];
+      var g = from === null ? 0 : Math.abs(to - from);
+      if (from === null || g <= widest + 1e-6) continue;
+      var ea = edge(lo[j], hi[j], corner(a)), eb = edge(LO[j], HI[j], corner(b));
+      var u0 = Math.max(ea[0], eb[0]), u1 = Math.min(ea[1], eb[1]), middle = (LO[j] + HI[j]) - (lo[j] + hi[j]);
+      // Where the sides face each other, the stretches of each that no third part faces across the gap.
+      var clearA = ea.slice(), clearB = eb.slice();
+      if (u0 <= u1) others.forEach(function (o) {
+        if (holds(o, a) || holds(o, b)) return;
+        var o0 = k ? o.y : o.x, o1 = k ? o.y + o.h : o.x + o.w, p0 = j ? o.y : o.x, p1 = j ? o.y + o.h : o.x + o.w;
+        if (p0 < u1 - 1e-6 && p1 > u0 + 1e-6) return;
+        // One level with a's side faces b's, and one level with b's faces a's.
+        [[clearB, from], [clearA, to]].forEach(function (pair) {
+          if (o0 > pair[1] + 0.5 || o1 < pair[1] - 0.5) return;
+          if (p1 <= u0 + 1e-6) pair[0][0] = Math.max(pair[0][0], p1); else pair[0][1] = Math.min(pair[0][1], p0);
+        });
+      });
+      var sign = middle > 1e-6 ? 1 : middle < -1e-6 ? -1 : left[j] < 0 ? -1 : 1, want = 4 + 0.6 * (60 - g);
+      // Ends keep to those stretches, or to the whole sides when that leaves an arrow under 24 px long.
+      for (var pass = 0, found = null; pass < 2 && !(found && found.long); pass++) {
+        var onA = pass ? ea : clearA, onB = pass ? eb : clearB, s = (u0 + u1) / 2, w, v, heads, ends, shortest;
+        if (both) {
+          // The reverse arrow's head lies at -back, on a; each head goes as far as its own side has room.
+          if (u0 <= u1) s = clamp(sign > 0 ? (onA[0] + onB[1]) / 2 : (onB[0] + onA[1]) / 2, u0, u1);
+          var tails = room(onA, s, sign), tailsBack = room(onB, s, -sign), headsBack = room(onA, s, -sign);
+          heads = room(onB, s, sign);
+          w = clamp(0, Math.max(tails[0], tailsBack[0]), Math.min(tails[1], tailsBack[1]));
+          v = Math.min(heads[1], Math.max(heads[0], 8 - w, w + want));
+          var back = Math.min(headsBack[1], Math.max(headsBack[0], 8 - w, w + want));
+          shortest = Math.min(v, back) - w;
+          if (shortest < 1) continue;
+          ends = [w, v, -w, -back];
+        } else {
+          var t = room(onA, s, sign), length = clamp(want, (heads = room(onB, s, sign))[0] - t[1], heads[1] - t[0]);
+          w = clamp(-length / 2, Math.max(t[0], heads[0] - length), Math.min(t[1], heads[1] - length));
+          v = w + length; shortest = length;
+          if (length < 1) continue;
+          ends = [w, v];
+        }
+        ends = ends.map(function (o) { return s + sign * o; });
+        var x0 = [], x1 = [];
+        x0[j] = Math.min.apply(null, ends) + 1e-6; x1[j] = Math.max.apply(null, ends) - 1e-6;
+        x0[k] = Math.min(from, to) + 1e-6; x1[k] = Math.max(from, to) - 1e-6;
+        if (others.some(function (o) {
+          return !holds(o, a) && !holds(o, b) && o.x < x1[0] && o.x + o.w > x0[0] && o.y < x1[1] && o.y + o.h > x0[1];
+        })) continue;
+        var tail = [], head = [], bend = [];
+        tail[j] = s + sign * w; tail[k] = from; head[j] = bend[j] = s + sign * v; head[k] = to;
+        bend[k] = (from + to) / 2;
+        found = {run: [tail, bend, head], long: Math.hypot(g, shortest) >= 24};
+      }
+      if (found) { best = found.run; widest = g; }
+    }
+    return best;
+  }
+
+  // The radius drawPart rounds a box's corners by.
+  function corner(box) { return clamp(Math.min(box.w, box.h) * 0.05, 1.5, 10); }
+  // A point on a box's edge, moved along it clear of the corners drawPart rounds. A point on a corner takes the edge
+  // running more the way `left` does, or the upright edge when `left` runs as much across as down, both to within
+  // rounding, so the choice holds while the camera moves.
+  function alongEdge(box, point, left) {
+    var c = [box.x + box.w / 2, box.y + box.h / 2];
     var across = Math.abs(point[0] - c[0]) / (box.w / 2), down = Math.abs(point[1] - c[1]) / (box.h / 2);
-    var corner = Math.abs(across - down) <= 1e-9, upright = Math.abs(left[1]) - Math.abs(left[0]) > -1e-9;
-    var i = across - down > 1e-9 || (corner && upright) ? 1 : 0;
-    var away = point[i] - other[i];
-    var square = Math.abs(away) <= 0.05 * Math.hypot(point[0] - other[0], point[1] - other[1]);
-    var lo = (i ? box.y : box.x) + r, hi = (i ? box.y + box.h : box.x + box.w) - r;
-    var moved = point.slice(), normal = [0, 0];
-    moved[i] = clamp(point[i] + ((square ? left[i] : away) < 0 ? -d : d), Math.min(lo, hi), Math.max(lo, hi));
-    normal[1 - i] = point[1 - i] < c[1 - i] ? -1 : 1;
-    return {point: moved, normal: normal};
+    var tie = Math.abs(across - down) <= 1e-9, upright = Math.abs(left[1]) - Math.abs(left[0]) > -1e-9;
+    var i = across - down > 1e-9 || (tie && upright) ? 1 : 0;
+    var lo = (i ? box.y : box.x) + corner(box), hi = (i ? box.y + box.h : box.x + box.w) - corner(box), moved = point.slice();
+    moved[i] = clamp(point[i], Math.min(lo, hi), Math.max(lo, hi));
+    return moved;
   }
   function edgeToward(box, point) {
     var c = [box.x + box.w / 2, box.y + box.h / 2], dx = point[0] - c[0], dy = point[1] - c[1];

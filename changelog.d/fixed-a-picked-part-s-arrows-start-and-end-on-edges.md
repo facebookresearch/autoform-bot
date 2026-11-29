@@ -6,6 +6,7 @@
   of a tile the map draws, clear of its rounded corners: a part inside a closed
   tile counts as that tile, arrows to several parts of one closed tile become
   one, and an arrow whose ends fall in the same tile is not drawn. Between
-  neighbours whose edges face each other, an arrow crosses the narrow gap
-  aslant and lands square on the edge. A part followed from the reading pane
-  opens the parts around it, so it shows as a tile of its own (#884, #887).
+  neighbours close together on the screen, an arrow runs along the gap from
+  one's edge to the other's and lands square. A part followed from the reading
+  pane opens the parts around it, so it shows as a tile of its own (#884,
+  #887).
