@@ -2300,9 +2300,10 @@
     if (state.local) return;
     var partNode = target.closest && target.closest("[data-part]");
     if (partNode) {
-      var id = partNode.getAttribute("data-part"), inside = state.focusPart === id;
+      var id = partNode.getAttribute("data-part"), inside = state.focusPart === id || state.focusPart + "#results" === id;
       if (state.picked === id) flyToPart(id).catch(report); else pick(id).catch(report);
-      // A click in the part the view is already in, between its cards, leaves the reader on its page.
+      // A click in the part the view is already in, between its cards or its own results' cards, leaves the reader on
+      // its page.
       if (!inside) tell(id);
       return;
     }
