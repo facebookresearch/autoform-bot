@@ -382,20 +382,14 @@ def remove_lake_state(paths: Iterable[str], manifest: Path) -> int:
     from there, and a commit can track files there past ``.gitignore``, so the
     audit job does this before it runs Lake. *manifest*, the root package's
     ``lake-manifest.json``, names the packages directory; without one, only
-    files under ``.lake`` directories go. A path dependency of the root package
-    there would go with them, so the manifest is refused before anything is
-    deleted. Returns how many it deleted.
+    files under ``.lake`` directories go. If a path dependency of the root
+    package lies there, and a file that would go is in it or on its path, the
+    manifest is refused before anything is deleted. Returns how many it
+    deleted.
     """
 
     packages = _packages_directory(manifest)
-    for directory in _path_dependencies(manifest, own=True):
-        in_packages = packages is not None and (directory == packages or packages in directory.parents)
-        if ".lake" in directory.parts or in_packages:
-            raise AuditInputError(
-                f"Lake manifest's path dependency {directory} is under .lake or packagesDir, "
-                f"which the audit deletes: {manifest}"
-            )
-    removed = 0
+    doomed: list[str] = []
     for name in paths:
         path = PurePosixPath(name)
         # A file tracked at the packages directory or one of its parents is a
@@ -404,8 +398,19 @@ def remove_lake_state(paths: Iterable[str], manifest: Path) -> int:
             path == packages or path in packages.parents or packages in path.parents
         )
         if ".lake" in path.parts or on_packages_path:
-            removed += _unlink(name)
-    return removed
+            doomed.append(name)
+    for directory in _path_dependencies(manifest, own=True):
+        in_packages = packages is not None and (directory == packages or packages in directory.parents)
+        if ".lake" not in directory.parts and not in_packages:
+            continue
+        for name in doomed:
+            path = PurePosixPath(name)
+            if path == directory or path in directory.parents or directory in path.parents:
+                raise AuditInputError(
+                    f"Lake manifest's path dependency {directory} is under .lake or packagesDir, "
+                    f"where the audit would delete {name}: {manifest}"
+                )
+    return sum(_unlink(name) for name in doomed)
 
 
 def _unlink(name: str) -> int:
@@ -439,8 +444,10 @@ def _packages_directory(manifest: Path) -> PurePosixPath | None:
 def _path_dependencies(manifest: Path, *, own: bool = False) -> tuple[PurePosixPath, ...]:
     """The directories inside the repository of the manifest's path dependencies.
 
-    With *own*, only those the root package requires itself: Lake records an
-    inherited one inside the checkout of the package that requires it.
+    With *own*, only those the root package requires itself. Lake marks every
+    other package inherited and records its directory under the package that
+    requires it; under ``.lake`` or the packages directory, that is normally a
+    git dependency's checkout, which Lake clones again.
     """
 
     if not manifest.exists():

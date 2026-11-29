@@ -239,20 +239,40 @@ jobs:
           echo "df0b2b3a439961ffcbb3985214365ffe40f49bc871df04dff268c7d8e21ca8b2  elan.tar.gz" \
             | sha256sum --check --strict
           tar xzf elan.tar.gz
-          ./elan-init -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          ./elan-init -y --default-toolchain none --no-modify-path
 
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # elan would install the toolchain when Lake first runs, trying once; a step
-      # of its own tries a failed download again. It reads only lean-toolchain.
+      # elan takes a toolchain name for a path first, so a directory the commit
+      # tracks under the name in lean-toolchain, holding bin/lean, would be the
+      # toolchain every lake and lean call ran. This step runs outside the
+      # checkout, reads the name from its lean-toolchain, refuses one that is
+      # not a release or channel name, installs it, trying a failed download
+      # again, and puts its bin directory, and not elan's, on PATH: no later
+      # lake or lean goes through elan, even for a release that ships no lake,
+      # and Lake, seeing no elan, cannot restart through it (see the next step).
+      # The release `lean-toolchain` is refused too, since elan replaces it with
+      # a name it fetches.
       - name: Install the project's Lean toolchain
+        working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
+          elan="$HOME/.elan/bin/elan"
+          toolchain=""
+          read -r toolchain < "$GITHUB_WORKSPACE/lean-toolchain" || true
+          toolchain="${toolchain%$'\r'}"
+          release='^([A-Za-z0-9_-]+/[A-Za-z0-9_-]+:)?[A-Za-z0-9][A-Za-z0-9.-]*$'
+          if [[ ! "$toolchain" =~ $release || "${toolchain##*:}" == lean-toolchain ]]; then
+            printf '::error::lean-toolchain must name a Lean release, such as leanprover/lean4:v4.33.1, not %q.\n' \
+              "$toolchain" >&2
+            exit 1
+          fi
           timeout --signal=TERM --kill-after=30s 10m bash -c \
-            'for attempt in 1 2 3; do elan toolchain install "$1" && break; [ "$attempt" = 3 ] && exit 1; sleep 30; done' \
-            _ "$(tr -d '\r\n' < lean-toolchain)"
+            'for attempt in 1 2 3; do "$1" toolchain install "$2" && break; [ "$attempt" = 3 ] && exit 1; sleep 30; done' \
+            _ "$elan" "$toolchain"
+          lean="$(ELAN_TOOLCHAIN="$toolchain" "$elan" which lean)"
+          dirname "$lean" >> "$GITHUB_PATH"
 
       # This runs before Lake does. Lake reads its configuration cache, package
       # overrides, dependency checkouts and builds from .lake directories and
@@ -263,15 +283,24 @@ jobs:
       # dependency inside the repository stay. `lake clean` then deletes every
       # package's build directory, so no .olean committed to one is on the
       # probe's search path. With no manifest, Lake first resolves the
-      # dependencies and runs their update hooks; Mathlib's would fetch its
+      # dependencies and runs their update hooks; Mathlib's would unpack its
       # cache only for `lake clean` to delete it, so it is turned off, and a
-      # later step fetches the cache.
+      # later step fetches the cache. Then, if a direct dependency's
+      # lean-toolchain is newer than the project's, Lake rewrites the project's
+      # and exits with status 4, since here no elan restarts it under the newer
+      # toolchain. Such a project commits the lake-manifest.json and
+      # lean-toolchain that `lake update` writes.
       - name: Remove Lake's state and the root package's sources
         run: |
           set -euo pipefail
           git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json
           git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json
-          MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean
+          status=0
+          MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean || status=$?
+          if [ "$status" = 4 ]; then
+            echo "::error::Lake rewrote lean-toolchain to name a direct dependency's newer toolchain and stopped, since this job runs Lean without elan. Commit the lake-manifest.json and lean-toolchain that lake update writes." >&2
+          fi
+          exit "$status"
 
       # This job reads the root package's name itself rather than trust the
       # compile job's.

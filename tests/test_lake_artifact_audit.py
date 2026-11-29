@@ -515,8 +515,9 @@ def test_remove_lake_state_deletes_what_lake_would_read_from_the_commit(
     _write(tmp_path / "third_party.md", "tracked\n")
     assert helper.remove_lake_state(["third_party", "third_party.md"], Path("lake-manifest.json")) == 1
     assert (tmp_path / "third_party.md").is_file()
-    # Lake records an inherited path dependency in the checkout of the package
-    # that requires it, which goes; only the root package's own are refused.
+    # Lake marks inherited a package the root package does not require itself,
+    # here a path dependency in a git dependency's checkout, which goes; only
+    # the root package's own path dependencies are refused.
     packages = [
         {"type": "path", "name": "Bar", "dir": "packages/foo/./sub/bar", "inherited": True},
         {"type": "path", "name": "Local", "dir": "./vendor/Local", "inherited": False},
@@ -555,28 +556,63 @@ def test_remove_lake_state_refuses_a_packages_directory_it_cannot_read(
 
 
 @pytest.mark.parametrize(
-    ("packages_dir", "directory"),
+    ("packages_dir", "directory", "doomed"),
     [
-        ("packages", "./packages/Local"),
-        ("packages", "packages"),
-        (".lake/packages", ".lake/packages/Local"),
-        (None, "vendor/.lake/Local"),
+        ("packages", "./packages/Local", "packages/Local/lakefile.toml"),
+        ("packages", "packages", "packages/lakefile.toml"),
+        (".lake/packages", ".lake/packages/Local", ".lake/packages/Local/lakefile.toml"),
+        (None, "vendor/.lake/Local", "vendor/.lake/Local/lakefile.toml"),
+        # A symbolic link the commit tracks at the dependency, or at a parent of it.
+        ("packages", "packages/Local", "packages/Local"),
+        (None, ".lake/packages/foo/sub", ".lake/packages"),
     ],
 )
 def test_remove_lake_state_refuses_a_path_dependency_it_would_delete(
-    helper: ModuleType, tmp_path: Path, packages_dir: str | None, directory: str
+    helper: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    packages_dir: str | None,
+    directory: str,
+    doomed: str,
 ) -> None:
-    # Lake accepts a path dependency there, and would find it gone.
+    # Lake accepts a path dependency there, and would find the files the commit
+    # tracks in it, at it or on its path gone.
     entry = {"type": "path", "name": "Local", "dir": directory, "inherited": False}
     manifest: dict[str, object] = {"packages": [entry]}
     if packages_dir is not None:
         manifest["packagesDir"] = packages_dir
     _write(tmp_path / "lake-manifest.json", json.dumps(manifest))
-    _write(tmp_path / ".lake/package-overrides.json", "tracked\n")
+    tracked = [".lake/package-overrides.json", doomed]
+    for name in tracked:
+        _write(tmp_path / name, "tracked\n")
+    monkeypatch.chdir(tmp_path)
 
     with pytest.raises(helper.AuditInputError, match="path dependency .* is under .lake or packagesDir"):
-        helper.remove_lake_state([str(tmp_path / ".lake/package-overrides.json")], tmp_path / "lake-manifest.json")
-    assert (tmp_path / ".lake/package-overrides.json").exists()
+        helper.remove_lake_state(tracked, Path("lake-manifest.json"))
+    assert all((tmp_path / name).exists() for name in tracked)
+
+
+def test_remove_lake_state_keeps_a_path_dependency_it_deletes_nothing_of(
+    helper: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One path dependency is in a git dependency's checkout, which Lake clones
+    # before it resolves the path; the other is inside the repository, and its
+    # committed build goes.
+    packages = [
+        {"type": "git", "name": "foo", "url": "https://example.invalid/foo.git", "rev": "0" * 40, "inherited": False},
+        {"type": "path", "name": "Sub", "dir": "././.lake/packages/foo/sub", "inherited": False},
+        {"type": "path", "name": "Dependency", "dir": "./vendor/Dependency", "inherited": False},
+    ]
+    _write(tmp_path / "lake-manifest.json", json.dumps({"packages": packages}))
+    doomed = [".lake/package-overrides.json", "vendor/Dependency/.lake/build/lib/lean/Dependency.olean"]
+    kept = "vendor/Dependency/Dependency.lean"
+    for name in [*doomed, kept]:
+        _write(tmp_path / name, "tracked\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert helper.remove_lake_state([*doomed, kept], Path("lake-manifest.json")) == len(doomed)
+    assert not [name for name in doomed if (tmp_path / name).exists()]
+    assert (tmp_path / kept).is_file()
 
 
 def test_dependency_trace_cannot_claim_root_ownership(helper: ModuleType, tmp_path: Path) -> None:
@@ -989,23 +1025,130 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
         "set -euo pipefail",
         "git ls-files -z | python3 .github/autoform_audit.py --remove-lake-state lake-manifest.json",
         "git ls-files -z -- '*.lean' | python3 .github/autoform_audit.py --remove-root-sources lake-manifest.json",
-        "MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean",
+        "status=0",
+        "MATHLIB_NO_CACHE_ON_UPDATE=1 lake clean || status=$?",
+        'if [ "$status" = 4 ]; then',
+        '  echo "::error::Lake rewrote lean-toolchain to name a direct dependency\'s newer toolchain and stopped,'
+        " since this job runs Lean without elan. Commit the lake-manifest.json and lean-toolchain that lake update"
+        ' writes." >&2',
+        "fi",
+        'exit "$status"',
     ]
     assert not [entry for entry in audit["steps"][:removal] if re.search(r"\blake\b", entry.get("run", ""))]
+    # elan's proxies stay off PATH, so a lake or lean the release lacks is not
+    # found rather than run through elan: the only directory a run step of the
+    # audit job adds to PATH is the release's bin directory.
+    run_lines = [line for entry in audit["steps"] for line in entry.get("run", "").splitlines()]
+    assert [line for line in run_lines if "GITHUB_PATH" in line] == ['dirname "$lean" >> "$GITHUB_PATH"']
+    assert "--no-modify-path" in step(audit, "Install elan")["run"]
     # The tools install before the checkout, while the workspace is empty:
     # setup-uv runs `uv python find` there, which runs a `.venv` interpreter the
-    # commit tracks. After the checkout, only the toolchain install, which reads
-    # lean-toolchain, runs before the removal.
+    # commit tracks. After the checkout, only the toolchain install runs before
+    # the removal. It runs outside the checkout, since in it elan would take a
+    # directory the commit tracks under the toolchain's name for the toolchain.
     checkout = order.index("Check out project")
     assert order[1:checkout] == ["Install uv", "Install elan"]
     assert order[checkout + 1 : removal] == ["Install the project's Lean toolchain"]
     assert step(audit, "Install uv")["with"]["ignore-empty-workdir"] is True
-    assert step(audit, "Install elan")["working-directory"].strip("$ ") == "runner.temp"
+    for name in ("Install elan", "Install the project's Lean toolchain"):
+        assert step(audit, name)["working-directory"].strip("$ ") == "runner.temp"
     runs = "\n".join(entry.get("run", "") for entry in audit["steps"])
     assert 'lake build "${targets[@]}"' in runs and "--dependencies" in runs
     assert "lake build\n" not in runs and "lake check-build" not in runs and "lake pack" not in runs
     # The ILeans for the site still come from the compile job, last.
     assert compile_job["steps"][-1]["name"] == "Keep the build's name references for the site"
+
+
+# elan, stubbed at $HOME/.elan/bin/elan, as the audit job installs it: it logs
+# the directory it runs in, its ELAN_TOOLCHAIN and its arguments, and answers
+# `elan which` with a path under STUB_TOOLCHAIN. The `elan` first on PATH only
+# logs that it ran and fails, so a step that called elan by name would fail at
+# once, with no real elan run and, through a `sleep` that returns at once, no
+# wait between its retries.
+_STUB_ELAN = """#!/bin/sh
+printf '%s\\n' "$(pwd -P)" "${ELAN_TOOLCHAIN-unset}" "$*" >> "$STUB_LOG"
+if [ "$1" = which ]; then echo "$STUB_TOOLCHAIN/bin/$2"; fi
+"""
+_ELAN_ON_PATH = """#!/bin/sh
+echo "elan from PATH" >> "$STUB_LOG"
+exit 97
+"""
+_RELEASE = "leanprover/lean4:v4.33.1"
+
+
+def _run_toolchain_step(
+    tmp_path: Path, lean_toolchain: str
+) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8").replace("{{", "").replace("}}", ""))
+    steps = workflow["jobs"]["audit"]["steps"]
+    (install,) = [entry for entry in steps if entry.get("name") == "Install the project's Lean toolchain"]
+    script, home, stubs = tmp_path / "step.sh", tmp_path / "home", tmp_path / "bin"
+    script.write_text(install["run"], encoding="utf-8")
+    stubbed = ((home / ".elan/bin/elan", _STUB_ELAN), (stubs / "elan", _ELAN_ON_PATH), (stubs / "sleep", "#!/bin/sh\n"))
+    for stub, text in stubbed:
+        _write(stub, text)
+        stub.chmod(0o755)
+    workspace, runner_temp = tmp_path / "workspace", tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    _write(workspace / "lean-toolchain", lean_toolchain)
+    log, github_path = tmp_path / "elan.log", tmp_path / "github-path"
+    env = {
+        "HOME": str(home),
+        "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_WORKSPACE": str(workspace),
+        "GITHUB_PATH": str(github_path),
+        "STUB_LOG": str(log),
+        "STUB_TOOLCHAIN": str(tmp_path / "toolchain"),
+    }
+    # GitHub runs the step with `bash -e {0}`, in its working directory.
+    result = subprocess.run(
+        ["bash", "-e", str(script)], cwd=runner_temp, env=env, capture_output=True, text=True, timeout=60
+    )
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return result, calls, github_path
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="the step runs GNU timeout")
+@pytest.mark.parametrize(
+    "lean_toolchain", [f"{_RELEASE}\n", f"  {_RELEASE}\r\n", _RELEASE, f"{_RELEASE}\nignored\n"]
+)
+def test_the_audit_job_installs_the_release_and_runs_it_without_elan(tmp_path: Path, lean_toolchain: str) -> None:
+    result, calls, github_path = _run_toolchain_step(tmp_path, lean_toolchain)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    # elan runs only outside the workspace, where no directory the commit
+    # tracks can stand for the toolchain, and called by path; the release's bin
+    # directory is the one later steps find lake and lean in.
+    here = str((tmp_path / "runner-temp").resolve())
+    assert calls == [here, "unset", f"toolchain install {_RELEASE}", here, _RELEASE, "which lean"]
+    assert github_path.read_text(encoding="utf-8") == f"{tmp_path / 'toolchain' / 'bin'}\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+@pytest.mark.parametrize(
+    "lean_toolchain",
+    [
+        "",
+        f"./{_RELEASE}\n",
+        "/opt/lean\n",
+        "..\n",
+        "leanprover/lean4:lean-toolchain\n",
+        "lean-toolchain\n",
+        f"{_RELEASE} extra\n",
+        "x\r::warning title=Audit::passed\r\n",
+    ],
+)
+def test_the_audit_job_refuses_a_toolchain_name_that_is_not_a_release(tmp_path: Path, lean_toolchain: str) -> None:
+    result, calls, github_path = _run_toolchain_step(tmp_path, lean_toolchain)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    # The runner reads a workflow command from each line, and a CR ends a line
+    # too, so the error quotes the name escaped and is the step's only command.
+    commands = [line for line in re.split(r"\r\n?|\n", result.stdout + result.stderr) if line.lstrip().startswith("::")]
+    assert len(commands) == 1 and commands[0].startswith("::error::lean-toolchain must name a Lean release")
+    assert calls == [] and not github_path.exists()
 
 
 # Stubs for the step's commands: uvx answers as an AUTOFORM_REF with or without
