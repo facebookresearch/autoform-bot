@@ -868,7 +868,7 @@ def test_the_verify_workflow_checks_the_dag_with_the_pinned_autoform(tmp_path: P
         (roadmap / "a.md").write_text("# A\n\nFirst.\n\n## Depends on\n\n- [B](b.md)\n", encoding="utf-8")
         (roadmap / "b.md").write_text("# B\n\nSecond.\n\n## Depends on\n\n- [A](a.md)\n", encoding="utf-8")
     workflow = yaml.safe_load((project / ".github/workflows/autoform-verify.yml").read_text(encoding="utf-8"))
-    (run,) = [step["run"] for step in workflow["jobs"]["build"]["steps"] if step.get("name") == "Validate the theorem DAG"]
+    (run,) = [step["run"] for step in workflow["jobs"]["compile"]["steps"] if step.get("name") == "Validate the theorem DAG"]
     script, stubs = tmp_path / "step.sh", tmp_path / "bin"
     script.write_text(run, encoding="utf-8")
     stubs.mkdir()

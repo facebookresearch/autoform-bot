@@ -44,6 +44,9 @@ concurrency:
 
 jobs:
   build:
+    # A check name of its own: a ruleset that requires `build` means the verify
+    # workflow's audit job.
+    name: build site
     # A verify run deploys only when it is this project's own verify workflow,
     # by its file rather than its name, and it passed on a push to main here.
     if: >-

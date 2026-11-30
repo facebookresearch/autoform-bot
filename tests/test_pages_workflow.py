@@ -372,11 +372,12 @@ def _verify() -> dict:
 
 
 def test_verify_keeps_the_builds_ileans_for_the_site_after_a_push(pages: dict) -> None:
-    """Last, so only a run that passed keeps them, a push to main uploads the root package's .ilean files, which
-    say what each name in the Lean sources means, for Pages to fetch by the same name. Hidden files are kept,
-    since they sit under .lake, and the step can never fail verify."""
+    """A push to main uploads the root package's .ilean files, which say what each name in the Lean sources
+    means, for Pages to fetch by the same name. The step is the compile job's last, so a push keeps them once
+    compile passed, and Pages fetches them only from a run that passed as a whole. Hidden files are kept, since
+    they sit under .lake, and the step can never fail verify."""
 
-    keep = _verify()["jobs"]["build"]["steps"][-1]
+    keep = _verify()["jobs"]["compile"]["steps"][-1]
     fetch = next(step for step in pages["jobs"]["build"]["steps"] if step["name"] == "Fetch the build's name references")
 
     assert keep["name"] == "Keep the build's name references for the site"
@@ -387,6 +388,21 @@ def test_verify_keeps_the_builds_ileans_for_the_site_after_a_push(pages: dict) -
         "path": ".lake/build/lib/lean/**/*.ilean",
         "include-hidden-files": True,
     }
+
+
+def test_only_the_verify_audit_reports_as_build(pages: dict) -> None:
+    """A ruleset that requires `build` means the verify audit, whose check appears only once the compile job
+    ends; until then another job reporting as `build` would meet the requirement alone."""
+
+    reported = [
+        (workflow, job_id)
+        for workflow, jobs in (("verify", _verify()["jobs"]), ("pages", pages["jobs"]))
+        for job_id, job in jobs.items()
+        if job.get("name", job_id) == "build"
+    ]
+
+    assert reported == [("verify", "audit")]
+    assert pages["jobs"]["build"]["name"] == "build site"
 
 
 def test_a_deploy_fetches_the_ileans_of_the_verify_run_it_renders(pages: dict) -> None:
