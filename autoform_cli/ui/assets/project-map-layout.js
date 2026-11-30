@@ -798,9 +798,11 @@
   // The camera for opening a part: its content fitted to the stage, or up to twice as close when
   // most of its children would be too small to label there. Closer in, the view starts at the
   // content's top-left, where reading starts, leaving TITLE_ROOM pixels above it for the page to
-  // pin the part's title, since the band itself has scrolled off.
+  // pin the part's title, since the band itself has scrolled off. Given the cards of the part's own
+  // results, it comes no closer than keeps one of them whole on the stage, wherever their box falls
+  // in the order.
   var TITLE_ROOM = 44;
-  function focusCamera(box, children, stage) {
+  function focusCamera(box, children, stage, cards) {
     var content = contentOf(box), fit = fitCamera(content, stage), needs = [];
     for (var id in children) {
       var child = children[id];
@@ -808,6 +810,13 @@
     }
     needs.sort(function (a, b) { return a - b; });
     var z = Math.min(needs.length ? needs[Math.floor(needs.length / 2)] : 0, 2 * fit.z);
+    if (cards && cards.length) {
+      z = Math.min(z, cards.reduce(function (most, card) {
+        var across = (stage.w - PAD) / (card.x + card.w - content.x);
+        var down = (stage.h - TITLE_ROOM) / (card.y + card.h - content.y);
+        return Math.max(most, Math.min(across, down));
+      }, 0));
+    }
     if (z <= fit.z) return fit;
     return {x: content.x - PAD / z, y: content.y - TITLE_ROOM / z, z: z};
   }

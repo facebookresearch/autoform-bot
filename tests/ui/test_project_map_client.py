@@ -1222,6 +1222,23 @@ def test_a_folders_own_results_opened_on_a_narrow_stage_keep_no_outline_across_i
     """, _own_statements(tmp_path / "own"), hash="#part=logic%2Fpl", before=_RESIZE)
 
 
+def test_a_folder_opens_with_a_card_of_its_own_results_whole_on_the_stage(tmp_path: Path) -> None:
+    """With nine more sections, Propositional logic's own results use all but Horn formulas, so their box comes late in
+    the folder's order. On a small stage the camera that opens the folder comes closer than its fit and holds its
+    top-left corner; it comes no closer than keeps one of their cards whole on the stage."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(40);
+      const whole = ['logic/pl/fages', 'logic/pl/compact'].filter(id => {
+        const node = $('.pm-result[data-result="' + id + '"]');
+        if (!node) return false;
+        const [x, y, w, h] = ['x', 'y', 'width', 'height'].map(name => +node.querySelector('rect').getAttribute(name));
+        return x >= 0 && y >= 0 && x + w <= 600 && y + h <= 400;
+      });
+      assert(whole.length >= 1, 'no card of the own results is whole on the stage');
+    """, _own_statements(tmp_path / "own", crowd=9), hash="#part=logic%2Fpl",
+          before="window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 400);")
+
+
 def test_a_folders_own_results_name_the_same_parts_however_the_map_was_reached(tmp_path: Path) -> None:
     """Fages's theorem uses a result in each of ten sections of Sets. Their pane lists the same parts, each at the depth
     of the folder's sections, whether the map was reached by an address, which loads search first, or by clicks, which

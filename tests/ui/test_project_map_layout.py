@@ -406,4 +406,18 @@ def test_labels_appear_only_where_they_fit() -> None:
     assert(full(L.placeLabels(many, focus, DESKTOP)) > full(L.placeLabels(many, fit, DESKTOP)));
     // A part whose children are readable at its fit opens fitted.
     assert.deepEqual(L.focusCamera(packed.boxes.r0, kids, DESKTOP), L.fitCamera(L.contentOf(packed.boxes.r0), DESKTOP));
+    // Given the cards of the part's own results, it comes no closer than keeps one of them whole on the stage. A card
+    // whole at the closer camera leaves it as it was; otherwise it comes as close as the nearest card allows, or opens
+    // fitted.
+    const content = L.contentOf(packed.boxes.r1), pad = (content.x - focus.x) * focus.z;
+    const whole = (card, camera) => card.x >= camera.x - EPS && card.y >= camera.y - EPS &&
+      (card.x + card.w - camera.x) * camera.z <= DESKTOP.w + EPS && (card.y + card.h - camera.y) * camera.z <= DESKTOP.h + EPS;
+    const card = (right, y) => ({x: right - 20, y, w: 20, h: 10});
+    const topLeft = card(content.x + 20, content.y), bottomRight = card(content.x + content.w, content.y + content.h - 10);
+    const between = (fit.z + focus.z) / 2, midway = card(content.x + (DESKTOP.w - pad) / between, content.y);
+    assert(focus.z > fit.z + EPS && whole(topLeft, focus) && !whole(bottomRight, focus) && !whole(midway, focus));
+    assert.deepEqual(L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight, topLeft]), focus);
+    const capped = L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight, midway]);
+    assert(Math.abs(capped.z - between) < EPS && whole(midway, capped), JSON.stringify(capped));
+    assert.deepEqual(L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight]), fit);
     """)

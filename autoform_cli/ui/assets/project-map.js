@@ -503,11 +503,13 @@
     flight.frame = requestAnimationFrame(step);
   }
   // Opening a part fits its content, not its whole box, or comes closer when most of its children would be too small
-  // to label (the layout module decides); the layout module's camera holds the stage's top-left corner.
+  // to label (the layout module decides); the layout module's camera holds the stage's top-left corner, and keeps a
+  // card of the part's own results whole on the stage.
   function contentCamera(record) {
-    var children = {};
+    var children = {}, cards = [];
     record.kids.forEach(function (id) { var child = part(id); if (child && child.box) children[id] = child.box; });
-    var corner = L.focusCamera(record.box, children, size);
+    if (record.view) record.results.forEach(function (id) { if (record.view.cards[id]) cards.push(record.view.cards[id]); });
+    var corner = L.focusCamera(record.box, children, size, cards);
     return {x: corner.x + size.w / 2 / corner.z, y: corner.y + size.h / 2 / corner.z, k: corner.z};
   }
   function flyToContent(record, done) { flyTo(contentCamera(record), done); framed = record.id; }
