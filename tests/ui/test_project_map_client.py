@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import shutil
 
 import pytest
@@ -520,11 +521,11 @@ def test_a_project_that_tracks_no_lean_shows_no_progress(tmp_path: Path, tracks_
       assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
       assert.deepStrictEqual($$('.pm-chip', $('.pm-reader')).map(chip => chip.textContent), tracked ? ['fully proved'] : []);
       // The header bands draw bars, and a card's line names an unfinished status; or no bars, and the line names only
-      // the result's kind.
+      // the result's kind, before its links outside its part.
       assert.strictEqual($$('.pm-seg').length > 0, tracked);
       const lines = $$('.pm-card-meta').map(node => node.textContent);
       assert(lines.length, 'a card line is drawn');
-      assert(tracked ? lines.some(line => /ready to prove|planned/.test(line)) : lines.every(line => /^(Theorem|Lemma)( · |$)/.test(line)),
+      assert(tracked ? lines.some(line => /ready to prove|planned/.test(line)) : lines.every(line => /^(Theorem|Lemma)( · |$)|^use[ds] /.test(line)),
         lines.join('; '));
       // A finished card's fill says so, and its line names no status.
       const finished = $$('.pm-card-meta').find(node => node.dataset.key === 'cm:Algebra/groups/lagrange');
@@ -1040,6 +1041,344 @@ def test_a_section_followed_from_the_reading_pane_opens_the_group_around_it(tmp_
         assert(off(box('c1/s1'), point) <= 0.1, a.key + ' ends ' + off(box('c1/s1'), point) + ' off the edge of Section 1.1');
       }
     """, _hidden_sections(tmp_path / "hidden", 55), hash="#part=c1%2F~1", before=_MOTION if motion else "")
+
+
+def _own_statements(path: Path, *, crowd: int = 0, wide: int = 0, nested: bool = False) -> Path:
+    """Propositional logic holds Fages's theorem and Compactness straight in it, beside its sections Logic programs and
+    Horn formulas. Fages's theorem uses two results in Logic programs, one only in its proof, and one in Sets, another
+    region; a Horn formula and a first-order result use Compactness. First-order logic holds results only. ``crowd``
+    more sections each use Logic programs once and are used by Fages's theorem, and with any of them Compactness uses
+    Logic programs too. Fages's theorem uses a result in each of ``wide`` sections of Sets. ``nested`` puts Basics
+    straight in Logic, where it uses Fages's theorem."""
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "logic", "kind": "scope", "title": "Logic", "parent": "roadmap", "result": False},
+        {"id": "logic/pl", "kind": "scope", "title": "Propositional logic", "parent": "logic", "result": False},
+        {"id": "logic/pl/programs", "kind": "scope", "title": "Logic programs", "parent": "logic/pl", "result": False},
+        {"id": "logic/pl/horn", "kind": "scope", "title": "Horn formulas", "parent": "logic/pl", "result": False},
+        {"id": "logic/fol", "kind": "scope", "title": "First-order logic", "parent": "logic", "result": False},
+        {"id": "sets", "kind": "scope", "title": "Sets", "parent": "roadmap", "result": False},
+    ]
+    records += [{"id": f"logic/pl/c{k}", "kind": "scope", "title": f"Clauses {k}", "parent": "logic/pl", "result": False}
+                for k in range(crowd)]
+    records += [{"id": f"sets/t{k}", "kind": "scope", "title": f"Set theory {k}", "parent": "sets", "result": False}
+                for k in range(wide)]
+    results = [("logic/pl/fages", "Fages's theorem", "fully_proved"), ("logic/pl/compact", "Compactness", "fully_proved")]
+    results += [(f"logic/pl/programs/p{k}", f"Program {k}", "planned") for k in range(3)]
+    results += [(f"logic/pl/horn/h{k}", f"Horn formula {k}", "planned") for k in range(2)]
+    results += [(f"logic/fol/f{k}", f"First-order {k}", "planned") for k in range(2)]
+    results += [(f"sets/s{k}", f"Set {k}", "planned") for k in range(2)]
+    results += [(f"logic/pl/c{k}/r", f"Clause {k}", "planned") for k in range(crowd)]
+    results += [(f"sets/t{k}/x", f"Set theory result {k}", "planned") for k in range(wide)]
+    results += [("logic/basics", "Basics", "planned")] if nested else []
+    records += [{"id": node, "kind": "node", "title": title, "parent": node.rsplit("/", 1)[0], "result": True, "status": status}
+                for node, title, status in results]
+    relations = [("logic/pl/fages", "logic/pl/programs/p0", 1, 0), ("logic/pl/fages", "logic/pl/programs/p1", 0, 1),
+                 ("logic/pl/fages", "sets/s0", 1, 0), ("logic/pl/horn/h0", "logic/pl/compact", 1, 0),
+                 ("logic/fol/f0", "logic/pl/compact", 1, 0)]
+    relations += [(f"logic/pl/c{k}/r", "logic/pl/programs/p2", 1, 0) for k in range(crowd)]
+    relations += [("logic/pl/fages", f"logic/pl/c{k}/r", 0, 1) for k in range(crowd)]
+    relations += [("logic/pl/compact", "logic/pl/programs/p0", 1, 0)] if crowd else []
+    relations += [("logic/pl/fages", f"sets/t{k}/x", 1, 0) for k in range(wide)]
+    relations += [("logic/basics", "logic/pl/fages", 1, 0)] if nested else []
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    return path
+
+
+def test_a_folders_own_results_are_picked_as_a_part_with_arrows_to_its_sections(tmp_path: Path) -> None:
+    """#884: the server files no link between a folder's own results and its sections. A click beside their cards picks
+    them as a part: the pane lists, and arrows join, what they build on and what uses them, inside the folder and out,
+    and each section lists them in turn. A second click opens them, and the address it leaves opens them again."""
+    own = _own_statements(tmp_path / "own")
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const names = role => $$('button', $('.pm-reader').querySelector('.pm-' + role))
+        .map(button => button.querySelector('.pm-link-name').querySelector('span').textContent);
+      const keys = list => list.map(a => a.key).sort();
+      const marked = (id, name) => tile(id).getAttribute('class').split(' ').includes(name);
+      assert.deepStrictEqual($$('.pm-own').map(node => node.getAttribute('data-part')), ['logic/pl#results']);
+      await tap('logic/pl#results');
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Propositional logic itself');
+      assert(marked('logic/pl#results', 'pm-picked') && marked('logic/pl/programs', 'pm-uses') && marked('logic/pl/horn', 'pm-used-by'));
+      assert.deepStrictEqual(names('uses'), ['Logic programs', 'Sets']);
+      assert.deepStrictEqual(names('used-by'), ['Horn formulas', 'First-order logic']);
+      let drawn = arrows('logic/pl#results');
+      assert.deepStrictEqual(keys(drawn), ['link:used-by:logic/fol', 'link:used-by:logic/pl/horn', 'link:uses:logic/pl/programs', 'link:uses:sets']);
+      assert.strictEqual(drawn.find(a => a.key === 'link:uses:logic/pl/programs').title, 'Propositional logic itself uses 2 results in Logic programs');
+      onEdges(drawn.filter(a => a.key.includes('logic/pl/')));
+      // Logic programs lists them as using it, with an arrow back.
+      await tap('logic/pl/programs');
+      assert.deepStrictEqual(names('used-by'), ['Propositional logic itself']);
+      assert(marked('logic/pl#results', 'pm-used-by'));
+      drawn = arrows('logic/pl/programs');
+      assert.deepStrictEqual(keys(drawn), ['link:used-by:logic/pl#results']);
+      onEdges(drawn);
+      // It counts their results that use it, once each; its row lights their box.
+      assert.deepStrictEqual($$('button', $('.pm-reader').querySelector('.pm-used-by')).map(button => button.title),
+        ['1 result in Propositional logic itself uses it']);
+      const row = $('.pm-reader').querySelector('.pm-used-by').querySelector('button');
+      emit(row, 'mouseenter'); await wait(10);
+      assert(marked('logic/pl#results', 'pm-link-hover'), 'their box lights with its row');
+      emit(row, 'mouseleave'); await wait(10);
+      // Horn formulas lists them as what it builds on.
+      await tap('logic/pl/horn');
+      assert.deepStrictEqual(names('uses'), ['Propositional logic itself']);
+      assert.deepStrictEqual($$('button', $('.pm-reader').querySelector('.pm-uses')).map(button => button.title),
+        ['Uses 1 result in Propositional logic itself']);
+      assert.deepStrictEqual(keys(arrows('logic/pl/horn')), ['link:uses:logic/pl#results']);
+      // Picked again, a second click opens them, and the address names them.
+      await tap('logic/pl#results'); await tap('logic/pl#results');
+      assert(marked('logic/pl#results', 'pm-focus'), 'opened, their box is the focus');
+      assert.strictEqual(location.hash, '#part=' + encodeURIComponent('logic/pl#results'));
+      assert.deepStrictEqual($$('li', $('.pm-trail')).map(li => li.textContent), ['Library', 'Logic', 'Propositional logic', 'Propositional logic itself']);
+    """, own, hash="#part=logic%2Fpl")
+    _walk(tmp_path, r"""
+      await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Propositional logic itself');
+      assert(!$('.pm-hint').classList.contains('pm-hint-strong'), $('.pm-hint').textContent);
+      // Fages's card counts the links it makes outside the folder's own results, as cards count those into them.
+      assert.strictEqual($('[data-key="cm:logic/pl/fages"]').textContent, 'uses 3 elsewhere');
+      assert.strictEqual($('[data-key="cm:logic/pl/compact"]').textContent, 'used 2× elsewhere');
+      // Their pane ends with their most-used results, as a part's does.
+      const most = $('.pm-reader').querySelector('details.pm-more');
+      assert.strictEqual(most.querySelector('summary').textContent, 'Most-used results (1)');
+      assert.deepStrictEqual($$('li', most).map(li => [li.querySelector('span').textContent, li.querySelector('small').textContent]),
+        [['Compactness', 'used 2 times']]);
+    """, own, hash="#part=logic%2Fpl%23results")
+    # A folder that holds results only keeps them as its whole content, with no part of their own.
+    _walk(tmp_path, r"""
+      await wait(40);
+      const drawn = id => $$('.pm-part').find(node => node.getAttribute('data-part') === id);
+      assert(drawn('logic/fol').getAttribute('class').includes('pm-open'));
+      assert.strictEqual($$('.pm-card').filter(card => card.getAttribute('data-result').startsWith('logic/fol/')).length, 2);
+      assert(!drawn('logic/fol#results'), 'its results are no part of their own');
+    """, own, hash="#part=logic%2Ffol")
+
+
+_RESIZE = "window.ResizeObserver = class { constructor(run) { window.resizeNow = run; } observe() {} };"
+
+
+def test_a_section_lists_a_folders_own_results_by_count_within_the_eight_the_server_names(tmp_path: Path) -> None:
+    """Nine sections use Logic programs once each, so the server names eight. Two of Propositional logic's own results
+    use it, so they come first, the last of the eight goes and the count takes them in; their own pane counts the
+    results they use there once each, and lists eight of the eleven parts they build on. A card's status line shows each
+    of its parts whole or not at all."""
+    crowd = _own_statements(tmp_path / "crowd", crowd=9)
+    _walk(tmp_path, r"""
+      await wait(40);
+      const section = $('.pm-reader').querySelector('.pm-used-by');
+      assert.strictEqual(section.querySelector('h3').textContent, 'Used by · 10 parts');
+      assert.deepStrictEqual($$('.pm-link-name', section).map(name => name.querySelector('span').textContent),
+        ['Propositional logic itself'].concat([0, 1, 2, 3, 4, 5, 6].map(k => 'Clauses ' + k)));
+      assert.strictEqual(section.querySelector('p.pm-empty').textContent, 'The 8 with the most links are listed.');
+      emit($$('button', section)[0], 'click'); await wait(80);
+      const uses = $('.pm-reader').querySelector('.pm-uses');
+      assert.strictEqual(uses.querySelector('button').title, 'Uses 2 results in Logic programs');
+      assert.strictEqual(uses.querySelector('h3').textContent, 'Builds on · 11 parts');
+      assert.strictEqual($$('button', uses).length, 8);
+    """, crowd, hash="#part=logic%2Fpl%2Fprograms")
+    _walk(tmp_path, r"""
+      await wait(40);
+      // Compactness is used twice outside its box and uses one result there: both, or the first alone, whole.
+      const meta = $('[data-key="cm:logic/pl/compact"]').textContent;
+      assert(['used 2× elsewhere', 'used 2× elsewhere · uses 1 elsewhere'].includes(meta), meta);
+    """, crowd, hash="#part=logic%2Fpl%23results")
+
+
+def test_a_folders_own_results_followed_from_a_section_stay_one_row_after_a_repack(tmp_path: Path) -> None:
+    """Followed from Logic programs' pane, Propositional logic's own results are picked in place. After the stage turns
+    and the world is packed again, Logic programs still lists them once, and Back picks them again."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      await tap('logic/pl/programs');
+      const row = (role, name) => $$('button', $('.pm-reader').querySelector('.pm-' + role))
+        .find(button => button.querySelector('span').textContent === name);
+      const picked = () => tile('logic/pl#results').getAttribute('class').split(' ').includes('pm-picked');
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 900);
+      window.resizeNow(); await wait(20);
+      emit(row('used-by', 'Propositional logic itself'), 'click'); await wait(80);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Propositional logic itself');
+      assert(picked(), 'picked in place');
+      emit(row('uses', 'Logic programs'), 'click'); await wait(80);
+      assert.deepStrictEqual($$('button', $('.pm-reader').querySelector('.pm-used-by')).map(button => button.title),
+        ['1 result in Propositional logic itself uses it']);
+      history.back(); await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Propositional logic itself');
+      assert(picked(), 'Back picks them again');
+    """, _own_statements(tmp_path / "own"), hash="#part=logic%2Fpl", before=_RESIZE)
+
+
+def test_a_folders_own_results_opened_on_a_narrow_stage_keep_no_outline_across_it(tmp_path: Path) -> None:
+    """Opened on a narrow stage, a folder's own results are wider than it: their box is marked so, which takes away
+    the outline it would draw across the stage, as on a part."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 390, 700);
+      window.resizeNow(); await wait(20);
+      await tap('logic/pl#results'); await tap('logic/pl#results');
+      const b = box('logic/pl#results'), classes = tile('logic/pl#results').getAttribute('class').split(' ');
+      assert(b.x <= 0 && b.x + b.w >= 390, 'their box spans the stage: ' + JSON.stringify(b));
+      assert(classes.includes('pm-focus') && classes.includes('pm-stage-wide'), classes.join(' '));
+    """, _own_statements(tmp_path / "own"), hash="#part=logic%2Fpl", before=_RESIZE)
+
+
+def test_a_folder_opens_with_a_card_of_its_own_results_whole_on_the_stage(tmp_path: Path) -> None:
+    """With nine more sections, Propositional logic's own results use all but Horn formulas, so their box comes late in
+    the folder's order. On a small stage the camera that opens the folder comes closer than its fit and holds its
+    top-left corner; it comes no closer than keeps one of their cards whole on the stage."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(40);
+      const whole = ['logic/pl/fages', 'logic/pl/compact'].filter(id => {
+        const node = $('.pm-result[data-result="' + id + '"]');
+        if (!node) return false;
+        const [x, y, w, h] = ['x', 'y', 'width', 'height'].map(name => +node.querySelector('rect').getAttribute(name));
+        return x >= 0 && y >= 0 && x + w <= 600 && y + h <= 400;
+      });
+      assert(whole.length >= 1, 'no card of the own results is whole on the stage');
+    """, _own_statements(tmp_path / "own", crowd=9), hash="#part=logic%2Fpl",
+          before="window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 400);")
+
+
+def test_a_folders_own_results_name_the_same_parts_however_the_map_was_reached(tmp_path: Path) -> None:
+    """Fages's theorem uses a result in each of ten sections of Sets. Their pane lists the same parts, each at the depth
+    of the folder's sections, whether the map was reached by an address, which loads search first, or by clicks, which
+    do not: the titles the map has not loaded come with search."""
+    wide = _own_statements(tmp_path / "wide", wide=10)
+    expected = ["Logic programs", "Sets"] + [f"Set theory {k}" for k in range(6)]
+    pane = _PICKED_ARROWS + r"""
+      await wait(40);
+      %s
+      await wait(80);
+      const uses = $('.pm-reader').querySelector('.pm-uses');
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Propositional logic itself');
+      assert.strictEqual(uses.querySelector('h3').textContent, 'Builds on · 12 parts');
+      assert.deepStrictEqual($$('.pm-link-name', uses).map(name => name.querySelector('span').textContent), %s);
+    """
+    _walk(tmp_path, pane % ("await tap('logic/pl#results');", json.dumps(expected)), wide, hash="#part=logic%2Fpl")
+    clicks = "await tap('logic/pl'); await tap('logic/pl'); await tap('logic/pl#results');"
+    _walk(tmp_path, pane % (clicks, json.dumps(expected)), wide, hash="#part=logic")
+
+
+def test_a_folders_own_results_link_with_the_own_results_of_the_folder_around_it(tmp_path: Path) -> None:
+    """Basics, straight in Logic, uses Fages's theorem, straight in Propositional logic. Propositional logic's own results
+    list Logic's own results as using them, with an arrow from their box, and those list the section that holds Fages's
+    theorem, at their own depth."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const names = role => $$('button', $('.pm-reader').querySelector('.pm-' + role))
+        .map(button => button.querySelector('.pm-link-name').querySelector('span').textContent);
+      await tap('logic/pl#results');
+      assert.deepStrictEqual(names('used-by'), ['Horn formulas', 'Logic itself', 'First-order logic']);
+      assert(arrows('logic/pl#results').some(a => a.key === 'link:used-by:logic#results'), 'an arrow from Logic itself');
+      const row = $$('button', $('.pm-reader').querySelector('.pm-used-by'))
+        .find(button => button.textContent.startsWith('Logic itself'));
+      emit(row, 'click'); await wait(80);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Logic itself');
+      assert.deepStrictEqual(names('uses'), ['Propositional logic']);
+    """, _own_statements(tmp_path / "nested", nested=True), hash="#part=logic%2Fpl")
+
+
+def test_picking_a_folder_whose_own_results_link_far_reads_no_search_file(tmp_path: Path) -> None:
+    """Fages's theorem uses a result in each of twelve sections of Sets, so Propositional logic's own results name parts
+    the map has no title for until search loads. Opening Logic and picking Propositional logic reads no search file:
+    the own results get their titles only when their pane shows."""
+    wide = _own_statements(tmp_path / "wide", wide=12)
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(40);
+      await tap('logic/pl');
+      await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Propositional logic');
+      assert(net.log.filter(name => name.startsWith('parts/')).length >= 2, 'part files: ' + net.log.join(' '));
+      assert(!net.log.includes('search.json'), 'search.json was read: ' + net.log.join(' '));
+    """, wide, hash="#part=logic")
+
+
+def _kinds(path: Path) -> Path:
+    """Notes holds twenty results straight in it, beside its sections Users and Used, in a project that tracks no Lean,
+    so a card's status line starts with the result's kind. Their kinds are 1, 3, ..., 39 letters long. The twelve
+    results in Users use each of them, and each uses the three in Used."""
+    kinds = range(1, 40, 2)
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "notes", "kind": "scope", "title": "Notes", "parent": "roadmap", "result": False},
+        {"id": "notes/users", "kind": "scope", "title": "Users", "parent": "notes", "result": False},
+        {"id": "notes/used", "kind": "scope", "title": "Used", "parent": "notes", "result": False},
+    ]
+    records += [{"id": f"notes/k{n}", "kind": "node", "title": f"Note {n}", "parent": "notes", "result": True,
+                 "status": "planned", "caption": "k" * n} for n in kinds]
+    records += [{"id": f"notes/users/u{k}", "kind": "node", "title": f"User {k}", "parent": "notes/users", "result": True,
+                 "status": "planned", "caption": "Use"} for k in range(12)]
+    records += [{"id": f"notes/used/v{k}", "kind": "node", "title": f"Used {k}", "parent": "notes/used", "result": True,
+                 "status": "planned", "caption": "Fact"} for k in range(3)]
+    relations = [(f"notes/users/u{k}", f"notes/k{n}", 1, 0) for k in range(12) for n in kinds]
+    relations += [(f"notes/k{n}", f"notes/used/v{k}", 1, 0) for n in kinds for k in range(3)]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations, tracks_lean=False))
+    return path
+
+
+def test_a_cards_status_line_stops_at_the_first_part_that_does_not_fit(tmp_path: Path) -> None:
+    """A card's status line names the result's kind, how often it is used outside its box and how many results it uses
+    there, each whole or not at all. The line stops at the first part that does not fit, so no part shows without those
+    before it. Notes' kinds run long enough that some card has room for its kind and the last part, but not for the
+    middle one."""
+    script = dict(render._map_assets("Library"))[site_files.MAP_SCRIPT]
+    em = re.search(r"CARD_META_EM = ([\d.]+)", script)
+    assert em, "the map script names no CARD_META_EM"
+    _walk(tmp_path, f"const EM = {em.group(1)};\n" + r"""
+      await wait(40);
+      let seen = 0, skips = 0;
+      for (const card of $$('.pm-card').filter(node => /^notes\/k\d+$/.test(node.getAttribute('data-result')))) {
+        const id = card.getAttribute('data-result'), meta = $('[data-key="cm:' + id + '"]');
+        if (!meta) continue;
+        seen++;
+        // As drawCard counts the characters a status line holds.
+        const chars = Math.max(4, Math.floor((+card.querySelector('rect').getAttribute('width') - 20) / EM));
+        const parts = ['k'.repeat(+id.slice('notes/k'.length)), 'used 12× elsewhere', 'uses 3 elsewhere'];
+        let line = parts[0];
+        for (const text of parts.slice(1)) { if (line.length + 3 + text.length > chars) break; line += ' · ' + text; }
+        const shown = line.length > chars ? line.slice(0, Math.max(1, chars - 1)) + '…' : line;
+        assert.strictEqual(meta.textContent, shown, id + ' with room for ' + chars + ' characters');
+        if (parts[0].length + 3 + parts[1].length > chars && parts[0].length + 3 + parts[2].length <= chars) skips++;
+      }
+      assert(skips, seen + ' status lines, none with room for the last part but not the middle one');
+    """, _kinds(tmp_path / "kinds"), hash="#part=notes%23results")
+
+
+def test_an_arrow_between_neighbours_keeps_off_a_folders_own_results(tmp_path: Path) -> None:
+    """Chapter 0 holds three results straight in it, beside five sections of 14, 13, 9, 13 and 38 results. Each section
+    uses every later one, and Sections 0.2 and 0.4 also use earlier ones back, Section 0.4 using Section 0.3. The pair's
+    arrows run along the gap between them, which the chapter's own results face from beside one of them: they keep off
+    that stretch, as off any part's."""
+    path = tmp_path / "chapter"
+    sizes = (14, 13, 9, 13, 38)
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "c0", "kind": "scope", "title": "Chapter 0", "parent": "roadmap", "result": False},
+    ]
+    records += [{"id": f"c0/r{k}", "kind": "node", "title": f"Chapter 0, result {k}", "parent": "c0", "result": True,
+                 "status": "planned"} for k in range(3)]
+    for s, size in enumerate(sizes):
+        records.append({"id": f"c0/s{s}", "kind": "scope", "title": f"Section 0.{s}", "parent": "c0", "result": False})
+        records += [{"id": f"c0/s{s}/r{k}", "kind": "node", "title": f"Section 0.{s}, result {k}", "parent": f"c0/s{s}",
+                     "result": True, "status": "planned"} for k in range(size)]
+    relations = [(f"c0/s{i}/r0", f"c0/s{j}/r0", 1, 0) for i in range(len(sizes)) for j in range(i + 1, len(sizes))]
+    relations += [(f"c0/s{user}/r1", f"c0/s{used}/r1", 1, 0) for user, used in ((4, 0), (2, 1), (4, 3))]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      assert(tile('c0#results') && tile('c0/s3') && tile('c0/s4'), 'the chapter is open, with its own results');
+      await tap('c0/s3');
+      const drawn = arrows('c0/s3').filter(a => a.from === 'c0/s4' || a.to === 'c0/s4');
+      const arrow = role => drawn.find(a => a.key === 'link:' + role + ':c0/s4');
+      assert.deepStrictEqual(drawn.map(a => a.key).sort(), ['link:used-by:c0/s4', 'link:uses:c0/s4']);
+      onEdges(drawn);
+      for (const a of drawn) {
+        assert(length(a.start, a.end) >= 24, a.key + ' is ' + length(a.start, a.end) + ' long');
+        alongGap(a);
+        clearAcross(a);
+      }
+      apart(arrow('uses'), arrow('used-by'));
+    """, path, hash="#part=c0")
 
 
 @pytest.mark.parametrize(("tiny", "light"), [(18, 80), (26, 10)], ids=["chapter-sets-the-zoom", "section-width-sets-it"])

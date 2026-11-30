@@ -148,6 +148,24 @@ def test_children_fill_their_parent_without_moving_it() -> None:
     """)
 
 
+def test_a_parts_own_results_take_their_place_in_its_childrens_dependency_order() -> None:
+    """The payload files no edge between a part's own results and its children (#884), so the order reads them from the
+    part's boundary edges and the chains of parts around their other ends."""
+    _run(r"""
+    const parent = {x: 0, y: 0, w: 900, h: 600, unit: 1, band: 52, depth: 1};
+    const children = ['p/c0', 'p/c1', 'p/c2', 'p/c3'].map(id => summary(id, 5));
+    const part = extra => Object.assign({part: summary('p', 25), children, edges: [], results: [{id: 'p/a'}, {id: 'p/b'}]}, extra);
+    const order = data => readingOrder(L.packPart(data, parent, DESKTOP));
+    // Linked with no child, the own results come first, as they always did.
+    assert.deepEqual(order(part({})), ['p#results', 'p/c0', 'p/c1', 'p/c2', 'p/c3']);
+    // Using a result deep in c3 and used by one in c0, they come after c3 and before c0; a link to a result outside the
+    // part weighs nothing here.
+    const outside = [['p/c0/x', 'x', ['p', 'p/c0']], ['p/c3/d/y', 'y', ['p', 'p/c3', 'p/c3/d']], ['q/z', 'z', ['q']]];
+    const edges = [['p/a', 'p/c3/d/y', 0, 1], ['p/c0/x', 'p/b', 1, 0], ['p/a', 'q/z', 9, 0]];
+    assert.deepEqual(order(part({boundary_edges: edges, outside})), ['p/c1', 'p/c2', 'p/c3', 'p#results', 'p/c0']);
+    """)
+
+
 def test_a_flat_part_with_one_dominant_child_keeps_every_box_in_shape() -> None:
     _run(r"""
     const parent = {x: 0, y: 0, w: 700, h: 190, unit: 0.75, band: 52, depth: 2};
@@ -422,4 +440,18 @@ def test_labels_appear_only_where_they_fit() -> None:
     assert(full(L.placeLabels(many, focus, DESKTOP)) > full(L.placeLabels(many, fit, DESKTOP)));
     // A part whose children are readable at its fit opens fitted.
     assert.deepEqual(L.focusCamera(packed.boxes.r0, kids, DESKTOP), L.fitCamera(L.contentOf(packed.boxes.r0), DESKTOP));
+    // Given the cards of the part's own results, it comes no closer than keeps one of them whole on the stage. A card
+    // whole at the closer camera leaves it as it was; otherwise it comes as close as the nearest card allows, or opens
+    // fitted.
+    const content = L.contentOf(packed.boxes.r1), pad = (content.x - focus.x) * focus.z;
+    const whole = (card, camera) => card.x >= camera.x - EPS && card.y >= camera.y - EPS &&
+      (card.x + card.w - camera.x) * camera.z <= DESKTOP.w + EPS && (card.y + card.h - camera.y) * camera.z <= DESKTOP.h + EPS;
+    const card = (right, y) => ({x: right - 20, y, w: 20, h: 10});
+    const topLeft = card(content.x + 20, content.y), bottomRight = card(content.x + content.w, content.y + content.h - 10);
+    const between = (fit.z + focus.z) / 2, midway = card(content.x + (DESKTOP.w - pad) / between, content.y);
+    assert(focus.z > fit.z + EPS && whole(topLeft, focus) && !whole(bottomRight, focus) && !whole(midway, focus));
+    assert.deepEqual(L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight, topLeft]), focus);
+    const capped = L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight, midway]);
+    assert(Math.abs(capped.z - between) < EPS && whole(midway, capped), JSON.stringify(capped));
+    assert.deepEqual(L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight]), fit);
     """)
