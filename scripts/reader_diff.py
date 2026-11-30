@@ -36,7 +36,9 @@ from autoform_cli.markdown import (
     mask_code_and_comments,
     published_page,
     rendered_visible_text,
+    _line_starts,
     _site_tree,
+    _spot,
     site_links,
 )
 
@@ -92,14 +94,16 @@ def _in_container_fence(lines: list[str], line: int) -> bool:
     return open_fence
 
 
-def _site_class(link: SiteLink, lines: list[str], fence: int | None) -> str:
+def _site_class(link: SiteLink, text: str, lines: list[str], fence: int | None) -> str:
     if link.kind == "autolink":
         return "autolink (D1): the site links <https://...>, today's reader does not"
     if link.kind is None or link.line is None:
         return "unplaced: no mark in the address"
     if fence is not None and link.line > fence + 1:
         return "after an unclosed fence: the site reads it as text"
-    if link.kind == "reference" and any(_CONTAINER.match(lines[n]) for n in (link.line - 1, link.line - 2) if n >= 0):
+    # A reference link's line is where its text starts; its definition stands where its address does.
+    defined = _spot(_line_starts(text), link.span[0])[0] if link.kind == "reference" and link.span else None
+    if defined and any(_CONTAINER.match(lines[n]) for n in (defined - 1, defined - 2) if n >= 0):
         return "definition in a quote or list item: the site reads it"
     return "other (site only)"
 
@@ -156,7 +160,7 @@ def main() -> int:
         masked = mask_code_and_comments(lines)
         fence = first_unclosed_fence(lines)
         spare_site = list(site)
-        spare_today = [(line, target) for line, target, _ in today]
+        spare_today = [(line, target) for line, _, target, _ in today]
         # Pair the same address on the same line, then on another line.
         pairs: list[tuple[SiteLink, int]] = []
         for same_line in (True, False):
@@ -202,7 +206,7 @@ def main() -> int:
                 spare_site.remove(link)
                 classes[quote].append(f"{name}:{link.line} site={link.href}")
         for link in spare_site:
-            classes[_site_class(link, lines, fence)].append(f"{name}:{link.line} [{link.section}] {link.href}")
+            classes[_site_class(link, text, lines, fence)].append(f"{name}:{link.line} [{link.section}] {link.href}")
         for line, target in spare_today:
             classes[_today_class(line, lines)].append(f"{name}:{line} [{_today_section(masked, line)}] {target}")
 
