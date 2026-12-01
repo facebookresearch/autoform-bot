@@ -117,33 +117,36 @@ round, so an outage never reads as having nothing to do.
    <owner>/<repo>/<blueprint>`, a line saying the loop opened it, and the marker.
    A branch pushed without its pull request is opened ten minutes later; until
    then it keeps its claim, its task is not attempted again, and the loop does
-   not exit; only the operator and fork that pushed it reconcile it. GitHub writes
-   are never retried blindly: a reply or notice whose response was lost is
-   found by its marker rather than posted twice. With a draft claim, the
-   worker records the claim commit, the verified commit and the checked title
-   and body, then hands the draft in (below).
+   not exit; only the operator and fork that pushed it reconcile it. A reply or
+   notice whose response was lost is found by its marker, not posted twice.
+   With a draft claim, the worker records the claim commit, the verified commit
+   and the checked title and body, then hands the draft in (below).
 
-An attempt that ends without a pushed branch releases its claim (retried until
-it succeeds) and closes its draft with a fixed reason.
+An attempt that stops before that releases its claim (retried until it
+succeeds) and closes its unchanged draft with a fixed reason.
 
 ### Handing a draft in
 
-One idempotent step, under the pull request's lock, decides from GitHub's state
-alone (read directly, never from a search), right after the attempt and in each
-later round, whatever step an error or a crash stopped:
+One idempotent step, under the pull request's lock, decides from direct reads
+(never a search), right after the attempt and each later round, whatever step
+an error or crash stopped. Each write needs, on a read right before it, the
+claim draft unchanged (claim commit, opening text) or the proof draft unchanged
+(proof, recorded text): open, a draft, the loop's, on the base branch, not
+queued. Text compares exactly, but for CRLF and one final newline.
 
-| Head | Draft | Title and body | Picker | Action |
-| --- | --- | --- | --- | --- |
-| claim commit | yes | | | no record: the attempt failed, close it; else push the proof, leased, and go on |
-| proof | yes | the claim's | | set the recorded ones, and go on |
-| proof | yes | recorded | an older claim | close it; the proof stays on its branch |
-| proof | yes | recorded | cannot say | wait for a later round |
-| proof | yes | recorded | free | mark it ready, on one read showing it unchanged |
-| proof | no | recorded | | record it ready (a ready-mark whose answer was lost) |
-| anything else | | | | leave it to you (`needs_operator`); write nothing |
+| Read shows | Record | Action |
+| --- | --- | --- |
+| the claim draft unchanged | none | the attempt failed: comment, read again, close |
+| the claim draft unchanged | yes, branch at the claim | push the proof, leased (wait if it cannot be read here) |
+| the claim draft unchanged | yes, branch at the proof | GitHub lags: wait |
+| the proof, opening text | yes | set the recorded title and body |
+| the proof draft unchanged | yes | run the picker, read again: an older claim closes it (the proof stays); none marks it ready; no answer waits |
+| the proof, ready, recorded text | yes | record it ready (a ready-mark whose answer was lost) |
+| anything else, before any write | | yours (`needs_operator`): write nothing |
 
-An error at any step leaves the draft for a later round: only a failed attempt
-at its claim commit or an older claim closes it, saying "Closing this draft".
+After the loop's own write, a read that does not show the next state means
+wait, never yours. An error leaves the draft open: a draft with a record closes
+only for an older claim.
 
 ## Following a pull request
 

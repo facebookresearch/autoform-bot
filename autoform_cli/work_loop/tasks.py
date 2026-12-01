@@ -141,12 +141,13 @@ def load_tasks(
             by_node = {str(item.get("node_id")): task_id(item) for item in items}
             rows = data.get("taken_by")
             # Who takes each task, from the same list; unknown (None) when the picker does not say, names a task
-            # that list does not hold or no pull request, or calls a task both free and taken.
+            # that list does not hold, twice, or with no positive pull request numbers, or calls one free and taken.
             claims = None
             if isinstance(rows, list) and all(
                     isinstance(row, dict) and str(row.get("node_id")) in by_node
                     and isinstance(row.get("pull_requests"), list) and row["pull_requests"]
-                    and all(type(number) is int for number in row["pull_requests"]) for row in rows):
+                    and all(type(number) is int and number > 0 for number in row["pull_requests"]) for row in rows
+            ) and len({str(row["node_id"]) for row in rows}) == len(rows):
                 claims = {by_node[str(row["node_id"])]: list(row["pull_requests"]) for row in rows}
                 if set(claims) & {task_id(item) for item in free}:
                     claims = None

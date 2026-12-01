@@ -159,11 +159,14 @@ def marker(fields: Mapping[str, object]) -> str:
 
 
 def text_key(title: object, body: object) -> str:
-    """A pull request's title and body as compared with GitHub's copy, which may change line endings and the
-    whitespace at the edges."""
+    """A pull request's title and body, compared exactly but for what GitHub's API changes in transit: CRLF line
+    endings, and one trailing newline. Indentation and every other space count: they can change the Markdown."""
 
-    text = json.dumps([" ".join(str(title or "").split()), str(body or "").replace("\r\n", "\n").strip()])
-    return hashlib.sha1(text.encode()).hexdigest()
+    def raw(text: object) -> str:
+        text = str(text or "").replace("\r\n", "\n")
+        return text[:-1] if text.endswith("\n") else text
+
+    return hashlib.sha1(json.dumps([raw(title), raw(body)]).encode()).hexdigest()
 
 
 def _merge_verdict(text: str | None, head: str) -> dict[str, object] | None:
@@ -1327,9 +1330,15 @@ class Worker:
             return None
         if self.s.dry_run:
             return self.review_head(pr, {}, mode="review", to="")
+        # Read again right before the claim: the same head, and still free to review.
+        fresh = self.github.pull_request(self.s.repository, number)
+        problem = "its head moved" if fresh.get("head") != pr.get("head") else self.review_problem(fresh, claimed=False)
+        if problem:
+            self.skip_review(fresh, problem)
+            return None
         # Recorded before the claim goes out: from here this worker slot treats the review as its own.
         self.update_review(number, claimed_at=utc_now(), claim_head=pr["head"], worker=self.s.worker_id)
-        if self.claim_of(pr) is None:
+        if self.claim_of(fresh) is None:
             self.github.comment(self.s.repository, number,
                                 f"{self.profile.review_claim.strip()}\n\nWorker: `{self.s.worker_id}`.\n\n"
                                 + marker({"review": "claim", "site": self.site, "worker": self.s.worker_id}))
@@ -2257,77 +2266,113 @@ class Worker:
         gitops.reset_worktree(self.worktree, sha)
         return None
 
+    def expect(self, pr: Mapping[str, object], head: str, text: str) -> str:
+        """Why ``pr``, a direct read, is not the loop's draft at ``head`` whose title and body have the key
+        ``text``, open, on the base branch and out of the merge queue; ``""`` when it is. Each hand-in write goes
+        out only while this holds on a read made right before it: the claim stage's (``expect_claim``: the claim
+        commit and the opening text) or the proof stage's (``expect_proof``: the proof and the recorded text)."""
+
+        problem = self.still(pr, head, draft=True)
+        if not problem and text_key(pr.get("title"), pr.get("body")) != text:
+            problem = "its title or body changed"
+        return problem
+
     def hand_in(self, number: int) -> dict[str, object]:
-        """One idempotent step of a draft's hand-in, decided from GitHub's state alone, whatever step a crash or
-        an error stopped; the caller holds the pull request's lock. Its table is in work-loop.md:
+        """One idempotent step of a draft's hand-in, decided from direct reads of the pull request alone, whatever
+        step a crash or an error stopped; the caller holds its lock. The table is in work-loop.md:
 
-        - at its claim commit with no hand-in record: the attempt failed, so close the empty draft;
-        - at its claim commit with one: push the proof (leased), then go on;
-        - at the proof with the claim-stage title and body: set the final ones, then go on;
-        - at the proof with the final text, still a draft: one picker run decides: an older claimant closes the
-          draft (the proof stays on its branch), no answer waits, and otherwise it is marked ready;
-        - at the proof with the final text and ready: a ready-mark whose response was lost; record it;
-        - anything else is someone else's change: the operator's, and nothing is written.
+        - no hand-in record, the claim draft unchanged: the attempt failed, so close the empty draft;
+        - a record, the claim draft unchanged: push the proof (leased) while the fork's branch is at the claim
+          commit and the proof can be read here; if the branch holds the proof already, GitHub lags: wait;
+        - the proof with the opening text: set the recorded title and body;
+        - the proof with the recorded text, still a draft: one picker run decides, then a fresh read: an older
+          claimant closes the draft (the proof stays on its branch), no answer waits, and free marks it ready;
+        - the proof with the recorded text, ready: a ready-mark whose answer was lost; record it;
+        - anything else, on the round's first read, is someone else's change: the operator's, and nothing is
+          written. After a write of the loop's own, a read that does not show the next state means wait.
 
-        An error at any step leaves the draft as it is for a later round: nothing closes it but a failed attempt
-        at its empty claim commit or an older claim."""
+        An error leaves the draft open for a later round. A draft with a hand-in record is closed only for an
+        older claim; one without, only while it is the unchanged empty claim draft."""
 
         out: dict[str, object] = {"phase": "author", "pr": number}
         record = self.state.pr_record(number)
         plan = record.get("handin") if isinstance(record.get("handin"), dict) else None
-        claim, wrote = str(record.get("claim_head") or ""), False
+        claim, opening = str(record.get("claim_head") or ""), str(record.get("claim_text") or "")
+        step, wrote = "", False
+
+        def read() -> dict[str, object]:
+            return self.github.pull_request(self.s.repository, number)
+
         try:
-            pr = self.github.pull_request(self.s.repository, number)
-            if pr.get("state") != "OPEN" or not self.owns(pr):
-                return {**out, "outcome": "gone"}  # a closed one is recorded with the others (notice_closed)
-            if pr.get("head") == claim and pr.get("draft") and not pr.get("in_merge_queue"):
-                proof = str((plan or {}).get("proof") or "")
-                if not proof or gitops.git(self.s.checkout, "cat-file", "-e", f"{proof}^{{commit}}",
-                                           check=False).returncode != 0:
-                    closed = self.close_claim(pr, claim, DRAFT_CLOSED)
-                    return {**out, "outcome": "draft-closed" if closed else "waiting"}
+            pr = read()
+            if pr.get("state") != "OPEN":
+                return {**out, "outcome": "gone"}  # recorded with the other closed ones (notice_closed)
+            if plan is None:
+                if self.expect(pr, claim, opening):
+                    return self.leave(number, pr, out)
+                step = "close"
+                closed = self.close_claim(number, claim, opening, DRAFT_CLOSED)
+                return {**out, "outcome": "draft-closed" if closed else "waiting"}
+            proof, final = str(plan["proof"]), text_key(plan.get("title"), plan.get("body"))
+            if pr.get("head") == claim:
+                if self.expect(pr, claim, opening):
+                    return self.leave(number, pr, out)
+                branch = gitops.remote_branch(gitops.remote_url(self.s.push_repository), str(pr["branch"]),
+                                              gh=self.github.gh, env=self.env)
+                if branch != claim:
+                    # The proof already (GitHub has not caught up), or someone's push: the next round decides.
+                    return {**out, "outcome": "waiting", "detail": f"its branch is at {branch}"}
+                if gitops.git(self.s.checkout, "cat-file", "-e", f"{proof}^{{commit}}", check=False).returncode:
+                    return {**out, "outcome": "waiting", "detail": "the proof cannot be read here"}
                 protected = self.protected()
-                pr = self.github.pull_request(self.s.repository, number)
-                if self.still(pr, claim, draft=True):
+                if self.expect(read(), claim, opening):
                     return {**out, "outcome": "waiting"}
-                wrote = True
+                step = "push"
                 gitops.safe_push(self.s.checkout, url=gitops.remote_url(self.s.push_repository), commit_sha=proof,
                                  branch=str(pr["branch"]), old=claim, prefix=self.s.branch_prefix, protected=protected,
                                  gh=self.github.gh, env=self.env)
+                step, wrote = "", True
                 self.state.event("pushed", pr=number, head=proof)
                 self.invalidate_pull_requests()
-                pr = self.github.pull_request(self.s.repository, number)
-            final = text_key((plan or {}).get("title"), (plan or {}).get("body"))
-            if plan is not None and pr.get("head") == plan.get("proof"):
-                text = text_key(pr.get("title"), pr.get("body"))
-                if pr.get("draft") and text != final and text == record.get("claim_text"):
-                    wrote = True
-                    self.github.update_pull_request(self.s.repository, number, title=str(plan["title"]),
-                                                    body=str(plan["body"]))
-                    pr = self.github.pull_request(self.s.repository, number)
-                    if self.still(pr, str(plan["proof"]), draft=True) or text_key(pr.get("title"), pr.get("body")) != final:
-                        return {**out, "outcome": "pushed"}  # read again next round
-                    text = final
-                if text == final and not pr.get("draft"):
-                    self.state.update_pr(number, published=True, published_at=utc_now())
-                    return {**out, "outcome": "pr-opened"}
-                if text == final and not pr.get("in_merge_queue"):
-                    if not self.still_ours({"article_id": record.get("task")}, number, str(record.get("opened_at"))):
-                        closed = self.close_claim(pr, str(plan["proof"]), DRAFT_REASONS["claimed-by-older"])
-                        return {**out, "outcome": "claimed-by-older" if closed else "pushed" if wrote else "waiting"}
-                    pr = self.github.pull_request(self.s.repository, number)
-                    if self.still(pr, str(plan["proof"]), draft=True) or text_key(pr.get("title"), pr.get("body")) != final:
-                        return {**out, "outcome": "pushed" if wrote else "waiting"}
-                    self.github.mark_ready(str(pr["id"]))
-                    self.state.update_pr(number, published=True, published_at=utc_now())
-                    self.state.event("draft-ready", pr=number, head=plan["proof"])
-                    self.invalidate_pull_requests()
-                    return {**out, "outcome": "pr-opened"}
-            self.needs_operator(number, f"its head ({pr.get('head')}) or its text is not the loop's")
-            return {**out, "outcome": "operator"}
+                pr = read()
+            if not self.expect(pr, proof, opening):
+                step = "text"
+                self.github.update_pull_request(self.s.repository, number, title=str(plan["title"]),
+                                                body=str(plan["body"]))
+                step, wrote = "", True
+                pr = read()
+            if not self.expect(pr, proof, final):
+                ours = self.still_ours({"article_id": record.get("task")}, number, str(record.get("opened_at")))
+                pr = read()  # afresh after the picker, on both paths
+                if self.expect(pr, proof, final):
+                    return {**out, "outcome": "pushed" if wrote else "waiting"}
+                if not ours:
+                    step = "close"
+                    closed = self.close_claim(number, proof, final, DRAFT_REASONS["claimed-by-older"])
+                    return {**out, "outcome": "claimed-by-older" if closed else "waiting"}
+                step = "ready"
+                self.github.mark_ready(str(pr["id"]))
+                self.state.update_pr(number, published=True, published_at=utc_now())
+                self.state.event("draft-ready", pr=number, head=proof)
+                self.invalidate_pull_requests()
+                return {**out, "outcome": "pr-opened"}
+            if (self.owns(pr) and pr.get("head") == proof and not pr.get("draft")
+                    and text_key(pr.get("title"), pr.get("body")) == final):
+                self.state.update_pr(number, published=True, published_at=utc_now())
+                return {**out, "outcome": "pr-opened"}
+            if wrote:
+                return {**out, "outcome": "pushed"}  # the loop's own write, not visible yet: the next round decides
+            return self.leave(number, pr, out)
         except (GitHubError, GitError, TaskError) as error:
-            self.state.event("hand-in-waits", pr=number, error=str(error)[-300:])
-            return {**out, "outcome": "pushed" if wrote else "waiting", "detail": str(error)[-300:]}
+            self.state.event("hand-in-waits", pr=number, step=step or None, error=str(error)[-300:])
+            outcome = "unknown" if step else "pushed" if wrote else "waiting"
+            return {**out, "outcome": outcome, **({"step": step} if step else {}), "detail": str(error)[-300:]}
+
+    def leave(self, number: int, pr: Mapping[str, object], out: dict[str, object]) -> dict[str, object]:
+        """A draft that is none of the hand-in's states: someone else changed it, so it is the operator's."""
+
+        self.needs_operator(number, f"its head ({pr.get('head')}), state or text is not the loop's")
+        return {**out, "outcome": "operator"}
 
     def needs_operator(self, number: int, reason: str) -> None:
         if not self.state.pr_record(number).get("needs_operator"):
@@ -2336,27 +2381,29 @@ class Worker:
 
     def close_draft(self, reason: str) -> None:
         """Close the attempt's empty draft when the attempt stops before its proof, saying why in a fixed
-        sentence; an error leaves it to a later round's hand-in, which closes a draft still at its claim."""
+        sentence; an error leaves it to a later round's hand-in, which closes it while unchanged."""
 
         draft, self._draft = self._draft, None
         if draft:
+            number = int(draft["number"])
             try:
-                self.close_claim(self.github.pull_request(self.s.repository, int(draft["number"])), str(draft["head"]),
+                self.close_claim(number, str(draft["head"]), str(self.state.pr_record(number).get("claim_text") or ""),
                                  reason)
             except (GitHubError, GitError) as error:
-                self.state.event("draft-close-failed", pr=draft["number"], error=str(error)[-500:])
+                self.state.event("draft-close-failed", pr=number, error=str(error)[-500:])
 
-    def close_claim(self, pr: Mapping[str, object], head: str, reason: str) -> bool:
-        """Close the loop's draft ``pr`` (a fresh read) while it is still a draft at ``head`` and not queued,
-        commenting why first and reading it again before the closing write; whether it closed it."""
+    def close_claim(self, number: int, head: str, text: str, reason: str) -> bool:
+        """Close the loop's draft while a direct read shows it at ``head`` with the text key ``text`` (see
+        :meth:`expect`): comment why, read it again, and close it only if it still is; whether it closed it."""
 
-        number = int(pr["number"])
-        if self.still(pr, head, draft=True):
+        pr = self.github.pull_request(self.s.repository, number)
+        if self.expect(pr, head, text):
             return False
         if not self.posted(pr, closed=True):
             self.github.comment(self.s.repository, number,
                                 f"Closing this draft: {reason}.\n\n" + marker({"closed": True}))
-        if self.changed(number, head, draft=True):
+            pr = self.github.pull_request(self.s.repository, number)
+        if self.expect(pr, head, text):
             return False
         self.github.update_pull_request(self.s.repository, number, state="closed")
         self.state.event("draft-closed", pr=number, reason=reason)
@@ -2381,7 +2428,7 @@ class Worker:
                 continue
             with self.state.try_lock(f"pr-{record['number']}") as held:
                 result = self.hand_in(int(record["number"])) if held else {"outcome": "busy"}
-            if result["outcome"] in ("pr-opened", "pushed", "claimed-by-older", "draft-closed"):
+            if result["outcome"] in ("pr-opened", "pushed", "claimed-by-older", "draft-closed", "unknown"):
                 return result
         return None
 

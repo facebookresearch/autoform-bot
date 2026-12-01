@@ -1756,19 +1756,24 @@ def test_the_picker_and_the_loop_read_one_task_list(tmp_path):
     assert load().claims == {TASK["article_id"]: [7]}  # no source: the picker's list, read again, must match it
     for rows in ([{"node_id": "elsewhere", "pull_requests": [7]}],  # a task the list does not hold
                  [{"node_id": TASK["node_id"], "pull_requests": []}],  # no pull request
-                 [{"node_id": TASK["node_id"], "pull_requests": ["7"]}], [{"node_id": TASK["node_id"]}]):
+                 [{"node_id": TASK["node_id"], "pull_requests": ["7"]}], [{"node_id": TASK["node_id"]}],
+                 [{"node_id": TASK["node_id"], "pull_requests": [0]}],  # not a pull request number
+                 [{"node_id": TASK["node_id"], "pull_requests": [7]}] * 2):  # the same task twice
         (tmp_path / "rows.json").write_text(json.dumps(rows))
         assert load(task_source=str(listed)).claims is None  # unknown
 
 
 class HandInGitHub:
-    """A pull request the hand-in reads and writes; ``fail`` names writes that raise before they apply, and
-    ``lost`` writes that apply but whose response is lost."""
+    """A draft pull request and its fork branch, which the hand-in reads and writes. ``fail`` names writes that
+    raise before they apply, ``lost`` writes that apply but whose answer is lost, and ``after`` changes the pull
+    request right after a write of that kind (someone else's edit); ``lag`` reads show the head before a push."""
 
     gh = "gh"
 
-    def __init__(self, pr, fail=(), lost=()):
-        self.pr, self.fail, self.lost, self.writes = pr, set(fail), set(lost), []
+    def __init__(self, pr, branch, fail=(), lost=(), after=None, lag=0):
+        self.pr, self.branch, self.writes = pr, branch, []
+        self.fail, self.lost, self.after, self.lag = set(fail), set(lost), dict(after or {}), lag
+        self.seen_head = pr["head"]
 
     def _write(self, kind, apply):
         from autoform_cli.work_loop.github import GitHubError
@@ -1778,12 +1783,19 @@ class HandInGitHub:
             raise GitHubError("HTTP 502")
         apply()
         self.writes.append(kind)
+        self.pr.update(self.after.pop(kind, {}))
         if kind in self.lost:
             self.lost.discard(kind)
             raise GitHubError("HTTP 502 after the write")
 
     def pull_request(self, repository, number):
-        return json.loads(json.dumps(self.pr))
+        pr = json.loads(json.dumps(self.pr))
+        if self.lag:
+            self.lag -= 1
+            pr["head"] = self.seen_head  # GitHub has not caught up with the push yet
+        else:
+            self.seen_head = self.pr["head"]
+        return pr
 
     def repository(self, repository):
         return {"default_branch": "main"}
@@ -1801,23 +1813,36 @@ class HandInGitHub:
     def mark_ready(self, node_id):
         self._write("ready", lambda: self.pr.update(draft=False))
 
+    def push(self, sha):
+        def apply():
+            self.branch = sha
+            self.pr["head"] = sha
+        self._write("push", apply)
 
-def hand_in_world(tmp_path, monkeypatch, *, head="claim", draft=True, text="claim", record=True, picker=True,
-                  fail=(), lost=()):
+
+TEXTS = {}
+
+
+def hand_in_world(tmp_path, monkeypatch, *, head="claim", branch=None, draft=True, text="claim", record=True,
+                  picker=True, proof_here=True, **github_options):
     from autoform_cli.work_loop import worker as worker_module
     from autoform_cli.work_loop.worker import marker, text_key
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     git(tmp_path, "init", "-q", "-b", "main")
     git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "p")
-    proof, claim = git(tmp_path, "rev-parse", "HEAD"), "c" * 40
+    proof = git(tmp_path, "rev-parse", "HEAD") if proof_here else "e" * 40
+    claim = "c" * 40
     mark = marker({"task": TASK["article_id"]})
-    texts = {"claim": ("Claim it", f"Claims it.\n\n{mark}"), "final": ("Prove it", f"Graph: {TASK['article_id']}\n\n{mark}"),
-             "other": ("Someone's title", f"Theirs.\n\n{mark}")}
-    title, body = texts[text]
+    final = f"Graph: {TASK['article_id']}\n\nProves it.\n\n{mark}"
+    texts = {"claim": ("Claim it", f"Claims it.\n\n{mark}"), "final": ("Prove it", final),
+             "other": ("Someone's title", f"Theirs.\n\n{mark}"), "indented": ("Prove it", "    " + final),
+             "crlf": ("Prove it", final.replace("\n", "\r\n") + "\n")}
+    heads = {"claim": claim, "proof": proof, "other": "d" * 40}
     github = HandInGitHub({"number": 5, "id": "PR_5", "state": "OPEN", "draft": draft, "author": "me", "base": "main",
-                           "head_repository": "me/r", "branch": "autoform-work/x", "comments": [], "title": title,
-                           "body": body, "head": {"claim": claim, "proof": proof, "other": "d" * 40}[head]},
-                          fail=fail, lost=lost)
+                           "head_repository": "me/r", "branch": "autoform-work/x", "comments": [],
+                           "title": texts[text][0], "body": texts[text][1], "head": heads[head]},
+                          heads[branch or head], **github_options)
     worker = make_worker(tmp_path, github=github)
     worker.state.update_pr(5, draft_claim=True, claim_head=claim, claim_text=text_key(*texts["claim"]),
                            task=TASK["article_id"], opened_at="2026-11-22T10:00:00Z")
@@ -1826,17 +1851,19 @@ def hand_in_world(tmp_path, monkeypatch, *, head="claim", draft=True, text="clai
                                           "body": texts["final"][1]})
 
     def still_ours(task, number, opened_at):
+        if callable(picker):
+            return picker(github)
         if picker is None:
             raise tasks.TaskError("the picker failed")
         return picker
 
     def safe_push(path, *, commit_sha, old, **options):
-        assert old == claim and github.pr["head"] == claim
-        github.writes.append("push")
-        github.pr["head"] = commit_sha
+        assert old == claim and github.branch == claim  # leased on the claim commit
+        github.push(commit_sha)
 
     worker.still_ours = still_ours
     monkeypatch.setattr(worker_module.gitops, "safe_push", safe_push)
+    monkeypatch.setattr(worker_module.gitops, "remote_branch", lambda url, branch, **options: github.branch)
     return worker, github
 
 
@@ -1844,6 +1871,8 @@ def hand_in_world(tmp_path, monkeypatch, *, head="claim", draft=True, text="clai
 @pytest.mark.parametrize(("case", "expected", "writes"), [
     (dict(head="claim", record=False), "draft-closed", ["comment", "close"]),
     (dict(head="claim"), "pr-opened", ["push", "text", "ready"]),
+    (dict(head="claim", branch="proof"), "waiting", []),
+    (dict(head="claim", proof_here=False), "waiting", []),
     (dict(head="proof", text="claim"), "pr-opened", ["text", "ready"]),
     (dict(head="proof", text="final", picker=False), "claimed-by-older", ["comment", "close"]),
     (dict(head="proof", text="final", picker=None), "waiting", []),
@@ -1862,33 +1891,85 @@ def test_the_hand_in_does_what_the_state_table_says(tmp_path, monkeypatch, case,
     assert bool(record.get("needs_operator")) == (expected == "operator")
     if expected == "pr-opened":
         assert (github.pr["title"], github.pr["draft"]) == ("Prove it", False)
+    if expected not in ("draft-closed", "claimed-by-older"):
+        assert github.pr["state"] == "OPEN"  # a draft with a hand-in record closes only for an older claim
 
 
 @pytest.mark.parametrize(("failure", "first", "then"), [
     (dict(fail=["text"]), ["push"], ["text", "ready"]),            # an error before the text is set
     (dict(fail=["ready"]), ["push", "text"], ["ready"]),           # an error before the ready-mark
-    (dict(lost=["ready"]), ["push", "text", "ready"], []),         # a ready-mark whose response was lost
+    (dict(lost=["ready"]), ["push", "text", "ready"], []),         # a ready-mark whose answer was lost
     (dict(fail=["push"]), [], ["push", "text", "ready"]),          # a push that did not land
+    (dict(lost=["push"]), ["push"], ["text", "ready"]),            # a push whose answer was lost
 ])
 def test_an_error_at_any_step_keeps_the_draft_and_the_next_round_finishes_the_hand_in(tmp_path, monkeypatch, failure,
                                                                                        first, then):
     worker, github = hand_in_world(tmp_path, monkeypatch, head="claim", **failure)
-    if "push" in failure.get("fail", ()):
-        from autoform_cli.work_loop import worker as worker_module
-        from autoform_cli.work_loop.gitops import GitError
-
-        def refused(path, **options):
-            monkeypatch.setattr(worker_module.gitops, "safe_push", pushed)
-            raise GitError("the remote hung up")
-
-        pushed = worker_module.gitops.safe_push
-        monkeypatch.setattr(worker_module.gitops, "safe_push", refused)
-    assert worker.hand_in(5)["outcome"] in ("pushed", "waiting")
+    result = worker.hand_in(5)
+    assert result["outcome"] == "unknown" and result["step"] in ("push", "text", "ready")
     assert github.writes == first and github.pr["state"] == "OPEN"  # never closed on an error
     assert worker.hand_in(5)["outcome"] == "pr-opened"
     assert github.writes == first + then
     assert (github.pr["title"], github.pr["draft"]) == ("Prove it", False)
     assert worker.state.pr_record(5)["published"]
+
+
+def test_an_edited_claim_draft_is_neither_pushed_to_nor_closed(tmp_path, monkeypatch):
+    for record in (True, False):
+        worker, github = hand_in_world(tmp_path / str(record), monkeypatch, head="claim", text="other", record=record)
+        assert worker.hand_in(5)["outcome"] == "operator" and github.writes == []
+        assert github.pr["state"] == "OPEN"
+
+
+def test_a_draft_retargeted_right_after_the_push_gets_no_text(tmp_path, monkeypatch):
+    worker, github = hand_in_world(tmp_path, monkeypatch, head="claim", after={"push": {"base": "other"}})
+    assert worker.hand_in(5)["outcome"] == "pushed" and github.writes == ["push"]
+    assert worker.hand_in(5)["outcome"] == "operator" and github.writes == ["push"]
+
+
+def test_a_draft_edited_while_the_picker_runs_is_neither_closed_nor_marked_ready(tmp_path, monkeypatch):
+    for answer in (False, True):
+        def picker(github, answer=answer):
+            github.pr["body"] += "\nEdited."
+            return answer
+
+        worker, github = hand_in_world(tmp_path / str(answer), monkeypatch, head="proof", text="final", picker=picker)
+        assert worker.hand_in(5)["outcome"] == "waiting" and github.writes == []
+        assert worker.hand_in(5)["outcome"] == "operator" and github.pr["state"] == "OPEN"
+
+
+def test_a_read_that_lags_behind_the_loop_s_push_waits_and_is_never_the_operator_s(tmp_path, monkeypatch):
+    worker, github = hand_in_world(tmp_path, monkeypatch, head="claim", lag=0)
+    github.lag = 0
+
+    def lagging_push(sha):
+        github.branch, github.pr["head"] = sha, sha
+        github.writes.append("push")
+        github.lag = 2  # the next two reads still show the claim commit
+
+    github.push = lagging_push
+    assert worker.hand_in(5)["outcome"] == "pushed"
+    assert worker.hand_in(5)["outcome"] == "waiting"  # its branch holds the proof: no second push, no close
+    assert github.writes == ["push"] and not worker.state.pr_record(5).get("needs_operator")
+    assert worker.hand_in(5)["outcome"] == "pr-opened" and github.writes == ["push", "text", "ready"]
+
+
+def test_a_proof_that_cannot_be_read_here_waits_with_its_draft_open(tmp_path, monkeypatch):
+    for branch in ("claim", "proof"):  # the fork at the claim commit, or holding the proof already
+        worker, github = hand_in_world(tmp_path / branch, monkeypatch, head="claim", branch=branch, proof_here=False)
+        for _ in range(2):
+            assert worker.hand_in(5)["outcome"] == "waiting"
+        assert github.writes == [] and github.pr["state"] == "OPEN"
+        assert not worker.state.pr_record(5).get("needs_operator")
+
+
+def test_the_text_must_match_exactly_but_for_line_endings(tmp_path, monkeypatch):
+    for draft in (True, False):
+        worker, github = hand_in_world(tmp_path / f"i{draft}", monkeypatch, head="proof", text="indented", draft=draft)
+        assert worker.hand_in(5)["outcome"] == "operator" and github.writes == []
+        assert not worker.state.pr_record(5).get("published")
+    worker, github = hand_in_world(tmp_path / "crlf", monkeypatch, head="proof", text="crlf", draft=False)
+    assert worker.hand_in(5)["outcome"] == "pr-opened" and github.writes == []
 
 
 def test_a_task_the_picker_calls_both_free_and_taken_is_unknown(tmp_path):

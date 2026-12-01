@@ -144,6 +144,7 @@ if path == "repos/up/proj/forks" and method == "POST":
 m = re.match(r"repos/up/proj/pulls/(\d+)/files", path)
 if m:
     files = [{"filename": name} for name in state["prs"][m.group(1)].get("files", ["Other.md"])]
+    state["prs"][m.group(1)]["comments"] = state["prs"][m.group(1)].get("comments", []) + state.pop("after_files", [])
     out([files] if "--slurp" in args else files)
 m = re.match(r"repos/up/proj/issues/comments/(\d+)$", path)
 if m and method == "DELETE":
@@ -1708,3 +1709,17 @@ def test_a_search_that_still_shows_the_claim_commit_does_not_strand_a_pushed_pro
     assert '"outcome": "pr-opened"' in result.stdout, result.stdout
     record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
     assert record["published"] and not record.get("needs_operator") and len(agent_log(world)) == 1
+
+
+def test_a_pull_request_someone_engages_with_while_the_loop_looks_at_it_is_not_claimed(world):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    other_pull_request(world)
+    state = gh_state(world)
+    state["after_files"] = [{"databaseId": 6, "author": {"login": "bob", "__typename": "User"},
+                             "createdAt": "2026-11-22T10:00:00Z", "body": "Mine.", "url": ""}]
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "idle"' in result.stdout, result.stdout
+    assert [c["author"]["login"] for c in gh_state(world)["prs"]["7"]["comments"]] == ["bob"]
+    assert agent_log(world) == []
