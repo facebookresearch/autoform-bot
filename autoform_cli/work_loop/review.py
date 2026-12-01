@@ -1,8 +1,8 @@
-"""The review job's decisions: which pull requests a worker may review, whose review claim stands, which code
-owners a change has, and the text of the review it posts.
+"""The review job's decisions: which pull requests a worker may review, which code owners a change has, and the
+text of what it posts.
 
-These functions read the plain data :func:`.github.normalize_pr` returns and decide nothing about GitHub by
-themselves; the worker acts on their answers.
+These functions read the plain data :func:`.github.normalize_pr` returns, or a search result's, and decide
+nothing about GitHub by themselves; the worker acts on their answers.
 """
 
 from __future__ import annotations
@@ -12,53 +12,59 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 
 from . import prstate
-from .prstate import parse_marker
+from .github import is_bot
 
 CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 VERDICTS = {"approved": "APPROVE", "change requested": "REQUEST_CHANGES"}
-_MAX_REVIEW = 60000
+_MAX_TEXT = 60000
 
 
-def claims(pr: Mapping[str, object], *, markers: Iterable[str]) -> list[dict[str, object]]:
-    """The review claims on ``pr``, earliest first: conversation comments that carry the loop's review-claim marker
-    or one of the profile's claim markers (another review fleet's)."""
-
-    wanted = tuple(markers)
-    found = [
-        comment for comment in pr.get("comments") or []  # type: ignore[union-attr]
-        if comment.get("kind") == "comment"
-        and (parse_marker(comment.get("body")).get("review") == "claim"
-             or any(text in str(comment.get("body") or "") for text in wanted))
-    ]
-
-    def order(comment: Mapping[str, object]) -> tuple[str, int]:
-        digits = re.sub(r"\D", "", str(comment.get("id") or ""))
-        return str(comment.get("created_at") or ""), int(digits or 0)
-
-    return sorted(found, key=order)
+def _login(author: object) -> str:
+    return str((author or {}).get("login") or "").lower() if isinstance(author, Mapping) else str(author or "").lower()
 
 
-def is_ours(comment: Mapping[str, object], *, login: str, site: str) -> bool:
-    """Whether a claim is this worker's: posted by its login, from its state directory (``site``)."""
+def search_problem(node: Mapping[str, object], *, login: str, max_lines: int | None) -> str:
+    """Why a search result is not worth a full read, or ``""``: a draft, this account's, too big, or with a review
+    or a comment from anyone but its author and bots. The light read only covers ten comments: more rule it out."""
 
-    return (str(comment.get("author") or "").lower() == login.lower()
-            and parse_marker(comment.get("body")).get("site") == site)
+    author = node.get("author") or {}
+    if node.get("isDraft"):
+        return "a draft"
+    if _login(author) == login.lower():
+        return "this account opened it"
+    if max_lines is not None:
+        if node.get("additions") is None or node.get("deletions") is None:
+            return "GitHub gave no size"
+        if int(node["additions"]) + int(node["deletions"]) > max_lines:  # type: ignore[arg-type]
+            return f"over {max_lines} changed lines"
+    if int((node.get("reviews") or {}).get("totalCount") or 0) or int((node.get("reviewThreads") or {}).get("totalCount") or 0):  # type: ignore[union-attr]
+        return "reviewed"
+    comments = node.get("comments") or {}
+    nodes = [item for item in comments.get("nodes") or [] if item]  # type: ignore[union-attr]
+    if int(comments.get("totalCount") or 0) > len(nodes):  # type: ignore[union-attr]
+        return "a long conversation"
+    for item in nodes:
+        who = item.get("author") or {}
+        if not is_bot(who) and _login(who) != _login(author):
+            return f"@{_login(who)} took part"
+    return ""
 
 
-def reviewed_heads(pr: Mapping[str, object], login: str) -> set[str]:
-    """The heads ``login`` reviewed: those the loop's review markers name and, for a review without one, the commit
-    GitHub gives (GitHub moves that to a later head when a push leaves the diff as it was, so a marker wins)."""
+def engaged(pr: Mapping[str, object]) -> str:
+    """Who besides the author and bots reviewed or commented on ``pr``, or ``""``; a read that does not hold the
+    whole conversation counts as engaged."""
 
-    heads: set[str] = set()
+    if not pr.get("conversation_complete"):
+        return "the conversation is longer than one read returns"
+    author = _login(pr.get("author"))
     for review in pr.get("reviews") or []:  # type: ignore[union-attr]
-        if str(review.get("author") or "").lower() != login.lower():
-            continue
-        head = parse_marker(review.get("body")).get("head")
-        if head:
-            heads.add(str(head))
-        elif review.get("commit"):
-            heads.add(str(review["commit"]))
-    return heads
+        if not is_bot({"login": review.get("author"), "__typename": review.get("author_type")}) \
+                and _login(review.get("author")) != author:
+            return f"@{review.get('author')} reviewed it"
+    for comment in pr.get("comments") or []:  # type: ignore[union-attr]
+        if not comment.get("bot") and _login(comment.get("author")) != author:
+            return f"@{comment.get('author')} took part"
+    return ""
 
 
 def required_green(pr: Mapping[str, object], required: Iterable[str | tuple[str, int | None]] | None) -> bool:
@@ -82,11 +88,10 @@ def required_green(pr: Mapping[str, object], required: Iterable[str | tuple[str,
     return True
 
 
-def pick_problem(pr: Mapping[str, object], *, login: str, site: str, base: str, markers: Iterable[str],
-                 max_lines: int | None, required: Iterable[str | tuple[str, int | None]] | None,
-                 first_refusal: bool) -> str:
-    """Why this worker may not review ``pr`` now, or ``""``. A pull request it already reviewed (first refusal)
-    needs a new head; any other needs to be unreviewed and unclaimed by anyone else."""
+def pick_problem(pr: Mapping[str, object], *, login: str, base: str, max_lines: int | None,
+                 required: Iterable[str | tuple[str, int | None]] | None, claimed: bool) -> str:
+    """Why this account may not review ``pr``'s head now, or ``""``. A pull request it has not claimed must also
+    be free: nobody but its author and bots has reviewed or commented on it."""
 
     if pr.get("state") not in (None, "", "OPEN"):
         return "closed"
@@ -94,26 +99,31 @@ def pick_problem(pr: Mapping[str, object], *, login: str, site: str, base: str, 
         return "a draft"
     if str(pr.get("base") or "") != base:
         return f"targets {pr.get('base')}, not {base}"
-    if str(pr.get("author") or "").lower() == login.lower():
+    if _login(pr.get("author")) == login.lower():
         return "this account opened it"
     if pr.get("in_merge_queue"):
         return "in the merge queue"
-    lines = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
-    if max_lines is not None and lines > max_lines:
-        return f"{lines} changed lines, over the limit of {max_lines}"
-    if str(pr.get("head") or "") in reviewed_heads(pr, login):
-        return "this account reviewed its head"
-    if not first_refusal:
-        others = [review for review in pr.get("reviews") or []  # type: ignore[union-attr]
-                  if str(review.get("author") or "").lower() != login.lower()]
-        if others:
-            return "another account reviewed it"
-        for claim in claims(pr, markers=markers):
-            if not is_ours(claim, login=login, site=site):
-                return f"@{claim.get('author')} claimed its review"
+    if max_lines is not None:
+        if pr.get("additions") is None or pr.get("deletions") is None:
+            return "GitHub gave no size"
+        lines = int(pr["additions"]) + int(pr["deletions"])  # type: ignore[arg-type]
+        if lines > max_lines:
+            return f"{lines} changed lines, over the limit of {max_lines}"
+    if not claimed:
+        taken = engaged(pr)
+        if taken:
+            return taken
     if not required_green(pr, required):
         return "its required checks have not all passed"
     return ""
+
+
+def author_comments(pr: Mapping[str, object]) -> list[str]:
+    """The ids of the pull request's author's comments and reviews, oldest first."""
+
+    author = _login(pr.get("author"))
+    return [str(comment.get("id")) for comment in pr.get("comments") or []  # type: ignore[union-attr]
+            if _login(comment.get("author")) == author]
 
 
 def parse_codeowners(text: str) -> list[tuple[re.Pattern[str], tuple[str, ...]]]:
@@ -130,11 +140,11 @@ def parse_codeowners(text: str) -> list[tuple[re.Pattern[str], tuple[str, ...]]]
             if field.startswith("#"):
                 break
             owners.append(field)
-        rules.append((_pattern(fields[0].replace("\\ ", " ")), tuple(owners)))
+        rules.append((path_pattern(fields[0].replace("\\ ", " ")), tuple(owners)))
     return rules
 
 
-def _pattern(text: str) -> re.Pattern[str]:
+def path_pattern(text: str) -> re.Pattern[str]:
     """A CODEOWNERS (gitignore-style) path pattern as a regular expression over repository-relative paths."""
 
     anchored = text.startswith("/") or "/" in text.rstrip("/")
@@ -163,13 +173,39 @@ def owners_of(path: str, rules: Sequence[tuple[re.Pattern[str], tuple[str, ...]]
     return owners
 
 
+def reserved(paths: Iterable[str], patterns: Iterable[str]) -> str:
+    """The first of ``paths`` that one of the profile's ``skip_paths`` patterns matches, or ``""``."""
+
+    compiled = [path_pattern(pattern) for pattern in patterns]
+    return next((path for path in paths if any(pattern.match(path) for pattern in compiled)), "")
+
+
+def parse_report(text: str) -> dict[str, object]:
+    """The JSON object a review agent answers with, alone or as the last object of its answer; ``{}`` otherwise."""
+
+    text = text.strip()
+    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    for candidate in [text, *reversed(fenced), text[text.find("{"): text.rfind("}") + 1]]:
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def _mark(fields: Mapping[str, object]) -> str:
+    return "<!-- autoform-work " + json.dumps(dict(fields), sort_keys=True, separators=(",", ":")) + " -->"
+
+
 def review_body(text: str, *, verdict: str, login: str, agent: str, guide: str, base: str, head: str, site: str,
-                code_owner: bool) -> str:
+                to: str, code_owner: bool) -> str:
     """The posted review: the agent's findings, a line saying an agent wrote it, the loop's marker, and the
     verdict line last."""
 
     kept = [line for line in str(text).strip().splitlines() if not line.strip().lower().startswith("verdict:")]
-    findings = "\n".join(kept).strip()[:_MAX_REVIEW]
+    findings = "\n".join(kept).strip()[:_MAX_TEXT]
     note = (
         f"This review was written by an AI agent ({agent}) that `autoform work`, AutoformBot's worker loop, runs for "
         f"{login}. It reviewed head `{head}` against `{guide}` as `{base}` has it."
@@ -177,6 +213,11 @@ def review_body(text: str, *, verdict: str, login: str, agent: str, guide: str, 
     if code_owner:
         note += (f" {login} is a code owner of files this pull request changes, so the verdict is posted as a"
                  " comment and the decision stays with them.")
-    mark = "<!-- autoform-work " + json.dumps({"review": verdict, "head": head, "site": site}, sort_keys=True,
-                                              separators=(",", ":")) + " -->"
+    mark = _mark({"review": verdict, "head": head, "site": site, "to": to})
     return f"{findings}\n\n---\n{note}\n{mark}\n\nVerdict: {verdict}\n"
+
+
+def reply_body(text: str, *, login: str, agent: str, head: str, site: str, to: str) -> str:
+    note = f"Written by an AI agent ({agent}) that AutoformBot's worker loop runs for {login}, reviewing this pull request."
+    return f"{str(text).strip()[:_MAX_TEXT]}\n\n---\n{note}\n" + _mark({"review": "reply", "head": head, "site": site,
+                                                                        "to": to}) + "\n"

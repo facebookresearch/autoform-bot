@@ -39,7 +39,7 @@ class CheckSummary:
 @dataclass(frozen=True, slots=True)
 class Action:
     """What a worker should do with one pull request: ``kind`` is ``human``, ``merge-base``, ``fix-review``,
-    ``fix-ci``, ``fix-queue``, ``park``, ``wait``, ``ready`` or ``closed``."""
+    ``fix-ci``, ``park``, ``wait``, ``ready`` or ``closed``."""
 
     kind: str
     reason: str
@@ -146,7 +146,8 @@ def review_verdict(
 def human_comments(
     pr: Mapping[str, object], *, handled: Iterable[str] = (), bots: Iterable[str] = ()
 ) -> list[dict[str, object]]:
-    """People's comments the loop has not handled: not a bot's, not one the loop wrote, not a resolved thread."""
+    """People's comments the loop has not handled: not a bot's, not one the loop wrote, not a resolved thread, and
+    not the text of an approval, which is a verdict rather than a request."""
 
     done, extra = set(handled), set(bots)
     return [
@@ -159,13 +160,27 @@ def human_comments(
              or parse_marker(comment.get("body")).get("review") == "change requested")
         and comment.get("id") not in done
         and not (comment.get("kind") == "line" and comment.get("resolved"))
+        and not (comment.get("kind") == "review" and comment.get("state") == "APPROVED")
     ]
+
+
+def advisory_checks(pr: Mapping[str, object], required: Iterable[str | tuple[str, int | None]] | None,
+            extra: Iterable[str] = ()) -> list[str]:
+    """The names of the checks that are not counted: when the base branch requires checks, every check that is
+    neither required nor in ``extra`` (the review bot's) is advisory; when it requires none, every check counts."""
+
+    names = {item[0] if isinstance(item, tuple) else item for item in (required or ())}
+    if not names:
+        return []
+    keep = names | set(extra)
+    return sorted({key[1] for key in latest_checks(pr)} - keep)
 
 
 def merge_ready(pr: Mapping[str, object], checks: CheckSummary, verdict: Mapping[str, object] | None, *,
                 review_bot: str | None) -> tuple[bool, str]:
     """Whether a maintainer could merge the head as it is, and if not, what it waits for. ``checks`` covers
-    every check, the review bot's own included, and ``verdict`` is the bot's latest verdict on the head."""
+    the checks that count (see advisory_checks), the review bot's own included, and ``verdict`` is the bot's latest
+    verdict on the head."""
 
     if pr.get("draft"):
         return False, "draft"
@@ -229,12 +244,6 @@ def next_action(
         if merges >= max_merges:
             return Action("park", f"it still conflicts with the base branch after {merges} merges")
         return Action("merge-base", "conflicts with the base branch")
-    removed = record.get("queue_removed") or {}
-    if (isinstance(removed, Mapping) and removed.get("head") == head and removed.get("reason") == "failed_checks"
-            and f"queue:{head}" not in handled):
-        if repairs >= max_repairs:
-            return Action("park", f"the merge queue removed it and {repairs} repair rounds are spent")
-        return Action("fix-queue", "the merge queue removed it: a required check failed on its merge group", removed)
     verdict = review_verdict(pr, bot=review_bot, markers=review_markers, commit=str(head))
     if verdict and verdict.get("state") == "CHANGES_REQUESTED" and verdict.get("id") not in handled:
         if repairs >= max_repairs:
@@ -243,13 +252,19 @@ def next_action(
     # Checks of another commit say nothing about the head: no repair, and no head recorded as handled, on them.
     if pr.get("checks_commit") and pr.get("checks_commit") != head:
         return Action("wait", "the checks GitHub returned are for another commit than the head")
-    # The review bot's own checks are never repaired (its verdict stands for them) but must pass to merge.
-    repairable = summarize_checks(pr, required=required, ignore=review_checks)
+    # Only the checks that count are repaired or waited for: advisory ones are reported, never repaired. The review
+    # bot's own checks are never repaired (its verdict stands for them) but must pass to merge.
+    advisory = advisory_checks(pr, required, review_checks)
+    repairable = summarize_checks(pr, required=required, ignore=[*review_checks, *advisory])
     red_on_base = set(base_failures)
     failing = [label for label, name in zip(repairable.failed, repairable.failed_names) if name not in red_on_base]
     if failing and f"ci:{head}" not in handled:
         if repairs >= max_repairs:
             return Action("park", f"checks still fail after {repairs} repair rounds: {', '.join(failing)}")
         return Action("fix-ci", "failed checks: " + ", ".join(failing), failing)
-    ready, why = merge_ready(pr, summarize_checks(pr, required=required), verdict, review_bot=review_bot)
+    ready, why = merge_ready(pr, summarize_checks(pr, required=required, ignore=advisory), verdict,
+                             review_bot=review_bot)
+    failed_advisory = summarize_checks(pr, ignore={key[1] for key in latest_checks(pr)} - set(advisory)).failed
+    if failed_advisory:
+        why += "; advisory checks failed: " + ", ".join(failed_advisory)
     return Action("ready" if ready else "wait", why)

@@ -110,6 +110,9 @@ class Usage:
     transcript: str = ""
     resumes: int = 0
     final_text: str = ""
+    #: The tools and MCP servers the agent reported at start (Claude Code's init event), when it did.
+    tools: list[str] | None = None
+    mcp_servers: list[object] | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -121,6 +124,10 @@ class Usage:
         }
 
 
+# A review agent's only tools: it reads sources on the web, and nothing on the machine.
+REVIEW_TOOLS = ("WebSearch", "WebFetch")
+
+
 def agent_command(
     spec: AgentSpec,
     *,
@@ -128,9 +135,28 @@ def agent_command(
     resume: str | None = None,
     extra_args: Sequence[str] = (),
     budget_usd: float | None = None,
+    restricted: bool = False,
 ) -> list[str]:
-    """The command line that runs ``spec`` without a terminal, reading its prompt from standard input."""
+    """The command line that runs ``spec`` without a terminal, reading its prompt from standard input.
 
+    ``restricted`` (a review) gives Claude Code web search and fetch as its only tools, with no shell, file tool,
+    setting, hook, plugin, skill or MCP server, and none of ``extra_args``; Codex cannot be held to that.
+    """
+
+    if restricted:
+        if spec.backend != "claude":
+            raise AgentError("only Claude Code can run without local tools; a review needs it")
+        tools = ",".join(REVIEW_TOOLS)
+        command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--safe-mode",
+                   "--tools", tools, "--allowedTools", tools, "--strict-mcp-config", "--disable-slash-commands",
+                   "--permission-mode", "dontAsk"]
+        if spec.model:
+            command += ["--model", spec.model]
+        if spec.effort:
+            command += ["--effort", spec.effort]
+        if budget_usd is not None:
+            command += ["--max-budget-usd", f"{budget_usd:g}"]
+        return command + (["--resume", resume] if resume else [])
     if spec.backend == "claude":
         command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
         if spec.model:
@@ -236,6 +262,9 @@ def parse_usage(backend: str, transcript: Path, price: Price | None = None) -> U
         if not isinstance(event, dict):
             continue
         kind = event.get("type")
+        if backend == "claude" and kind == "system" and event.get("subtype") == "init":
+            usage.tools = [str(tool) for tool in event.get("tools") or []]
+            usage.mcp_servers = list(event.get("mcp_servers") or [])
         if backend == "claude" and kind == "result":
             tokens = event.get("usage") or {}
             usage.segments += 1
@@ -317,7 +346,7 @@ class AgentRunner:
             lean_probe.end_session(session)
 
     def run(self, spec: AgentSpec, prompt: str, *, cwd: Path, transcript: Path, timeout: float,
-            budget_usd: float | None = None) -> Usage:
+            budget_usd: float | None = None, restricted: bool = False) -> Usage:
         transcript.parent.mkdir(parents=True, exist_ok=True)
         transcript.with_suffix(".prompt.md").write_text(prompt, encoding="utf-8")
         start = time.monotonic()
@@ -332,7 +361,7 @@ class AgentRunner:
                 usage.timed_out = True
                 break
             command = agent_command(spec, cwd=cwd, resume=session, extra_args=self.extra_args.get(spec.backend, ()),
-                                    budget_usd=budget_usd)
+                                    budget_usd=budget_usd, restricted=restricted)
             status = self._run_once(command, text, cwd=cwd, transcript=transcript, timeout=left)
             usage = parse_usage(spec.backend, transcript, self.price)
             usage.model, usage.exit_status, usage.resumes = spec.model, status, attempt

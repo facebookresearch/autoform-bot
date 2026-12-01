@@ -19,11 +19,11 @@ PROJECT_PROFILE = Path(".autoform") / "work.toml"
 _BUILT_IN = Path(__file__).resolve().parent / "profiles"
 _PHASES = ("statement", "proof")
 _SECTIONS: dict[str, frozenset[str]] = {
-    "tasks": frozenset({"command", "tasks_option", "taken_module", "phases", "claims_repo"}),
+    "tasks": frozenset({"command", "tasks_option", "taken_module", "phases", "claims_repo", "claim_issues"}),
     "verify": frozenset({"commands", "publish_check", "publish_check_public", "statement_fidelity", "forbidden"}),
     "pull_request": frozenset({"branch_prefix", "body_lines", "blueprint", "claim"}),
-    "review": frozenset({"bot", "markers", "checks", "guide", "claim", "claim_markers", "max_lines"}),
-    "merge": frozenset({"command"}),
+    "review": frozenset({"bot", "markers", "checks", "guide", "claim", "skip_paths", "max_lines"}),
+    "merge": frozenset({"check", "command", "handoff"}),
     "agent": frozenset({"instructions"}),
 }
 DEFAULT_REVIEW_CLAIM = "I am reviewing this pull request."
@@ -43,6 +43,8 @@ class Profile:
     taken_module: str | None = None
     phases: tuple[str, ...] = _PHASES
     claims_repo: str | None = None
+    #: Open issues whose title starts with this text claim the tasks they name.
+    claim_issues: str | None = None
     verify_commands: tuple[tuple[str, ...], ...] = ()
     publish_check: tuple[str, ...] | None = None
     publish_check_public: str | None = None
@@ -59,13 +61,16 @@ class Profile:
     instructions_path: Path | None = None
     #: ``"draft"``: an author attempt claims its task with a draft pull request first.
     pr_claim: str | None = None
-    #: The review job, on when ``review_guide`` names the project's review guide.
-    review_guide: str | None = None
+    #: The review job, on when ``review_guide`` names the project's review guide (and the files it relies on).
+    review_guide: tuple[str, ...] = ()
     review_claim: str = DEFAULT_REVIEW_CLAIM
-    review_claim_markers: tuple[str, ...] = ()
+    review_skip_paths: tuple[str, ...] = ()
     review_max_lines: int | None = None
-    #: The queue job's command, run from a clean checkout of the base branch.
+    #: The queue job, on with ``merge_check``: a read-only command printing a JSON verdict, then ``merge_command``,
+    #: which queues; ``merge_handoff`` names the checks of the verdict that only a maintainer can clear.
+    merge_check: tuple[str, ...] | None = None
     merge_command: tuple[str, ...] | None = None
+    merge_handoff: tuple[str, ...] = ()
 
 
 def _strings(value: object, where: str) -> tuple[str, ...]:
@@ -126,9 +131,12 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
     claim = optional_string(pull_request, "claim", "[pull_request] claim")
     if claim not in (None, "draft"):
         raise ProfileError(f"{source}: [pull_request] claim must be \"draft\"")
-    guide = optional_string(review, "guide", "[review] guide")
-    if guide is not None and (guide.startswith("/") or ".." in Path(guide).parts):
-        raise ProfileError(f"{source}: [review] guide must be a path relative to the repository root")
+    guide = review.get("guide", [])
+    guides = (guide,) if isinstance(guide, str) else _strings(guide, f"{source}: [review] guide")
+    if any(not name.strip() or name.startswith("/") or ".." in Path(name).parts for name in guides):
+        raise ProfileError(f"{source}: [review] guide must name files relative to the repository root")
+    if merge and "check" not in merge:
+        raise ProfileError(f"{source}: [merge] needs check, the read-only command whose verdict decides")
     max_lines = review.get("max_lines")
     if max_lines is not None and (not isinstance(max_lines, int) or isinstance(max_lines, bool) or max_lines < 1):
         raise ProfileError(f"{source}: [review] max_lines must be a positive whole number")
@@ -169,11 +177,14 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
         instructions=instructions,
         instructions_path=instructions_path,
         pr_claim=claim,
-        review_guide=guide,
+        claim_issues=optional_string(tasks, "claim_issues", "[tasks] claim_issues"),
+        review_guide=guides,
         review_claim=optional_string(review, "claim", "[review] claim") or DEFAULT_REVIEW_CLAIM,
-        review_claim_markers=_strings(review.get("claim_markers", []), f"{source}: [review] claim_markers"),
+        review_skip_paths=_strings(review.get("skip_paths", []), f"{source}: [review] skip_paths"),
         review_max_lines=max_lines,
+        merge_check=None if "check" not in merge else _command(merge["check"], f"{source}: [merge] check"),
         merge_command=None if merge_command is None else _command(merge_command, f"{source}: [merge] command"),
+        merge_handoff=_strings(merge.get("handoff", []), f"{source}: [merge] handoff"),
     )
 
 

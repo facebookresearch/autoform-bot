@@ -125,7 +125,8 @@ def test_a_checkout_profile_wins_over_the_built_in_one_and_an_explicit_one_wins_
         profile_text(pull_request="claim = 'issue'"),
         profile_text(review="max_lines = 0"),
         profile_text(review="guide = '../REVIEWING.md'"),
-        profile_text(merge="command = []"),
+        profile_text(merge="check = []"),
+        profile_text(merge="command = ['x']"),
         profile_text(merge="cmd = ['x']"),
     ],
 )
@@ -135,15 +136,19 @@ def test_a_profile_with_a_wrong_key_or_value_is_refused(tmp_path, text):
 
 
 def test_the_jobs_opt_in_through_the_profile_and_default_off(tmp_path):
-    assert Profile().merge_command is None and Profile().review_guide is None and Profile().pr_claim is None
+    assert Profile().merge_check is None and Profile().review_guide == () and Profile().pr_claim is None
     profile = parse_profile(profile_text(
+        tasks='claim_issues = "[Claim]"',
         pull_request='claim = "draft"',
-        review='guide = "REVIEWING.md"\nclaim = "Mine."\nclaim_markers = ["atlas-review-claim"]\nmax_lines = 400',
-        merge='command = ["python3", "-I", "scripts/queue/preflight.py", "{number}", "--enqueue"]',
+        review='guide = ["REVIEWING.md", "CONTRIBUTING.md"]\nclaim = "Mine."\nskip_paths = [".github/"]\nmax_lines = 400',
+        merge='check = ["preflight", "{number}", "--json"]\ncommand = ["preflight", "{number}", "--enqueue"]\n'
+              'handoff = ["fork", "codex"]',
     ), source="test", base_dir=tmp_path)
-    assert profile.pr_claim == "draft" and profile.review_guide == "REVIEWING.md" and profile.review_claim == "Mine."
-    assert profile.review_claim_markers == ("atlas-review-claim",) and profile.review_max_lines == 400
-    assert profile.merge_command == ("python3", "-I", "scripts/queue/preflight.py", "{number}", "--enqueue")
+    assert profile.pr_claim == "draft" and profile.review_guide == ("REVIEWING.md", "CONTRIBUTING.md")
+    assert profile.review_claim == "Mine." and profile.review_skip_paths == (".github/",)
+    assert profile.review_max_lines == 400 and profile.claim_issues == "[Claim]"
+    assert profile.merge_check == ("preflight", "{number}", "--json") and profile.merge_handoff == ("fork", "codex")
+    assert parse_profile(profile_text(review='guide = "REVIEWING.md"'), source="t").review_guide == ("REVIEWING.md",)
 
 
 def test_only_and_skip_leave_the_kinds_of_job_named():
@@ -338,15 +343,24 @@ def test_a_round_takes_a_person_first_then_a_conflict_then_a_change_request_then
     assert decide(pr(reviews=[bot_review("APPROVED")], checks=[check("build"), check("codex-verdict")])).kind == "ready"
 
 
-def test_a_queued_pull_request_is_left_alone_and_a_removal_by_its_merge_group_is_repaired():
+def test_a_queued_pull_request_is_left_alone():
     person = {"id": "issue:1", "kind": "comment", "author": "alice", "bot": False, "body": "?"}
     assert decide(pr(in_merge_queue=True, comments=[person], mergeable="CONFLICTING")).kind == "wait"
-    removed = {"queue_removed": {"head": "h1", "reason": "failed_checks"}}
-    assert decide(pr(), removed).kind == "fix-queue"
-    assert decide(pr(), {**removed, "handled": ["queue:h1"]}).kind != "fix-queue"
-    assert decide(pr(head="h2"), removed).kind != "fix-queue"
-    assert decide(pr(), {"queue_removed": {"head": "h1", "reason": "manual"}}).kind != "fix-queue"
-    assert decide(pr(), {**removed, "repairs": 3}).kind == "park"
+
+
+def test_only_required_checks_are_repaired_or_waited_for_and_an_approval_asks_for_nothing():
+    green = [check("build"), check("codex-verdict")]
+    advisory = pr(checks=[*green, check("Blueprint Pages", "FAILURE")], reviews=[bot_review("APPROVED")])
+    action = decide(advisory)
+    assert action.kind == "ready" and "advisory checks failed: CI / Blueprint Pages" in action.reason
+    # The review bot's own checks still must pass, and with nothing required every check counts, as before.
+    assert decide(pr(checks=[check("build"), check("codex-verdict", "FAILURE")], reviews=[bot_review("APPROVED")])).kind == "wait"
+    assert decide(advisory, required=set()).kind == "fix-ci"
+    approval = {"id": "review:7", "kind": "review", "author": "carol", "bot": False, "state": "APPROVED",
+                "body": "Looks good"}
+    asks = dict(approval, id="review:8", state="COMMENTED", body="Why this bound?")
+    assert decide(pr(checks=green, reviews=[bot_review("APPROVED")], comments=[approval])).kind == "ready"
+    assert decide(pr(checks=green, reviews=[bot_review("APPROVED")], comments=[asks])).kind == "human"
 
 
 def test_another_worker_s_change_request_asks_for_changes_and_its_other_notes_do_not():
@@ -359,35 +373,70 @@ def test_another_worker_s_change_request_asks_for_changes_and_its_other_notes_do
     assert [comment["id"] for comment in people] == ["review:9"]
 
 
-def test_review_picking_skips_what_is_not_free_and_the_first_claim_stands():
+def test_review_picking_takes_only_what_nobody_but_its_author_and_bots_engaged_with():
     from autoform_cli.work_loop import review
 
-    claim = {"id": "issue:20", "kind": "comment", "author": "me", "created_at": "2026-01-02T00:00:00Z",
-             "body": '<!-- autoform-work {"review":"claim","site":"me-a"} -->'}
-    rival = {"id": "issue:19", "kind": "comment", "author": "bob", "created_at": "2026-01-01T00:00:00Z",
-             "body": "Taking it. <!-- atlas-review-claim -->"}
-    base = pr(base="main", author="alice", additions=10, deletions=2)
+    base = pr(base="main", author="alice", additions=10, deletions=2, conversation_complete=True)
 
-    def problem(value, first_refusal=False, **options):
-        return review.pick_problem(value, login="me", site="me-a", base="main", markers=["atlas-review-claim"],
-                                   max_lines=options.get("max_lines", 100), required={"build"},
-                                   first_refusal=first_refusal)
+    def problem(value, claimed=False, max_lines=100):
+        return review.pick_problem(value, login="me", base="main", max_lines=max_lines, required={"build"},
+                                   claimed=claimed)
 
-    assert problem(base) == ""
-    assert problem({**base, "comments": [claim]}) == ""
-    assert "claimed" in problem({**base, "comments": [claim, rival]})
-    assert review.claims({**base, "comments": [claim, rival]}, markers=["atlas-review-claim"])[0]["author"] == "bob"
+    bot = {"id": "issue:1", "kind": "comment", "author": "meta-cla", "bot": True, "body": "CLA"}
+    own = {"id": "issue:2", "kind": "comment", "author": "alice", "bot": False, "body": "Ready."}
+    other = {"id": "issue:3", "kind": "comment", "author": "bob", "bot": False, "body": "Mine."}
+    assert problem({**base, "comments": [bot, own]}) == ""
+    assert "@bob" in problem({**base, "comments": [other]})
+    assert "@bob" in problem({**base, "reviews": [{"author": "bob", "author_type": "User", "state": "COMMENTED"}]})
+    assert problem({**base, "reviews": [{"author": "github-actions", "author_type": "Bot", "state": "COMMENTED"}]}) == ""
+    assert "longer than one read" in problem({**base, "conversation_complete": False})
+    # A pull request this login claimed is its own: others' engagement since does not matter.
+    assert problem({**base, "comments": [other]}, claimed=True) == ""
     assert "opened it" in problem({**base, "author": "Me"})
-    assert "over the limit" in problem(base, max_lines=11)
+    assert "over the limit" in problem(base, max_lines=11) and problem(base, max_lines=12) == ""
+    assert "no size" in problem({**base, "additions": None})
     assert "draft" in problem({**base, "draft": True})
     assert "required checks" in problem({**base, "checks": [check("build", "FAILURE")]})
     assert "required checks" in problem({**base, "checks": [check("lint")]})
-    assert "another account" in problem({**base, "reviews": [{"author": "bob", "state": "COMMENTED", "body": ""}]})
-    # First refusal: a pull request this account reviewed waits for a new head, whatever others did meanwhile.
-    mine = {"author": "me", "state": "CHANGES_REQUESTED", "commit": "h2",
-            "body": 'x <!-- autoform-work {"head":"h0","review":"change requested","site":"me-a"} -->'}
-    assert problem({**base, "reviews": [mine], "comments": [rival]}, first_refusal=True) == ""
-    assert "reviewed its head" in problem({**base, "head": "h0", "reviews": [mine]}, first_refusal=True)
+    search = {"isDraft": False, "author": {"login": "alice"}, "additions": 1, "deletions": 1,
+              "comments": {"totalCount": 1, "nodes": [{"author": {"login": "meta-cla", "__typename": "Bot"}}]},
+              "reviews": {"totalCount": 0}, "reviewThreads": {"totalCount": 0}}
+    assert review.search_problem(search, login="me", max_lines=10) == ""
+    assert review.search_problem({**search, "comments": {"totalCount": 11, "nodes": []}}, login="me", max_lines=10)
+    assert review.search_problem({**search, "reviews": {"totalCount": 1}}, login="me", max_lines=10) == "reviewed"
+
+
+def test_reserved_paths_secrets_reports_and_restricted_agents():
+    from autoform_cli.work_loop import review
+    from autoform_cli.work_loop.agents import AgentError, agent_command
+    from autoform_cli.work_loop.github import GitHubError, refuse_secrets
+
+    patterns = [".github/", "scripts/", "CONTRIBUTING.md", "lean-toolchain"]
+    assert review.reserved(["MathlibExt/A.lean", "scripts/x.py"], patterns) == "scripts/x.py"
+    assert review.reserved(["docs/CONTRIBUTING.md"], patterns) == "docs/CONTRIBUTING.md"
+    assert review.reserved(["MathlibExt/scripts.lean", "blueprint/a.md"], patterns) == ""
+    for secret in ("ghp_" + "a" * 36, "github_pat_" + "b" * 30, "-----BEGIN OPENSSH PRIVATE KEY-----",
+                   "AKIA" + "C" * 16):
+        with pytest.raises(GitHubError):
+            refuse_secrets("fine", f"see {secret} here")
+    refuse_secrets("ghp is a word; AKIA too short", None)
+    assert review.parse_report('Done.\n```json\n{"action": "review", "verdict": "approved"}\n```') == {
+        "action": "review", "verdict": "approved"}
+    assert review.parse_report("no json") == {}
+    command = agent_command(AgentSpec("claude", "opus"), cwd=Path("."), extra_args=["--tools", "Bash"], restricted=True)
+    assert command[command.index("--tools") + 1] == "WebSearch,WebFetch" and "Bash" not in command
+    assert "--restricted" in command and "--dangerously-skip-permissions" not in command
+    with pytest.raises(AgentError):
+        agent_command(AgentSpec("codex"), cwd=Path("."), restricted=True)
+
+
+@posix_only
+def test_review_records_belong_to_one_repository_and_login(tmp_path):
+    first = make_worker(tmp_path, login="me")
+    other = make_worker(tmp_path, login="you")
+    third = make_worker(tmp_path, login="me", repository="o/other")
+    first.update_review(7, claimed_at="2026-01-01T00:00:00Z")
+    assert first.claimed() == [7] and other.claimed() == [] and third.claimed() == []
 
 
 def test_codeowners_rules_match_as_github_does_and_the_last_match_wins():
@@ -411,11 +460,13 @@ def test_a_posted_review_ends_with_its_verdict_and_says_an_agent_wrote_it():
     from autoform_cli.work_loop import review
 
     body = review.review_body("1. `A.lean` line 3: wrong bound.\nVerdict: approved", verdict="change requested",
-                              login="me", agent="Codex", guide="REVIEWING.md", base="main", head="abc", site="me-a",
-                              code_owner=True)
+                              login="me", agent="Claude Code", guide="REVIEWING.md", base="main", head="abc",
+                              site="me-a", to="", code_owner=True)
     assert body.rstrip().splitlines()[-1] == "Verdict: change requested" and body.count("Verdict:") == 1
-    assert "written by an AI agent (Codex)" in body and "code owner" in body
-    assert parse_marker(body) == {"head": "abc", "review": "change requested", "site": "me-a"}
+    assert "written by an AI agent (Claude Code)" in body and "code owner" in body
+    assert parse_marker(body) == {"head": "abc", "review": "change requested", "site": "me-a", "to": ""}
+    reply = review.reply_body("It does.", login="me", agent="Claude Code", head="abc", site="me-a", to="issue:9")
+    assert parse_marker(reply) == {"head": "abc", "review": "reply", "site": "me-a", "to": "issue:9"}
 
 
 def test_a_handled_or_stale_change_request_is_not_fixed_again():
@@ -446,7 +497,7 @@ def test_a_spent_repair_budget_parks_the_pull_request_but_a_person_is_still_answ
         ({"draft": True}, "draft"),
         ({"checks": [check("build", "", status="QUEUED")]}, "waiting for checks"),
         ({"checks": []}, "waiting for checks"),
-        ({"checks": [check("build"), check("x", "ACTION_REQUIRED")]}, "maintainer"),
+        ({"checks": [check("build", "ACTION_REQUIRED")]}, "maintainer"),
         ({"checks": [check("build", "CANCELLED")]}, "re-run"),
         ({"reviews": []}, "review of the head"),
         ({"reviews": [bot_review("APPROVED", commit="older")]}, "review of the head"),
@@ -491,8 +542,8 @@ def test_a_reviewer_with_a_user_account_is_never_taken_for_a_person():
 
 def test_a_check_red_on_the_base_is_matched_by_its_own_name_not_by_its_label():
     value = pr(checks=[check("ci / build", "FAILURE", workflow="CI")], reviews=[bot_review("APPROVED")])
-    assert decide(value, base_failures={"ci / build"}).kind == "wait"
-    assert decide(value, base_failures={"build"}).kind == "fix-ci"
+    assert decide(value, required={"ci / build"}, base_failures={"ci / build"}).kind == "wait"
+    assert decide(value, required={"ci / build"}, base_failures={"build"}).kind == "fix-ci"
 
 
 def test_merge_ready_waits_for_a_first_check_and_for_a_queued_rerun():
@@ -984,7 +1035,9 @@ def test_a_dry_run_records_no_closed_pull_request(tmp_path):
         worker = make_worker(tmp_path / str(dry_run), github=GitHubStub(), dry_run=dry_run)
         worker.board = type("Board", (), {"release": lambda self, key: True})()
         worker.state.update_pr(9, claim=ARTICLE_ID, worker="w1")
-        assert worker.loop_pull_requests() == []
+        assert worker.loop_pull_requests() == [] and worker.state.pr_record(9).get("closed") is None
+        # A round records closures only when it writes: never in a dry run.
+        assert worker.loop_pull_requests(record=not dry_run) == []
         assert worker.state.pr_record(9).get("closed") == closed
 
 
@@ -1024,6 +1077,7 @@ def test_a_withheld_reply_is_not_an_answer_and_a_delivered_one_is_not_posted_twi
 
     refusing = make_worker(tmp_path / "a", github=GitHubStub(),
                            profile=Profile(publish_check=(sys.executable, "-c", "raise SystemExit(1)")))
+    refusing.base_checkout = lambda: tmp_path  # the check runs from the base branch's checkout
     assert refusing.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is False
     assert comments == []
     worker = make_worker(tmp_path / "b", github=GitHubStub())

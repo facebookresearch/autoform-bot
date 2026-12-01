@@ -8,7 +8,6 @@ import json
 import os
 import signal
 import sys
-import tempfile
 import time
 import uuid
 from collections.abc import Sequence
@@ -257,7 +256,7 @@ def _run(args: argparse.Namespace) -> int:
     repository, base_branch = str(info["full_name"]), str(info.get("default_branch") or "main")
     profile = load_profile(checkout, repository, args.profile)
     jobs = jobs_of(args)
-    for kind, key, value in (("queue", "[merge] command", profile.merge_command),
+    for kind, key, value in (("queue", "[merge] check", profile.merge_check),
                              ("review", "[review] guide", profile.review_guide)):
         if not value and any(kind in group for group in (args.only or [])):
             print(f"autoform work: the profile ({profile.source}) has no {key}, so the {kind} job does nothing",
@@ -282,7 +281,8 @@ def _run(args: argparse.Namespace) -> int:
     worker_id = f"{login}-{shared.site_id()}-w{index}"
     fork = args.fork or github.fork_of(repository)
     if fork is None:
-        if args.dry_run:
+        # Only authoring pushes branches: no other job, and no dry run, creates a fork.
+        if args.dry_run or "author" not in jobs:
             fork = f"{login}/{repository.split('/', 1)[1]}"
         else:
             fork = github.create_fork(repository)
@@ -293,6 +293,15 @@ def _run(args: argparse.Namespace) -> int:
     state = State(state_dir, worker=worker_id, run=run_id)
     if args.budget is None and args.loop:
         print("autoform work: no --budget: the agents run until you stop the loop", file=sys.stderr, flush=True)
+    agent = agents[(index - 1) % len(agents)]
+    if "review" in jobs and profile.review_guide and agent.backend != "claude":
+        jobs = jobs - {"review"}
+        print(f"autoform work: {worker_id} leaves the review job out: a review runs with web tools only, which "
+              "Claude Code can be held to and Codex cannot", file=sys.stderr, flush=True)
+    tasks_override = args.tasks_override
+    if tasks_override and "://" not in tasks_override and Path(tasks_override).exists():
+        # The picker runs from the base checkout, so a local task file is named by its absolute path.
+        tasks_override = str(Path(tasks_override).resolve())
     settings = Settings(
         repository=repository,
         checkout=checkout,
@@ -302,13 +311,13 @@ def _run(args: argparse.Namespace) -> int:
         login=login,
         author=gitops.identity(checkout),
         plugin_root=PLUGIN_ROOT,
-        agent=agents[(index - 1) % len(agents)],
+        agent=agent,
         worker_id=worker_id,
         run_id=run_id,
         branch_prefix=profile_prefix,
         loop=args.loop,
         dry_run=args.dry_run,
-        tasks_override=args.tasks_override,
+        tasks_override=tasks_override,
         only_task=args.only_task,
         phases=tuple(args.phase) or profile.phases,
         budget=args.budget,
@@ -448,17 +457,17 @@ def _dashboard(args: argparse.Namespace) -> int:
         author = gitops.identity(checkout)
     except GitError:
         author = ("", "")
-    with tempfile.TemporaryDirectory(prefix="autoform-work-dashboard-") as scratch:
-        # Without state yet, nothing is written where `work run` will keep it.
-        state = State(root if root.is_dir() else Path(scratch), worker="dashboard")
-        settings = Settings(
-            repository=repository, checkout=checkout, base_branch=base_branch, push_repository=fork,
-            claims_repo=profile.claims_repo or gitops.remote_url(fork), login=login, author=author,
-            plugin_root=PLUGIN_ROOT, agent=AgentSpec("claude"), worker_id=f"{login}-{state.site_id()}-w0",
-            run_id="dashboard", branch_prefix=profile.branch_prefix, dry_run=True, phases=profile.phases,
-        )
-        plan = Worker(settings, profile, state, github).plan()
-    report = status_report(root) if root.is_dir() else None
+    # It writes nothing to GitHub; locally it keeps the base checkout the task picker runs from in the state.
+    state = State(root, worker="dashboard")
+    agent = AgentSpec("claude" if lean_probe.find_program("claude") or not lean_probe.find_program("codex") else "codex")
+    settings = Settings(
+        repository=repository, checkout=checkout, base_branch=base_branch, push_repository=fork,
+        claims_repo=profile.claims_repo or gitops.remote_url(fork), login=login, author=author,
+        plugin_root=PLUGIN_ROOT, agent=agent, worker_id=f"{login}-{state.site_id()}-w0",
+        run_id="dashboard", branch_prefix=profile.branch_prefix, dry_run=True, phases=profile.phases,
+    )
+    plan = Worker(settings, profile, state, github).plan()
+    report = status_report(root)
     data = {"schema": "autoform-work-dashboard/v1", "repository": repository, "login": login,
             "profile": profile.source, **plan, "status": report}
     if getattr(args, "json", False):
@@ -474,10 +483,7 @@ def _dashboard(args: argparse.Namespace) -> int:
         job = plan["jobs"][kind]  # type: ignore[index]
         print(f"  {kind:<7} {job['summary']}")
     print("")
-    if report is None:
-        print(f"State: none yet ({root})")
-    else:
-        print_status(report)
+    print_status(report)
     return 0
 
 
@@ -538,7 +544,7 @@ def doctor_command(args: argparse.Namespace) -> int:
                 f'git -C {checkout} config user.name "Your Name" && git -C {checkout} config user.email you@example.com')
     agents = [name for name in ("claude", "codex") if lean_probe.find_program(name)]
     if agents:
-        add("agents", "ok", ", ".join(agents) + " found (each must be logged in)")
+        add("agents", "ok", ", ".join(agents) + " on PATH (not checked: that each is logged in)")
     else:
         add("agents", "fail", "neither claude nor codex is on PATH",
             "install Claude Code (`claude`) or Codex (`codex`) and log in to it")
@@ -566,9 +572,12 @@ def doctor_command(args: argparse.Namespace) -> int:
         try:
             # Without the repository, only AutoformBot's built-in profiles go unread.
             profile = load_profile(checkout, repository, args.profile)
-            jobs = ["fix", *(["queue"] if profile.merge_command else []), *(["review"] if profile.review_guide else []),
+            jobs = ["fix", *(["queue"] if profile.merge_check else []), *(["review"] if profile.review_guide else []),
                     "author" + (" (draft claim)" if profile.pr_claim == "draft" else "")]
             add("profile", "ok", f"{profile.source}: jobs {', '.join(jobs)}")
+            if profile.review_guide and "claude" not in agents:
+                add("review", "warn", "the review job runs only with Claude Code, which can be held to web tools; "
+                    "Codex cannot, so a Codex worker leaves the job out", "install Claude Code (`claude`) to review")
         except ProfileError as error:
             add("profile", "fail", str(error)[:500], "fix the profile, or pass --profile FILE")
     if github is not None and repository:
@@ -580,7 +589,7 @@ def doctor_command(args: argparse.Namespace) -> int:
             if fork:
                 add("fork", "ok", fork)
             else:
-                add("fork", "warn", "none yet: `autoform work run` forks the repository on its first push",
+                add("fork", "warn", "none yet: `autoform work run` forks the repository when it starts with the author job",
                     f"gh repo fork {repository} --clone=false, or pass --fork OWNER/NAME")
     failed = any(check["status"] == "fail" for check in checks)
     if args.json:
