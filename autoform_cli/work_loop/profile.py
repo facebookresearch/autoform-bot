@@ -21,10 +21,12 @@ _PHASES = ("statement", "proof")
 _SECTIONS: dict[str, frozenset[str]] = {
     "tasks": frozenset({"command", "tasks_option", "taken_module", "phases", "claims_repo"}),
     "verify": frozenset({"commands", "publish_check", "publish_check_public", "statement_fidelity", "forbidden"}),
-    "pull_request": frozenset({"branch_prefix", "body_lines", "blueprint"}),
-    "review": frozenset({"bot", "markers", "checks"}),
+    "pull_request": frozenset({"branch_prefix", "body_lines", "blueprint", "claim"}),
+    "review": frozenset({"bot", "markers", "checks", "guide", "claim", "claim_markers", "max_lines"}),
+    "merge": frozenset({"command"}),
     "agent": frozenset({"instructions"}),
 }
+DEFAULT_REVIEW_CLAIM = "I am reviewing this pull request."
 
 
 class ProfileError(ValueError):
@@ -53,6 +55,17 @@ class Profile:
     review_markers: tuple[str, ...] = ()
     review_checks: tuple[str, ...] = ()
     instructions: str = ""
+    #: The instructions file, when the profile names one; a review reads it as the base branch has it.
+    instructions_path: Path | None = None
+    #: ``"draft"``: an author attempt claims its task with a draft pull request first.
+    pr_claim: str | None = None
+    #: The review job, on when ``review_guide`` names the project's review guide.
+    review_guide: str | None = None
+    review_claim: str = DEFAULT_REVIEW_CLAIM
+    review_claim_markers: tuple[str, ...] = ()
+    review_max_lines: int | None = None
+    #: The queue job's command, run from a clean checkout of the base branch.
+    merge_command: tuple[str, ...] | None = None
 
 
 def _strings(value: object, where: str) -> tuple[str, ...]:
@@ -87,7 +100,7 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
         extra = sorted(set(table) - keys)
         if extra:
             raise ProfileError(f"{source}: unknown key in [{section}]: {', '.join(extra)}")
-    tasks, verify = data.get("tasks", {}), data.get("verify", {})
+    tasks, verify, merge = data.get("tasks", {}), data.get("verify", {}), data.get("merge", {})
     pull_request, review, agent = data.get("pull_request", {}), data.get("review", {}), data.get("agent", {})
 
     def optional_string(table: dict, key: str, where: str) -> str | None:
@@ -110,7 +123,16 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
     prefix = pull_request.get("branch_prefix", "autoform-work/")
     if not isinstance(prefix, str) or not prefix.endswith("/") or prefix.startswith("/") or ".." in prefix:
         raise ProfileError(f"{source}: [pull_request] branch_prefix must be a relative ref prefix ending in '/'")
-    instructions = ""
+    claim = optional_string(pull_request, "claim", "[pull_request] claim")
+    if claim not in (None, "draft"):
+        raise ProfileError(f"{source}: [pull_request] claim must be \"draft\"")
+    guide = optional_string(review, "guide", "[review] guide")
+    if guide is not None and (guide.startswith("/") or ".." in Path(guide).parts):
+        raise ProfileError(f"{source}: [review] guide must be a path relative to the repository root")
+    max_lines = review.get("max_lines")
+    if max_lines is not None and (not isinstance(max_lines, int) or isinstance(max_lines, bool) or max_lines < 1):
+        raise ProfileError(f"{source}: [review] max_lines must be a positive whole number")
+    instructions, instructions_path = "", None
     if (name := optional_string(agent, "instructions", "[agent] instructions")) is not None:
         if base_dir is None:
             raise ProfileError(f"{source}: [agent] instructions needs the profile's directory")
@@ -118,11 +140,12 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
         if not path.is_relative_to(base_dir.resolve()):
             raise ProfileError(f"{source}: [agent] instructions must stay in the profile's directory")
         try:
-            instructions = path.read_text(encoding="utf-8")
+            instructions, instructions_path = path.read_text(encoding="utf-8"), path
         except OSError as error:
             raise ProfileError(f"{source}: cannot read [agent] instructions {name}: {error}") from None
     task_command = tasks.get("command")
     publish_check = verify.get("publish_check")
+    merge_command = merge.get("command")
     return Profile(
         source=source,
         task_command=None if task_command is None else _command(task_command, f"{source}: [tasks] command"),
@@ -144,6 +167,13 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
         review_markers=_strings(review.get("markers", []), f"{source}: [review] markers"),
         review_checks=_strings(review.get("checks", []), f"{source}: [review] checks"),
         instructions=instructions,
+        instructions_path=instructions_path,
+        pr_claim=claim,
+        review_guide=guide,
+        review_claim=optional_string(review, "claim", "[review] claim") or DEFAULT_REVIEW_CLAIM,
+        review_claim_markers=_strings(review.get("claim_markers", []), f"{source}: [review] claim_markers"),
+        review_max_lines=max_lines,
+        merge_command=None if merge_command is None else _command(merge_command, f"{source}: [merge] command"),
     )
 
 

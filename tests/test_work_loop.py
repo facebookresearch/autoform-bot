@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import random
@@ -40,6 +41,15 @@ def git(cwd: Path, *args: str) -> str:
 
 
 # ---------------------------------------------------------------- command line
+
+
+@pytest.mark.parametrize("command", ["dashboard", "doctor"])
+def test_the_dashboard_and_doctor_commands_parse(command):
+    from autoform_cli.__main__ import main
+
+    with pytest.raises(SystemExit) as raised:
+        main(["work", command, "--help"])
+    assert raised.value.code == 0
 
 
 def test_work_shorthand_runs_the_loop_and_leaves_other_work_commands_alone():
@@ -112,11 +122,42 @@ def test_a_checkout_profile_wins_over_the_built_in_one_and_an_explicit_one_wins_
         profile_text(verify="statement_fidelity = 'yes'"),
         profile_text(agent="instructions = '../outside.md'"),
         profile_text(mystery="x = 1"),
+        profile_text(pull_request="claim = 'issue'"),
+        profile_text(review="max_lines = 0"),
+        profile_text(review="guide = '../REVIEWING.md'"),
+        profile_text(merge="command = []"),
+        profile_text(merge="cmd = ['x']"),
     ],
 )
 def test_a_profile_with_a_wrong_key_or_value_is_refused(tmp_path, text):
     with pytest.raises(ProfileError):
         parse_profile(text, source="test", base_dir=tmp_path)
+
+
+def test_the_jobs_opt_in_through_the_profile_and_default_off(tmp_path):
+    assert Profile().merge_command is None and Profile().review_guide is None and Profile().pr_claim is None
+    profile = parse_profile(profile_text(
+        pull_request='claim = "draft"',
+        review='guide = "REVIEWING.md"\nclaim = "Mine."\nclaim_markers = ["atlas-review-claim"]\nmax_lines = 400',
+        merge='command = ["python3", "-I", "scripts/queue/preflight.py", "{number}", "--enqueue"]',
+    ), source="test", base_dir=tmp_path)
+    assert profile.pr_claim == "draft" and profile.review_guide == "REVIEWING.md" and profile.review_claim == "Mine."
+    assert profile.review_claim_markers == ("atlas-review-claim",) and profile.review_max_lines == 400
+    assert profile.merge_command == ("python3", "-I", "scripts/queue/preflight.py", "{number}", "--enqueue")
+
+
+def test_only_and_skip_leave_the_kinds_of_job_named():
+    from autoform_cli.work_loop.cli import jobs_of
+    from autoform_cli.work_loop.worker import WorkerError
+
+    def jobs(only=None, skip=None):
+        return set(jobs_of(argparse.Namespace(only=only, skip=skip)))
+
+    assert jobs() == {"fix", "queue", "review", "author"}
+    assert jobs(only=[("review",), ("fix", "queue")]) == {"review", "fix", "queue"}
+    assert jobs(skip=[("author",)]) == {"fix", "queue", "review"}
+    with pytest.raises(WorkerError):
+        jobs(only=[("author",)], skip=[("author",)])
 
 
 # ---------------------------------------------------------------- agents
@@ -295,6 +336,86 @@ def test_a_round_takes_a_person_first_then_a_conflict_then_a_change_request_then
     assert decide(pr(reviews=asks, checks=failing)).kind == "fix-review"
     assert decide(pr(checks=failing)).kind == "fix-ci"
     assert decide(pr(reviews=[bot_review("APPROVED")], checks=[check("build"), check("codex-verdict")])).kind == "ready"
+
+
+def test_a_queued_pull_request_is_left_alone_and_a_removal_by_its_merge_group_is_repaired():
+    person = {"id": "issue:1", "kind": "comment", "author": "alice", "bot": False, "body": "?"}
+    assert decide(pr(in_merge_queue=True, comments=[person], mergeable="CONFLICTING")).kind == "wait"
+    removed = {"queue_removed": {"head": "h1", "reason": "failed_checks"}}
+    assert decide(pr(), removed).kind == "fix-queue"
+    assert decide(pr(), {**removed, "handled": ["queue:h1"]}).kind != "fix-queue"
+    assert decide(pr(head="h2"), removed).kind != "fix-queue"
+    assert decide(pr(), {"queue_removed": {"head": "h1", "reason": "manual"}}).kind != "fix-queue"
+    assert decide(pr(), {**removed, "repairs": 3}).kind == "park"
+
+
+def test_another_worker_s_change_request_asks_for_changes_and_its_other_notes_do_not():
+    asks = {"id": "review:9", "kind": "review", "author": "carol", "bot": False, "state": "CHANGES_REQUESTED",
+            "body": 'Fix it.\n<!-- autoform-work {"head":"h1","review":"change requested","site":"carol-1"} -->'}
+    approves = dict(asks, id="review:10", body='Fine.\n<!-- autoform-work {"head":"h1","review":"approved"} -->')
+    claim = {"id": "issue:11", "kind": "comment", "author": "carol", "bot": False,
+             "body": 'Mine.\n<!-- autoform-work {"review":"claim","site":"carol-1"} -->'}
+    people = prstate.human_comments(pr(comments=[asks, approves, claim]))
+    assert [comment["id"] for comment in people] == ["review:9"]
+
+
+def test_review_picking_skips_what_is_not_free_and_the_first_claim_stands():
+    from autoform_cli.work_loop import review
+
+    claim = {"id": "issue:20", "kind": "comment", "author": "me", "created_at": "2026-01-02T00:00:00Z",
+             "body": '<!-- autoform-work {"review":"claim","site":"me-a"} -->'}
+    rival = {"id": "issue:19", "kind": "comment", "author": "bob", "created_at": "2026-01-01T00:00:00Z",
+             "body": "Taking it. <!-- atlas-review-claim -->"}
+    base = pr(base="main", author="alice", additions=10, deletions=2)
+
+    def problem(value, first_refusal=False, **options):
+        return review.pick_problem(value, login="me", site="me-a", base="main", markers=["atlas-review-claim"],
+                                   max_lines=options.get("max_lines", 100), required={"build"},
+                                   first_refusal=first_refusal)
+
+    assert problem(base) == ""
+    assert problem({**base, "comments": [claim]}) == ""
+    assert "claimed" in problem({**base, "comments": [claim, rival]})
+    assert review.claims({**base, "comments": [claim, rival]}, markers=["atlas-review-claim"])[0]["author"] == "bob"
+    assert "opened it" in problem({**base, "author": "Me"})
+    assert "over the limit" in problem(base, max_lines=11)
+    assert "draft" in problem({**base, "draft": True})
+    assert "required checks" in problem({**base, "checks": [check("build", "FAILURE")]})
+    assert "required checks" in problem({**base, "checks": [check("lint")]})
+    assert "another account" in problem({**base, "reviews": [{"author": "bob", "state": "COMMENTED", "body": ""}]})
+    # First refusal: a pull request this account reviewed waits for a new head, whatever others did meanwhile.
+    mine = {"author": "me", "state": "CHANGES_REQUESTED", "commit": "h2",
+            "body": 'x <!-- autoform-work {"head":"h0","review":"change requested","site":"me-a"} -->'}
+    assert problem({**base, "reviews": [mine], "comments": [rival]}, first_refusal=True) == ""
+    assert "reviewed its head" in problem({**base, "head": "h0", "reviews": [mine]}, first_refusal=True)
+
+
+def test_codeowners_rules_match_as_github_does_and_the_last_match_wins():
+    from autoform_cli.work_loop import review
+
+    rules = review.parse_codeowners(
+        "# owners\n*.md @docs\n/blueprint/ @org/editors # the wiki\nscripts/taxonomy.json @me\nWantedExt @wanted\n"
+        "**/Test/** @tests\n/README.md\n"
+    )
+    assert review.owners_of("docs/guide.md", rules) == ("@docs",)
+    assert review.owners_of("blueprint/roadmap/a/README.md", rules) == ("@org/editors",)
+    assert review.owners_of("x/blueprint/a.md", rules) == ("@docs",)
+    assert review.owners_of("scripts/taxonomy.json", rules) == ("@me",)
+    assert review.owners_of("WantedExt/A/B.lean", rules) == ("@wanted",)
+    assert review.owners_of("MathlibExt/Test/A.lean", rules) == ("@tests",)
+    assert review.owners_of("README.md", rules) == ()
+    assert review.owners_of("Main.lean", rules) == ()
+
+
+def test_a_posted_review_ends_with_its_verdict_and_says_an_agent_wrote_it():
+    from autoform_cli.work_loop import review
+
+    body = review.review_body("1. `A.lean` line 3: wrong bound.\nVerdict: approved", verdict="change requested",
+                              login="me", agent="Codex", guide="REVIEWING.md", base="main", head="abc", site="me-a",
+                              code_owner=True)
+    assert body.rstrip().splitlines()[-1] == "Verdict: change requested" and body.count("Verdict:") == 1
+    assert "written by an AI agent (Codex)" in body and "code owner" in body
+    assert parse_marker(body) == {"head": "abc", "review": "change requested", "site": "me-a"}
 
 
 def test_a_handled_or_stale_change_request_is_not_fixed_again():

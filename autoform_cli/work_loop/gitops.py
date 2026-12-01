@@ -132,6 +132,29 @@ def fetch_commit(checkout: Path, url: str, ref: str, *, env: Mapping[str, str] |
     return git(checkout, "rev-parse", local).stdout.strip()
 
 
+def fetch_pull_head(checkout: Path, repository: str, number: int, *, env: Mapping[str, str] | None = None) -> str:
+    """Fetch pull request ``number``'s head from ``repository`` (``refs/pull/<number>/head``, which GitHub keeps
+    for forks' pull requests too) into ``refs/autoform-work/pulls/<number>`` and return its commit."""
+
+    local = f"refs/autoform-work/pulls/{number}"
+    git(checkout, "fetch", "--quiet", "--no-tags", remote_url(repository), f"+refs/pull/{number}/head:{local}",
+        env=network_env(env), timeout=1800)
+    return git(checkout, "rev-parse", local).stdout.strip()
+
+
+def set_writable(path: Path, writable: bool) -> None:
+    """Make the tracked files of a worktree read-only, or writable again (directories stay writable, so a build
+    can still write ``.lake``)."""
+
+    listing = git(path, "ls-files", "-z").stdout
+    for name in listing.split("\0"):
+        target = path / name
+        if not name or target.is_symlink() or not target.is_file():
+            continue
+        mode = target.stat().st_mode
+        target.chmod((mode | 0o200) if writable else (mode & ~0o222))
+
+
 def is_worktree_of(path: Path, checkout: Path) -> bool:
     if not (path / ".git").exists():
         return False

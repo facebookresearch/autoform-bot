@@ -1,4 +1,5 @@
-"""Command line of the work loop: ``autoform work run`` and ``autoform work status``."""
+"""Command line of the work loop: ``autoform work run``, ``status``, ``dashboard`` (bare ``autoform work``) and
+``doctor``."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Sequence
@@ -17,10 +19,10 @@ from . import gitops
 from .agents import AgentSpec, parse_agent_spec, parse_price
 from .github import GitHub, GitHubError
 from .gitops import GitError
-from .profile import ProfileError, load_profile
+from .profile import Profile, ProfileError, load_profile
 from .state import State, default_state_dir
 from .tasks import TaskError
-from .worker import Settings, Worker, WorkerError
+from .worker import JOBS, Settings, Worker, WorkerError
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 LEAF = Path("skills") / "formalize" / "references" / "leaf.md"
@@ -56,8 +58,31 @@ def _price(text: str):
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
+def _kinds(text: str) -> tuple[str, ...]:
+    kinds = tuple(part.strip() for part in text.split(",") if part.strip())
+    unknown = [kind for kind in kinds if kind not in JOBS]
+    if unknown or not kinds:
+        raise argparse.ArgumentTypeError(f"expected job kinds from {', '.join(JOBS)}, separated by commas")
+    return kinds
+
+
+def jobs_of(args: argparse.Namespace) -> frozenset[str]:
+    """The kinds of job ``--only`` and ``--skip`` leave a worker."""
+
+    only = {kind for group in (getattr(args, "only", None) or []) for kind in group}
+    skip = {kind for group in (getattr(args, "skip", None) or []) for kind in group}
+    jobs = frozenset((only or set(JOBS)) - skip)
+    if not jobs:
+        raise WorkerError("--only and --skip leave no kind of job")
+    return jobs
+
+
 def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--loop", action="store_true", help="keep doing rounds until stopped (default: one round)")
+    parser.add_argument("--only", type=_kinds, action="append", metavar="KIND[,KIND]",
+                        help=f"do only these kinds of job: {', '.join(JOBS)} (repeatable)")
+    parser.add_argument("--skip", type=_kinds, action="append", metavar="KIND[,KIND]",
+                        help="leave these kinds of job out (repeatable)")
     parser.add_argument("--workers", type=_positive_int, default=1, metavar="N", help="run N workers in parallel")
     parser.add_argument(
         "--agent", type=_agent, action="append", default=[], metavar="SPEC",
@@ -112,6 +137,19 @@ def add_status_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--checkout", type=Path, metavar="DIR", help="the project clone (default: this directory)")
     parser.add_argument("--repo", metavar="OWNER/NAME", help="the repository (default: origin's)")
     parser.add_argument("--state-dir", type=Path, metavar="DIR", help="the shared state directory")
+    parser.add_argument("--json", action="store_true", help="write stable machine-readable output")
+
+
+def add_dashboard_arguments(parser: argparse.ArgumentParser) -> None:
+    add_status_arguments(parser)
+    parser.add_argument("--fork", metavar="OWNER/NAME", help="where branches are pushed (default: your fork)")
+    parser.add_argument("--profile", type=Path, metavar="FILE", help="a work-loop profile (autoform-work-profile/v1)")
+
+
+def add_doctor_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--checkout", type=Path, metavar="DIR", help="the project clone (default: this directory)")
+    parser.add_argument("--repo", metavar="OWNER/NAME", help="the repository (default: origin's)")
+    parser.add_argument("--profile", type=Path, metavar="FILE", help="a work-loop profile (autoform-work-profile/v1)")
     parser.add_argument("--json", action="store_true", help="write stable machine-readable output")
 
 
@@ -218,6 +256,12 @@ def _run(args: argparse.Namespace) -> int:
     info = _resolve_repository(github, checkout, args.repo)
     repository, base_branch = str(info["full_name"]), str(info.get("default_branch") or "main")
     profile = load_profile(checkout, repository, args.profile)
+    jobs = jobs_of(args)
+    for kind, key, value in (("queue", "[merge] command", profile.merge_command),
+                             ("review", "[review] guide", profile.review_guide)):
+        if not value and any(kind in group for group in (args.only or [])):
+            print(f"autoform work: the profile ({profile.source}) has no {key}, so the {kind} job does nothing",
+                  file=sys.stderr, flush=True)
     state_dir = args.state_dir or default_state_dir(repository)
     run_id = args.run_id or os.environ.get("AUTOFORM_WORK_RUN") or uuid.uuid4().hex[:12]
     agents = list(args.agent)
@@ -280,6 +324,7 @@ def _run(args: argparse.Namespace) -> int:
         price=args.price,
         co_author=not args.no_co_author,
         labels=tuple(args.label),
+        jobs=jobs,
     )
     agent_env = dict(os.environ)
     # Claim-board pushes run git in this process's environment: take HTTPS credentials from gh, as pushes do.
@@ -288,31 +333,33 @@ def _run(args: argparse.Namespace) -> int:
     worker.install_signal_handlers()
     print(
         f"autoform work: {worker_id} on {repository} ({profile.source}), agent {settings.agent.label}, "
+        f"jobs {','.join(kind for kind in JOBS if kind in jobs)}, "
         f"pushing to {fork}, claims on {settings.claims_repo}, state in {state_dir}",
         flush=True,
     )
     return worker.run()
 
 
-def status_command(args: argparse.Namespace) -> int:
-    repository: str | None = args.repo
-    if not repository and not args.state_dir:
+def _status_root(args: argparse.Namespace) -> tuple[Path | None, str]:
+    """The state directory ``work status`` reads, as ``work run`` resolves it, or why there is none."""
+
+    repository: str | None = getattr(args, "repo", None)
+    state_dir: Path | None = getattr(args, "state_dir", None)
+    if not repository and not state_dir:
         try:
-            checkout = gitops.toplevel((args.checkout or Path.cwd()).resolve())
+            checkout = gitops.toplevel((getattr(args, "checkout", None) or Path.cwd()).resolve())
             repository = _origin_repository(checkout)
             # The repository `work run` resolves: a fork clone's state is its source's.
             repository = str(_resolve_repository(GitHub(), checkout, None)["full_name"])
         except (GitError, GitHubError, WorkerError) as error:
             if not repository:
-                print(f"error: {error}", file=sys.stderr)
-                return 2
-    if not repository and not args.state_dir:
-        print("error: pass --repo or --state-dir", file=sys.stderr)
-        return 2
-    root = args.state_dir or default_state_dir(str(repository))
-    if not root.is_dir():
-        print(f"error: no work-loop state in {root}", file=sys.stderr)
-        return 2
+                return None, str(error)
+    if not repository and not state_dir:
+        return None, "pass --repo or --state-dir"
+    return state_dir or default_state_dir(str(repository)), ""
+
+
+def status_report(root: Path) -> dict[str, object]:
     state = State(root)
     records = sorted(
         (record for record in (state.read_json(path, {}) for path in (root / "prs").glob("*.json"))
@@ -325,7 +372,7 @@ def status_command(args: argparse.Namespace) -> int:
         if row.get("event") == "round" and row.get("phase") == "author":
             key = str(row.get("outcome"))
             outcomes[key] = outcomes.get(key, 0) + 1
-    report = {
+    return {
         "schema": "autoform-work-status/v1",
         "state_dir": str(root),
         "spent_usd": state.spent(),
@@ -338,16 +385,17 @@ def status_command(args: argparse.Namespace) -> int:
             for record in records
         ],
     }
-    if args.json:
-        print(json.dumps(report, sort_keys=True, separators=(",", ":")))
-        return 0
-    print(f"State: {root}")
+
+
+def print_status(report: dict[str, object]) -> None:
+    outcomes = report["author_outcomes"]
+    print(f"State: {report['state_dir']}")
     print(f"Spent: ${report['spent_usd']:.2f} over {report['attempts']} author attempts")
     if outcomes:
-        print("Author outcomes: " + ", ".join(f"{key} {value}" for key, value in sorted(outcomes.items())))
+        print("Author outcomes: " + ", ".join(f"{key} {value}" for key, value in sorted(outcomes.items())))  # type: ignore[union-attr]
     if report["stop_file"]:
         print(f"STOP file present: {report['stop_file']}")
-    for record in report["pull_requests"]:
+    for record in report["pull_requests"]:  # type: ignore[union-attr]
         if record.get("closed"):
             status = str(record["closed"])
         elif record.get("parked"):
@@ -357,4 +405,192 @@ def status_command(args: argparse.Namespace) -> int:
         else:
             status = "open"
         print(f"#{record['number']} {status} - {record.get('task')} {record.get('url') or ''}".rstrip())
+
+
+def status_command(args: argparse.Namespace) -> int:
+    root, problem = _status_root(args)
+    if root is None:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    if not root.is_dir():
+        print(f"error: no work-loop state in {root}", file=sys.stderr)
+        return 2
+    report = status_report(root)
+    if args.json:
+        print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+        return 0
+    print_status(report)
     return 0
+
+
+def dashboard_command(args: argparse.Namespace) -> int:
+    """What each job would do now, reading only, then what ``work status`` prints (bare ``autoform work``)."""
+
+    try:
+        return _dashboard(args)
+    except (WorkerError, GitHubError, GitError, ProfileError, TaskError, ValueError, RuntimeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+
+def _dashboard(args: argparse.Namespace) -> int:
+    if os.name != "posix":
+        raise WorkerError("`autoform work` needs Linux or macOS")
+    checkout = gitops.toplevel((getattr(args, "checkout", None) or Path.cwd()).resolve())
+    github = GitHub()
+    login = github.viewer()
+    info = _resolve_repository(github, checkout, getattr(args, "repo", None))
+    repository, base_branch = str(info["full_name"]), str(info.get("default_branch") or "main")
+    profile = load_profile(checkout, repository, getattr(args, "profile", None))
+    root = getattr(args, "state_dir", None) or default_state_dir(repository)
+    fork = getattr(args, "fork", None) or github.fork_of(repository) or f"{login}/{repository.split('/', 1)[1]}"
+    try:
+        author = gitops.identity(checkout)
+    except GitError:
+        author = ("", "")
+    with tempfile.TemporaryDirectory(prefix="autoform-work-dashboard-") as scratch:
+        # Without state yet, nothing is written where `work run` will keep it.
+        state = State(root if root.is_dir() else Path(scratch), worker="dashboard")
+        settings = Settings(
+            repository=repository, checkout=checkout, base_branch=base_branch, push_repository=fork,
+            claims_repo=profile.claims_repo or gitops.remote_url(fork), login=login, author=author,
+            plugin_root=PLUGIN_ROOT, agent=AgentSpec("claude"), worker_id=f"{login}-{state.site_id()}-w0",
+            run_id="dashboard", branch_prefix=profile.branch_prefix, dry_run=True, phases=profile.phases,
+        )
+        plan = Worker(settings, profile, state, github).plan()
+    report = status_report(root) if root.is_dir() else None
+    data = {"schema": "autoform-work-dashboard/v1", "repository": repository, "login": login,
+            "profile": profile.source, **plan, "status": report}
+    if getattr(args, "json", False):
+        print(json.dumps(data, sort_keys=True, separators=(",", ":"), default=str))
+        return 0
+    print(f"autoform work on {repository} as {login} ({profile.source})")
+    if plan["pull_requests"]:
+        print("Your loop's pull requests:")
+        for pr in plan["pull_requests"]:  # type: ignore[union-attr]
+            print(f"  #{pr['number']} {pr['action']}: {pr['reason']} {pr['url']}".rstrip())
+    print("What a round would do, in the order it tries the jobs:")
+    for kind in JOBS:
+        job = plan["jobs"][kind]  # type: ignore[index]
+        print(f"  {kind:<7} {job['summary']}")
+    print("")
+    if report is None:
+        print(f"State: none yet ({root})")
+    else:
+        print_status(report)
+    return 0
+
+
+def doctor_command(args: argparse.Namespace) -> int:
+    """Check what a worker needs, each with the exact fix; exit 1 only when a worker could not run."""
+
+    checks: list[dict[str, str]] = []
+
+    def add(name: str, status: str, detail: str, fix: str = "") -> None:
+        checks.append({"name": name, "status": status, "detail": detail, "fix": fix})
+
+    checkout: Path | None = None
+    try:
+        checkout = gitops.toplevel((args.checkout or Path.cwd()).resolve())
+        add("checkout", "ok", str(checkout))
+    except GitError as error:
+        add("checkout", "fail", str(error).splitlines()[0][:300], "run it in your clone of the project, or pass --checkout")
+    if (PLUGIN_ROOT / LEAF).is_file():
+        add("autoform", "ok", f"plugin at {PLUGIN_ROOT}")
+    else:
+        add("autoform", "fail", f"{PLUGIN_ROOT / LEAF} is missing",
+            "run it from an AutoformBot plugin checkout or installation")
+    github: GitHub | None = None
+    login = ""
+    try:
+        github = GitHub()
+        login = github.viewer()
+    except GitHubError as error:
+        add("gh login", "fail", str(error)[:300], "install the GitHub CLI and run `gh auth login`")
+    if github is not None and login:
+        try:
+            headers = github.call("api", "user", "--include").split("\r\n\r\n", 1)[0].split("\n\n", 1)[0]
+        except GitHubError:
+            headers = ""
+        scopes = next((line.split(":", 1)[1].strip() for line in headers.splitlines()
+                       if line.lower().startswith("x-oauth-scopes:")), None)
+        if scopes is None:
+            add("gh login", "ok", f"{login} (the token lists no scopes: a fine-grained or app token)")
+        elif not {"repo", "public_repo"} & {scope.strip() for scope in scopes.split(",")}:
+            add("gh login", "fail", f"{login}, scopes: {scopes or 'none'}; pushing a branch needs repo or public_repo",
+                "gh auth refresh -h github.com -s repo")
+        else:
+            add("gh login", "ok", f"{login}, scopes: {scopes}")
+    repository = ""
+    profile: Profile | None = None
+    if checkout is not None and github is not None and login:
+        try:
+            repository = str(_resolve_repository(github, checkout, args.repo)["full_name"])
+            add("repository", "ok", repository)
+        except (GitHubError, WorkerError) as error:
+            add("repository", "fail", str(error)[:300], "pass --repo OWNER/NAME, or give the clone a GitHub origin")
+    if checkout is not None:
+        try:
+            name, email = gitops.identity(checkout)
+            add("git identity", "ok", f"{name} <{email}>")
+        except GitError:
+            add("git identity", "fail", "user.name or user.email is not set; the loop commits as you",
+                f'git -C {checkout} config user.name "Your Name" && git -C {checkout} config user.email you@example.com')
+    agents = [name for name in ("claude", "codex") if lean_probe.find_program(name)]
+    if agents:
+        add("agents", "ok", ", ".join(agents) + " found (each must be logged in)")
+    else:
+        add("agents", "fail", "neither claude nor codex is on PATH",
+            "install Claude Code (`claude`) or Codex (`codex`) and log in to it")
+    if checkout is not None:
+        toolchain = checkout / "lean-toolchain"
+        lake = lean_probe.find_program("lake")
+        if not toolchain.is_file():
+            add("lean", "warn", "no lean-toolchain in the checkout", "")
+        elif not lake:
+            add("lean", "warn", f"lake is not on PATH ({toolchain.read_text(encoding='utf-8').strip()})",
+                "install elan (https://github.com/leanprover/elan), which provides lake")
+        else:
+            add("lean", "ok", f"lake at {lake}, toolchain {toolchain.read_text(encoding='utf-8').strip()}")
+        if toolchain.is_file():
+            packages, build = checkout / ".lake" / "packages", checkout / ".lake" / "build"
+            if not packages.is_dir():
+                add(".lake packages", "warn", "none: an author attempt or a repair builds every dependency",
+                    f"cd {checkout} && lake exe cache get   # Mathlib projects; else `lake build`")
+            elif not build.is_dir():
+                add(".lake packages", "warn", "dependencies present, the project is not built",
+                    f"cd {checkout} && lake build   # or the project's own way to fetch a build")
+            else:
+                add(".lake packages", "ok", "dependencies and a build are present")
+    if checkout is not None:
+        try:
+            # Without the repository, only AutoformBot's built-in profiles go unread.
+            profile = load_profile(checkout, repository, args.profile)
+            jobs = ["fix", *(["queue"] if profile.merge_command else []), *(["review"] if profile.review_guide else []),
+                    "author" + (" (draft claim)" if profile.pr_claim == "draft" else "")]
+            add("profile", "ok", f"{profile.source}: jobs {', '.join(jobs)}")
+        except ProfileError as error:
+            add("profile", "fail", str(error)[:500], "fix the profile, or pass --profile FILE")
+    if github is not None and repository:
+        try:
+            fork = github.fork_of(repository)
+        except GitHubError as error:
+            add("fork", "warn", f"cannot read your forks: {str(error)[:200]}", "")
+        else:
+            if fork:
+                add("fork", "ok", fork)
+            else:
+                add("fork", "warn", "none yet: `autoform work run` forks the repository on its first push",
+                    f"gh repo fork {repository} --clone=false, or pass --fork OWNER/NAME")
+    failed = any(check["status"] == "fail" for check in checks)
+    if args.json:
+        print(json.dumps({"schema": "autoform-work-doctor/v1", "ok": not failed, "checks": checks},
+                         sort_keys=True, separators=(",", ":")))
+    else:
+        for check in checks:
+            print(f"{check['status'].upper() if check['status'] == 'fail' else check['status']:<5} "
+                  f"{check['name']}: {check['detail']}")
+            if check["fix"] and check["status"] != "ok":
+                print(f"      fix: {check['fix']}")
+        print("A worker can run." if not failed else "A worker cannot run until the failures above are fixed.")
+    return 1 if failed else 0

@@ -6,6 +6,8 @@ decide nothing by themselves about GitHub: the worker acts on their answer.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -13,6 +15,7 @@ from .state import parse_time
 
 # The hidden mark the loop puts in every comment and pull-request body it writes.
 LOOP_MARK = "<!-- autoform-work"
+_MARKER = re.compile(r"<!-- autoform-work (\{.*?\}) -->")
 OK = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 CANCELLED = frozenset({"CANCELLED", "STALE"})
 # A check waiting for a maintainer, such as a first-time contributor's workflow run that needs approval.
@@ -36,11 +39,24 @@ class CheckSummary:
 @dataclass(frozen=True, slots=True)
 class Action:
     """What a worker should do with one pull request: ``kind`` is ``human``, ``merge-base``, ``fix-review``,
-    ``fix-ci``, ``park``, ``wait``, ``ready`` or ``closed``."""
+    ``fix-ci``, ``fix-queue``, ``park``, ``wait``, ``ready`` or ``closed``."""
 
     kind: str
     reason: str
     data: object = field(default=None, compare=False)
+
+
+def parse_marker(body: object) -> dict[str, object]:
+    """The fields of the loop's hidden marker in ``body``, or ``{}``."""
+
+    match = _MARKER.search(str(body or ""))
+    if not match:
+        return {}
+    try:
+        data = json.loads(match.group(1))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def latest_checks(pr: Mapping[str, object]) -> dict[tuple[str, str, str], dict[str, object]]:
@@ -138,7 +154,9 @@ def human_comments(
         for comment in pr.get("comments") or []  # type: ignore[union-attr]
         if not comment.get("bot")
         and str(comment.get("author") or "") not in extra
-        and LOOP_MARK not in str(comment.get("body") or "")
+        # What a loop wrote asks for nothing, except another worker's review that requests changes.
+        and (LOOP_MARK not in str(comment.get("body") or "")
+             or parse_marker(comment.get("body")).get("review") == "change requested")
         and comment.get("id") not in done
         and not (comment.get("kind") == "line" and comment.get("resolved"))
     ]
@@ -194,6 +212,9 @@ def next_action(
         return Action("closed", str(pr.get("state") or "unknown").lower())
     if record.get("parked"):
         return Action("wait", f"parked: {record['parked']}")
+    # A push would take it out of the merge queue and restart every build queued behind it.
+    if pr.get("in_merge_queue"):
+        return Action("wait", "in the merge queue")
     handled = set(record.get("handled") or [])  # type: ignore[arg-type]
     # The review bot's comments are its review, even when its account is a user's.
     people = human_comments(pr, handled=handled, bots=[*bots, *([review_bot.removesuffix("[bot]")] if review_bot else [])])
@@ -208,6 +229,12 @@ def next_action(
         if merges >= max_merges:
             return Action("park", f"it still conflicts with the base branch after {merges} merges")
         return Action("merge-base", "conflicts with the base branch")
+    removed = record.get("queue_removed") or {}
+    if (isinstance(removed, Mapping) and removed.get("head") == head and removed.get("reason") == "failed_checks"
+            and f"queue:{head}" not in handled):
+        if repairs >= max_repairs:
+            return Action("park", f"the merge queue removed it and {repairs} repair rounds are spent")
+        return Action("fix-queue", "the merge queue removed it: a required check failed on its merge group", removed)
     verdict = review_verdict(pr, bot=review_bot, markers=review_markers, commit=str(head))
     if verdict and verdict.get("state") == "CHANGES_REQUESTED" and verdict.get("id") not in handled:
         if repairs >= max_repairs:

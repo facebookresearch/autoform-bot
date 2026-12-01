@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -22,11 +23,23 @@ from .agents import AgentRunner, AgentSpec, Price, Stopped, Usage, agent_env, re
 from .github import GitHub, GitHubError
 from .gitops import GitError
 from .profile import Profile
+from .prstate import parse_marker
+from .review import CODEOWNERS_PATHS, VERDICTS, claims, is_ours, owners_of, parse_codeowners, pick_problem, review_body
 from .state import State, parse_time, utc_now
-from .tasks import TaskError, TaskList, candidates, claim_target, declarations, load_tasks, task_id, tasks_named_by
+from .tasks import (
+    TaskError,
+    TaskList,
+    candidates,
+    claim_target,
+    declarations,
+    generic_taken,
+    load_taken_function,
+    load_tasks,
+    task_id,
+    tasks_named_by,
+)
 
 PROMPTS = Path(__file__).resolve().parent / "prompts"
-_MARKER = re.compile(r"<!-- autoform-work (\{.*?\}) -->")
 _RULE_FILES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "REVIEWING.md")
 _MAX_BODY = 60000
 SNAPSHOT_SECONDS = 120.0
@@ -34,9 +47,22 @@ TASKS_SECONDS = 600.0
 # How many unscored tasks one round may have the triage agent rate before it gives up for the round.
 TRIAGE_PER_ROUND = 8
 BACKOFF_SECONDS = 900.0
+# The kinds of job a round tries, in this order: the first that applies is the round's (--only, --skip).
+JOBS = ("fix", "queue", "review", "author")
+# How long the queue job waits before running the merge command again on an unchanged head and set of reviews.
+QUEUE_RETRY_SECONDS = 3600.0
+# Why the loop closes the draft of an attempt that ends without a pull request, by the attempt's outcome: fixed
+# sentences, since an agent's notes or local output may hold private detail.
+DRAFT_CLOSED = "its attempt stopped before its change passed the loop's checks"
+DRAFT_REASONS = {
+    "blocked": "the agent found the task blocked (its statement may be false or vacuous, or need theory nobody has "
+               "formalized yet)",
+    "stale-task": "the base branch no longer has this task as it was",
+}
 # Round outcomes that count towards stopping a worker after --max-failures in a row, and those that reset it.
-FAILED_OUTCOMES = frozenset({"error", "failed", "verify-failed", "publish-check-failed"})
-PRODUCTIVE_OUTCOMES = frozenset({"pr-opened", "pushed", "answered", "contested", "no-change", "dry-run-ready"})
+FAILED_OUTCOMES = frozenset({"error", "failed", "verify-failed", "publish-check-failed", "review-failed"})
+PRODUCTIVE_OUTCOMES = frozenset({"pr-opened", "pushed", "answered", "contested", "no-change", "dry-run-ready",
+                                 "queued", "reviewed", "dry-run-review"})
 
 
 class WorkerError(RuntimeError):
@@ -79,6 +105,7 @@ class Settings:
     price: Price | None = None
     co_author: bool = True
     labels: tuple[str, ...] = ()
+    jobs: frozenset[str] = frozenset(JOBS)
     started: float = field(default_factory=time.time)
 
 
@@ -94,17 +121,6 @@ def render(name: str, values: Mapping[str, str]) -> str:
         return values[key]
 
     return re.sub(r"\{\{(\w+)\}\}", field_value, text)
-
-
-def parse_marker(body: str) -> dict[str, object]:
-    match = _MARKER.search(body or "")
-    if not match:
-        return {}
-    try:
-        data = json.loads(match.group(1))
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def marker(fields: Mapping[str, object]) -> str:
@@ -176,6 +192,11 @@ class Worker:
         self.stopping = threading.Event()
         self.stop_reason = ""
         self.failures = 0
+        # Who this worker is in public markers: its login and state directory, never the machine.
+        self.site = settings.worker_id.rsplit("-w", 1)[0]
+        # The draft pull request claiming the task of the author attempt under way, if any.
+        self._draft: dict[str, object] | None = None
+        self._teams: dict[str, bool | None] = {}
         self._required: tuple[float, frozenset[tuple[str, int | None]]] = (0.0, frozenset())
         self._base_failures: dict[str, tuple[float, frozenset[str]]] = {}
 
@@ -242,20 +263,41 @@ class Worker:
             return f"{self.failures} rounds in a row failed"
         return ""
 
+    @property
+    def queueing(self) -> bool:
+        return bool(self.profile.merge_command) and "queue" in self.s.jobs
+
+    @property
+    def reviewing(self) -> bool:
+        return bool(self.profile.review_guide) and "review" in self.s.jobs
+
     def round(self) -> dict[str, object]:
+        """The first job that applies: fix one of the loop's pull requests, queue one, review someone else's,
+        or author a new task (each only when ``--only`` and ``--skip`` allow it and the profile opts in)."""
+
         if not self.s.dry_run:
             self.retry_releases()
             self.recover_pending()
         prs = self.loop_pull_requests()
         # A dry run changes nothing on GitHub, so it leaves the loop's pull requests alone.
-        result = None if self.s.dry_run else self.maintain(prs)
-        if result is not None:
-            return result
+        if not self.s.dry_run:
+            result = self.maintain(prs)
+            if result is None and self.queueing:
+                result = self.queue(prs)
+            if result is not None:
+                return result
         if self.should_stop():
             return {"phase": "idle", "outcome": "stopping"}
+        if self.reviewing and not self.backing_off():
+            result = self.review()
+            if result is not None:
+                return result
+        if "author" not in self.s.jobs:
+            return {"phase": "idle", "outcome": "idle"}
         if self.s.max_attempts is not None and self.state.attempts(run=self.s.run_id) >= self.s.max_attempts:
+            # A pull request the loop queues is followed until it merges.
             open_work = [pr for pr in prs if not self.state.pr_record(int(pr["number"])).get("parked")
-                         and self.state.pr_record(int(pr["number"])).get("ready_head") != pr["head"]]
+                         and (self.queueing or self.state.pr_record(int(pr["number"])).get("ready_head") != pr["head"])]
             # A pushed branch still waiting for its pull request is work too: its claim is held until then.
             pending = self.pending_records()
             if self.s.loop and (open_work or pending):
@@ -266,6 +308,91 @@ class Worker:
         if self.backing_off():
             return {"phase": "idle", "outcome": "rate-limit backoff"}
         return self.author(prs)
+
+    # ---------------------------------------------------------------- the dashboard
+
+    def plan(self) -> dict[str, object]:
+        """What each job would do now, and the action each loop pull request waits for, reading only."""
+
+        prs = self.loop_pull_requests(max_age=0)
+        required = self.required_checks()
+        rows: list[dict[str, object]] = []
+        fix: list[dict[str, object]] = []
+        queue: list[dict[str, object]] = []
+        for pr in prs:
+            number = int(pr["number"])
+            record = self.state.pr_record(number)
+            if record.get("draft_claim") and not record.get("published"):
+                action, reason = "draft", "claims a task for an attempt"
+            else:
+                decided = self.decide(pr, record, required)
+                action, reason = decided.kind, decided.reason
+                last = record.get("queue_run") or {}
+                if action == "ready" and self.queueing and self.queue_due(pr, record, required):
+                    action, reason = "queue", "merge-ready: the merge command runs on it next"
+                elif action == "ready" and last.get("head") == pr.get("head"):  # type: ignore[union-attr]
+                    tail = str(last.get("report") or "").strip().splitlines()[-1:]  # type: ignore[union-attr]
+                    reason += f"; the merge command reported: {tail[0][:200] if tail else last.get('status')}"  # type: ignore[union-attr]
+            row = {"number": number, "url": pr.get("url"), "title": pr.get("title"), "head": pr.get("head"),
+                   "action": action, "reason": reason, "in_merge_queue": bool(pr.get("in_merge_queue"))}
+            rows.append(row)
+            if action in ("human", "merge-base", "fix-review", "fix-ci", "fix-queue", "park"):
+                fix.append(row)
+            elif action == "queue":
+                queue.append(row)
+
+        def first(items: Sequence[Mapping[str, object]], idle: str) -> str:
+            return f"#{items[0]['number']} {items[0]['action']}: {items[0]['reason']}" if items else idle
+
+        jobs: dict[str, dict[str, object]] = {
+            "fix": {"enabled": True, "pull_requests": [row["number"] for row in fix],
+                    "summary": first(fix, "nothing to fix")},
+            "queue": {"enabled": bool(self.profile.merge_command), "pull_requests": [row["number"] for row in queue],
+                      "summary": first(queue, "nothing to queue") if self.profile.merge_command
+                      else "off: the profile has no [merge] command"},
+        }
+        review: dict[str, object] = {"enabled": bool(self.profile.review_guide), "first_refusal": [], "available": []}
+        if not self.profile.review_guide:
+            review["summary"] = "off: the profile has no [review] guide"
+        else:
+            try:
+                found = self.review_candidates(max_age=0)
+            except (GitHubError, GitError) as error:
+                review["summary"] = f"unknown: {str(error)[:200]}"
+            else:
+                review["first_refusal"] = [number for number, again in found if again]
+                review["available"] = [number for number, again in found if not again]
+                if review["first_refusal"]:
+                    review["summary"] = f"#{found[0][0]}: a new head of a pull request you reviewed"
+                elif found:
+                    review["summary"] = (f"claim #{found[0][0]}, the oldest of {len(found)} ready pull requests "
+                                         "nobody reviews or claimed (this account's commits are checked then)")
+                else:
+                    review["summary"] = "nothing to review"
+        jobs["review"] = review
+        author: dict[str, object] = {"enabled": True, "max_open_prs": self.s.max_open_prs}
+        try:
+            used = self.capacity_used(prs)
+            tasks = self.task_list(max_age=0)
+            own = {str(parse_marker(str(pr.get("body") or "")).get("task")) for pr in prs}
+            pending = {str(data.get("task")) for data in self.pending_records(everyone=True)}
+            skip = self.state.failed_recently() | self.claimed_by_others() | own | pending
+            free = candidates(tasks.free, phases=self.s.phases, skip=skip, rng=self.rng, limit=None)
+        except (TaskError, GitHubError, GitError, ClaimTransportError) as error:
+            author["summary"] = f"unknown: {str(error)[:200]}"
+        else:
+            author.update(open=used, free=len(free), sample=[{"task": task_id(task), "title": task.get("title")}
+                                                              for task in free[:5]])
+            if used >= self.s.max_open_prs:
+                author["summary"] = f"wait: {used} of {self.s.max_open_prs} open pull requests"
+            elif not free:
+                author["summary"] = f"no free task ({len(tasks.free)} free before this machine's skips)"
+            else:
+                draft = ", claimed with a draft pull request" if self.profile.pr_claim == "draft" else ""
+                author["summary"] = (f"one of {len(free)} free tasks at random{draft} "
+                                     f"({used} of {self.s.max_open_prs} open pull requests)")
+        jobs["author"] = author
+        return {"pull_requests": rows, "jobs": jobs}
 
     # ---------------------------------------------------------------- shared caches
 
@@ -465,9 +592,21 @@ class Worker:
         """Do the first maintenance unit a loop pull request needs; ``None`` when none needs an agent."""
 
         required = self.required_checks()
+        fixing = "fix" in self.s.jobs
         for pr in prs:
             number = int(pr["number"])
             record = self.state.pr_record(number)
+            if record.get("draft_claim") and not record.get("published"):
+                # A draft claiming an attempt's task: the attempt, not maintenance, changes it.
+                self.tend_draft(pr, record)
+                continue
+            record = self.notice_queue_removal(pr, record)
+            if not fixing:
+                if not record.get("parked") and self.decide(pr, record, required).kind == "ready":
+                    with self.state.try_lock(f"pr-{number}") as held:
+                        if held:
+                            self.mark_ready(pr, self.state.pr_record(number))
+                continue
             if record.get("pending_park") and not record.get("parked"):
                 with self.state.try_lock(f"pr-{number}") as held:
                     record = self.state.pr_record(number)
@@ -503,6 +642,104 @@ class Worker:
                 self.invalidate_pull_requests()
                 return result
         return None
+
+    def notice_queue_removal(self, pr: Mapping[str, object], record: dict[str, object]) -> dict[str, object]:
+        """Record, once, that a pull request the loop queued is open and out of the merge queue, and why."""
+
+        queued, removed = record.get("queued_head"), record.get("queue_removed") or {}
+        if not queued or pr.get("in_merge_queue") or pr.get("state") != "OPEN":
+            return record
+        if (removed.get("head") == queued  # type: ignore[union-attr]
+                and parse_time(removed.get("at")) >= parse_time(record.get("queued_at"))):  # type: ignore[union-attr]
+            return record
+        removal = self.github.queue_removal(self.s.repository, int(pr["number"]))
+        if removal is None or parse_time(removal.get("at")) < parse_time(record.get("queued_at")):
+            # GitHub has not shown the entry yet, or no removal is recorded: nothing to repair.
+            return record
+        self.state.event("queue-removed", pr=pr["number"], head=queued, reason=removal.get("reason"))
+        return self.state.update_pr(int(pr["number"]), queue_removed={"head": queued, **removal})
+
+    # ---------------------------------------------------------------- queueing
+
+    def queue(self, prs: Sequence[dict[str, object]]) -> dict[str, object] | None:
+        """Run the profile's merge command on the first loop pull request that is ready and due; ``None`` when
+        none is."""
+
+        required = self.required_checks()
+        for pr in prs:
+            number = int(pr["number"])
+            if not self.queue_due(pr, self.state.pr_record(number), required):
+                continue
+            with self.state.try_lock(f"pr-{number}") as held:
+                if not held:
+                    continue
+                fresh = self.github.pull_request(self.s.repository, number)
+                record = self.state.pr_record(number)
+                if self.owns(fresh) and self.queue_due(fresh, record, required):
+                    return self.enqueue(fresh)
+        return None
+
+    def queue_due(self, pr: Mapping[str, object], record: Mapping[str, object],
+                  required: frozenset[tuple[str, int | None]]) -> bool:
+        """Whether the merge command should run on ``pr`` now: merge-ready by the loop's rules, not queued, not
+        removed from the queue at this head (unless by a conflict, or another entry's commits, that others' merges
+        can resolve), and its head or reviews changed since the command last ran on it, or an hour passed."""
+
+        removed = record.get("queue_removed") or {}
+        if (pr.get("state") != "OPEN" or pr.get("in_merge_queue") or record.get("parked")
+                or (removed.get("head") == pr.get("head")  # type: ignore[union-attr]
+                    and removed.get("reason") not in ("merge_conflict", "invalid_merge_commit"))):  # type: ignore[union-attr]
+            return False
+        if self.decide(pr, record, required).kind != "ready":
+            return False
+        last = record.get("queue_run") or {}
+        return (last.get("key") != self.queue_key(pr)  # type: ignore[union-attr]
+                or time.time() - float(last.get("at") or 0) >= QUEUE_RETRY_SECONDS)  # type: ignore[union-attr]
+
+    @staticmethod
+    def queue_key(pr: Mapping[str, object]) -> str:
+        """The head and the reviews of it: a new approval is a reason to run the merge command again."""
+
+        reviews = sorted(str(review.get("id")) for review in pr.get("reviews") or []  # type: ignore[union-attr]
+                         if review.get("commit") == pr.get("head"))
+        return f"{pr.get('head')}:{','.join(reviews)}"
+
+    def base_checkout(self) -> Path:
+        """A clean checkout of the base branch's tip in the state directory, for the merge command, which must
+        never run the copy a pull request changes. Hold the ``base-checkout`` lock while using it."""
+
+        path = self.state.root / "base"
+        tip = self.fetch_base()
+        with self.state.lock("git"):
+            gitops.ensure_worktree(self.s.checkout, path, tip)
+        gitops.reset_worktree(path, tip)
+        return path
+
+    def enqueue(self, pr: Mapping[str, object]) -> dict[str, object]:
+        """Run the merge command, which checks the pull request and queues it only if it may, and record what it
+        reports. The loop itself never enqueues or dequeues."""
+
+        number, head = int(pr["number"]), str(pr["head"])
+        assert self.profile.merge_command is not None
+        command = [part.replace("{number}", str(number)).replace("{head}", head) for part in self.profile.merge_command]
+        env = dict(self.env)
+        try:
+            env.setdefault("GH_TOKEN", self.github.token())
+        except GitHubError:
+            pass
+        with self.state.lock("base-checkout"):
+            done = gitops.run_command(command, cwd=self.base_checkout(), env=env, timeout=3600)
+        report = ((done.stdout or "") + (done.stderr or "")).strip()
+        fresh = self.github.pull_request(self.s.repository, number)
+        queued = fresh.get("head") == head and (bool(fresh.get("in_merge_queue")) or done.returncode == 0)
+        self.state.update_pr(number, queue_run={"key": self.queue_key(pr), "at": time.time(), "head": head,
+                                                "status": done.returncode, "queued": queued, "report": report[-2000:]},
+                             **({"queued_head": head, "queued_at": utc_now()} if queued else {}))
+        self.state.event("queued" if queued else "not-queued", pr=number, head=head, status=done.returncode,
+                         report=report[-1000:])
+        self.invalidate_pull_requests()
+        return {"phase": "queue", "pr": number, "head": head, "outcome": "queued" if queued else "not-queued",
+                "status": done.returncode, "report": "\n".join(report.splitlines()[-5:])[-600:]}
 
     def decide(self, pr: Mapping[str, object], record: Mapping[str, object],
                required: frozenset[str] | None) -> prstate.Action:
@@ -587,7 +824,7 @@ class Worker:
             return {**out, "outcome": "parked", "reason": problem}
         gitops.reset_worktree(self.worktree, head)
         gitops.prepare_lake(self.worktree, self.s.checkout)
-        handled_key = {"merge-base": f"merge:{head}", "fix-ci": f"ci:{head}"}.get(action.kind)
+        handled_key = {"merge-base": f"merge:{head}", "fix-ci": f"ci:{head}", "fix-queue": f"queue:{head}"}.get(action.kind)
         if action.kind == "fix-review":
             handled_key = str((action.data or {}).get("id"))  # type: ignore[union-attr]
         values = self.pr_values(pr, record)
@@ -616,6 +853,8 @@ class Worker:
             prompt, values = "fix_review.md", {**values, "findings": findings}
         elif action.kind == "fix-ci":
             prompt, values = "fix_ci.md", {**values, "findings": self.ci_text(pr, action.data or [])}  # type: ignore[arg-type]
+        elif action.kind == "fix-queue":
+            prompt, values = "fix_ci.md", {**values, "findings": self.queue_text(pr)}
         else:
             people = action.data or []
             # Comments a reply already answers (one whose response was lost, say) are not answered again.
@@ -755,6 +994,18 @@ class Worker:
             chunks.append(f"### {prstate.check_label(key)}: {check.get('conclusion')} ({check.get('url')})\n{log}")
         return "\n\n".join(chunks)[-30000:]
 
+    def queue_text(self, pr: Mapping[str, object]) -> str:
+        """The failed jobs of the merge group that took the pull request out of the merge queue, with their logs."""
+
+        chunks = ["The merge queue removed this pull request: these checks failed on its merge group, which builds "
+                  "the head on top of the base branch and the entries queued ahead of it."]
+        for job in self.github.queue_failures(self.s.repository, self.s.base_branch, int(pr["number"])):
+            text = self.github.job_log(self.s.repository, str(job["id"]))
+            errors = [line for line in text.splitlines() if re.search(r"error|fail|✖", line, re.IGNORECASE)]
+            chunks.append(f"### {job['name']} ({job['url']})\n" + "\n".join(errors[-80:])
+                          + "\n--- last lines ---\n" + "\n".join(text.splitlines()[-60:]))
+        return "\n\n".join(chunks)[-30000:]
+
     @staticmethod
     def comments_text(comments: Sequence[Mapping[str, object]]) -> str:
         return "\n\n".join(
@@ -763,6 +1014,261 @@ class Worker:
             + f"\n\n{comment.get('body')}"
             for comment in comments
         )[:30000]
+
+    # ---------------------------------------------------------------- reviewing
+
+    def review(self) -> dict[str, object] | None:
+        """Review one pull request: first a new head of one this account reviewed, else the oldest ready one that
+        nobody reviews or claimed and that this account neither opened nor committed to. ``None`` when there is
+        none."""
+
+        for number, first_refusal in self.review_candidates():
+            with self.state.try_lock(f"review-{number}") as held:
+                if not held:
+                    continue
+                result = self.review_one(number, first_refusal)
+            if result is not None:
+                self.invalidate(f"review-candidates-{self.s.login.lower()}")
+                return result
+        return None
+
+    def review_candidates(self, max_age: float = SNAPSHOT_SECONDS) -> list[tuple[int, bool]]:
+        """``(number, first refusal)`` pairs to try, from two GitHub searches shared by the workers of the state
+        directory: the open pull requests this account reviewed, then the unreviewed ones, oldest first."""
+
+        def fetch() -> dict[str, list[dict[str, object]]]:
+            scope = f"repo:{self.s.repository} is:pr is:open base:{self.s.base_branch}"
+            return {
+                "again": self.github.search_pull_requests(f"{scope} reviewed-by:{self.s.login}", first=30),
+                "new": self.github.search_pull_requests(
+                    f"{scope} draft:false review:none -author:{self.s.login} sort:created-asc", first=30),
+            }
+
+        found = self.cached(f"review-candidates-{self.s.login.lower()}", max_age, fetch)
+        required = self.required_checks()
+        out: list[tuple[int, bool]] = []
+        for first_refusal, pulls in ((True, found["again"]), (False, found["new"])):
+            for pr in pulls:
+                if not self.review_problem(pr, first_refusal, required):
+                    out.append((int(pr["number"]), first_refusal))
+        return out
+
+    def review_problem(self, pr: Mapping[str, object], first_refusal: bool,
+                       required: frozenset[tuple[str, int | None]]) -> str:
+        if first_refusal:
+            # Another worker of this account (another state directory) claimed it: that worker re-reviews it.
+            mine = [claim for claim in claims(pr, markers=()) if str(claim.get("author") or "").lower()
+                    == self.s.login.lower()]
+            if mine and not any(is_ours(claim, login=self.s.login, site=self.site) for claim in mine):
+                return "another worker of this account reviews it"
+        return pick_problem(pr, login=self.s.login, site=self.site, base=self.s.base_branch,
+                            markers=self.profile.review_claim_markers, max_lines=self.profile.review_max_lines,
+                            required=required, first_refusal=first_refusal)
+
+    def review_record(self, number: int) -> dict[str, object]:
+        record = self.state.read_json(self.state.root / "reviews" / f"{number}.json", {})
+        return record if isinstance(record, dict) else {}
+
+    def update_review(self, number: int, **fields: object) -> None:
+        with self.state.lock(f"review-record-{number}"):
+            self.state.write_json(self.state.root / "reviews" / f"{number}.json",
+                                  {**self.review_record(number), "number": number, **fields})
+
+    def review_one(self, number: int, first_refusal: bool) -> dict[str, object] | None:
+        """Claim (unless it is a first refusal), review and post a verdict on pull request ``number``, read fresh."""
+
+        out: dict[str, object] = {"phase": "review", "pr": number}
+        required = self.required_checks()
+        pr = self.github.pull_request(self.s.repository, number)
+        if self.review_problem(pr, first_refusal, required):
+            return None
+        committers = self.github.commit_logins(self.s.repository, number)
+        if committers is None or self.s.login.lower() in committers:
+            return self.stop_reviewing(pr) if committers else None
+        head = str(pr["head"])
+        pending = self.review_record(number).get("pending") or {}
+        if pending.get("head") == head:  # type: ignore[union-attr]
+            # A review whose post may have failed: posted once it is known not to be on the pull request.
+            return {**out, **self.post_review(pr, dict(pending))}  # type: ignore[arg-type]
+        if not first_refusal and not self.s.dry_run:
+            if not self.posted(pr, review="claim", site=self.site):
+                self.github.comment(self.s.repository, number,
+                                    self.profile.review_claim.strip() + "\n\n"
+                                    + marker({"review": "claim", "site": self.site}))
+                self.update_review(number, claimed_at=utc_now())
+            # The first claim stands: read again to see whose it is.
+            pr = self.github.pull_request(self.s.repository, number)
+            standing = claims(pr, markers=self.profile.review_claim_markers)
+            if not standing or not is_ours(standing[0], login=self.s.login, site=self.site):
+                self.state.event("review-claim-lost", pr=number, to=str(standing[0].get("author")) if standing else "")
+                return {**out, "outcome": "claim-lost"}
+            if str(pr["head"]) != head:
+                head = str(pr["head"])
+        with self.state.lock("git"):
+            fetched = gitops.fetch_pull_head(self.s.checkout, self.s.repository, number, env=self.env)
+        if fetched != head:
+            return {**out, "outcome": "moved", "detail": f"GitHub said {head}, the head ref is at {fetched}"}
+        base_tip = self.fetch_base()
+        merge_base = gitops.merge_base(self.s.checkout, head, base_tip)
+        self.ensure_worktree(base_tip)
+        gitops.reset_worktree(self.worktree, head)
+        gitops.prepare_lake(self.worktree, self.s.checkout)
+        values = self.review_inputs(pr, head, merge_base, base_tip)
+        flag = self.state.worker_dir() / "worktree-read-only"
+        flag.write_text(head + "\n", encoding="utf-8")
+        gitops.set_writable(self.worktree, False)
+        try:
+            usage, report = self.agent_round("review.md", values, label=f"review-{number}", timeout=self.s.fix_timeout)
+        finally:
+            gitops.set_writable(self.worktree, True)
+            flag.unlink(missing_ok=True)
+        out.update(head=head, usage=usage.as_dict())
+        if usage.rate_limited:
+            self.back_off()
+            return {**out, "outcome": "rate-limited"}
+        verdict = " ".join(str(report.get("verdict") or "").lower().replace("_", " ").split())
+        text = str(report.get("review") or "").strip()
+        if verdict not in VERDICTS or not text:
+            return {**out, "outcome": "review-failed",
+                    "notes": str(report.get("notes") or usage.error or "no verdict and review text")[-1000:]}
+        paths = sorted({path for _, path in gitops.changed_files(self.s.checkout, merge_base, head)})
+        owner = self.code_owner(paths, base_tip)
+        body = review_body(text, verdict=verdict, login=self.s.login, site=self.site, head=head,
+                           agent="Claude Code" if self.s.agent.backend == "claude" else "Codex",
+                           guide=str(self.profile.review_guide), base=self.s.base_branch, code_owner=owner)
+        event = "COMMENT" if owner else VERDICTS[verdict]
+        # The check runs from the base branch's copy: the worktree holds someone else's code.
+        with self.state.lock("base-checkout"):
+            ok, detail = verify.publish_check(self.base_checkout(), profile=self.profile, base=head, head=head,
+                                              metadata={"body": body}, scratch=self.scratch, env=self.check_env,
+                                              public=(head,))
+        if not ok:
+            self.state.event("review-withheld", pr=number, head=head, detail=detail[-1000:])
+            return {**out, "outcome": "review-failed", "notes": "the review did not pass the publication check"}
+        if self.s.dry_run:
+            (self.state.worker_dir() / f"dry-run-review-{number}.md").write_text(f"{event}\n\n{body}", encoding="utf-8")
+            return {**out, "outcome": "dry-run-review", "verdict": verdict, "posted_as": event}
+        self.update_review(number, pending={"head": head, "body": body, "event": event, "verdict": verdict})
+        return {**out, **self.post_review(pr, {"head": head, "body": body, "event": event, "verdict": verdict})}
+
+    def post_review(self, pr: Mapping[str, object], review: dict[str, object]) -> dict[str, object]:
+        """Post a review pinned to the head it reviewed, once: not when the head moved (the next round reviews
+        the new commits) or when a review of that head with the loop's marker is already there."""
+
+        number, head = int(pr["number"]), str(review["head"])
+        fresh = self.github.pull_request(self.s.repository, number)
+        done = {"head": head, "verdict": review.get("verdict"), "posted_as": review.get("event")}
+        if fresh.get("state") != "OPEN" or fresh.get("head") != head:
+            self.update_review(number, pending=None)
+            return {**done, "outcome": "moved", "detail": "the head moved or the pull request closed during the review"}
+        if not any(str(item.get("author") or "").lower() == self.s.login.lower()
+                   and parse_marker(item.get("body")).get("head") == head
+                   for item in fresh.get("reviews") or []):  # type: ignore[union-attr]
+            self.github.post_review(self.s.repository, number, commit=head, body=str(review["body"]),
+                                    event=str(review["event"]))
+        record = self.review_record(number)
+        self.update_review(number, pending=None, reviews={**(record.get("reviews") or {}),  # type: ignore[dict-item]
+                                                          head: {"verdict": review.get("verdict"), "at": utc_now()}})
+        self.state.event("reviewed", pr=number, **done)
+        return {**done, "outcome": "reviewed"}
+
+    def stop_reviewing(self, pr: Mapping[str, object]) -> dict[str, object] | None:
+        """This account now has commits on a pull request it claimed or reviewed: say once that its worker stops
+        reviewing it, so that another reviewer can claim it."""
+
+        number = int(pr["number"])
+        ours = self.review_record(number) or self.posted(pr, review="claim", site=self.site)
+        if not ours or self.s.dry_run or self.posted(pr, review="stopped", site=self.site):
+            return None
+        self.github.comment(self.s.repository, number,
+                            "This account now has commits on this pull request, so its worker stops reviewing it.\n\n"
+                            + marker({"review": "stopped", "site": self.site}))
+        self.update_review(number, stopped=utc_now())
+        return {"phase": "review", "pr": number, "outcome": "stopped-reviewing"}
+
+    def review_inputs(self, pr: Mapping[str, object], head: str, merge_base: str, base_tip: str) -> dict[str, str]:
+        """Files for the review agent, outside the checkout: the diff, the pull request's text and comments (data),
+        and the review guide, the rule files and the profile's instructions as the base branch has them."""
+
+        root = self.scratch / f"review-{pr['number']}"
+        shutil.rmtree(root, ignore_errors=True)
+        (root / "base").mkdir(parents=True)
+        diff = gitops.git(self.s.checkout, "-c", "color.ui=false", "-c", "diff.external=", "-c", "core.quotePath=false",
+                          "diff", "--no-ext-diff", "--no-textconv", "--find-renames", merge_base, head).stdout
+        (root / "diff.patch").write_text(diff, encoding="utf-8")
+        lines = [f"# #{pr['number']}: {pr.get('title')}", f"Author: @{pr.get('author')}", f"Branch: {pr.get('branch')}",
+                 "", "## Description", "", str(pr.get("body") or "")]
+        for review in pr.get("reviews") or []:  # type: ignore[union-attr]
+            lines += ["", f"## Review by @{review.get('author')} ({review.get('state')}) at {review.get('submitted_at')}"
+                      f" of {review.get('commit')}", "", str(review.get("body") or "")]
+        for comment in pr.get("comments") or []:  # type: ignore[union-attr]
+            if comment.get("kind") != "review":
+                where = f" on `{comment.get('path')}` line {comment.get('line')}" if comment.get("path") else ""
+                lines += ["", f"## {comment.get('kind')} by @{comment.get('author')} at {comment.get('created_at')}{where}",
+                          "", str(comment.get("body") or "")]
+        (root / "pull-request.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        copies = []
+        guide = str(self.profile.review_guide)
+        wanted = [guide, *(name for name in _RULE_FILES if name != guide)]
+        instructions = ""
+        if self.profile.instructions_path is not None:
+            try:
+                relative = self.profile.instructions_path.relative_to(self.s.checkout.resolve()).as_posix()
+            except ValueError:
+                instructions = self.profile.instructions  # Autoform's built-in profile, or one outside the checkout.
+            else:
+                try:
+                    instructions = gitops.read_blob(self.s.checkout, base_tip, relative)
+                except GitError:
+                    instructions = ""
+        else:
+            instructions = self.profile.instructions
+        for name in wanted:
+            try:
+                text = gitops.read_blob(self.s.checkout, base_tip, name)
+            except GitError:
+                continue
+            target = root / "base" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+            copies.append(f"`{target}`")
+        checks = [f"- {prstate.check_label(key)}: {check.get('conclusion') or check.get('status')} ({check.get('url')})"
+                  for key, check in sorted(prstate.latest_checks(pr).items())]
+        return {
+            "number": str(pr["number"]), "head": head, "merge_base": merge_base, "base_branch": self.s.base_branch,
+            "diff_file": str(root / "diff.patch"), "pr_file": str(root / "pull-request.md"),
+            "guide": str(root / "base" / guide) if (root / "base" / guide).is_file() else f"{guide} (missing on the base)",
+            "checks": "\n".join(checks) or "(no checks reported)",
+            "rules_files": "the base branch's copies, never the checkout's, which the pull request may change: "
+                           + (", ".join(copies) or "(none)"),
+            "instructions": instructions,
+        }
+
+    def code_owner(self, paths: Sequence[str], base_tip: str) -> bool:
+        """Whether the base branch's CODEOWNERS names this account, directly or through a team it belongs to (or
+        whose membership cannot be read), as an owner of one of ``paths``."""
+
+        text = ""
+        for name in CODEOWNERS_PATHS:
+            try:
+                text = gitops.read_blob(self.s.checkout, base_tip, name)
+                break
+            except GitError:
+                continue
+        rules = parse_codeowners(text)
+        login = self.s.login.lower()
+        for owners in {owners_of(path, rules) for path in paths}:
+            for owner in owners:
+                name = owner.lstrip("@").lower()
+                if name == login:
+                    return True
+                if "/" in name:
+                    if name not in self._teams:
+                        org, team = name.split("/", 1)
+                        self._teams[name] = self.github.team_member(org, team, self.s.login)
+                    if self._teams[name] is not False:
+                        return True
+        return False
 
     # ---------------------------------------------------------------- agents
 
@@ -834,6 +1340,11 @@ class Worker:
     def ensure_worktree(self, start: str) -> bool:
         with self.state.lock("git"):
             gitops.ensure_worktree(self.s.checkout, self.worktree, start)
+        flag = self.state.worker_dir() / "worktree-read-only"
+        if flag.exists():
+            # A review that stopped before it made the checkout writable again.
+            gitops.set_writable(self.worktree, True)
+            flag.unlink(missing_ok=True)
         self.refresh_env()
         return True
 
@@ -889,7 +1400,11 @@ class Worker:
             if (isinstance(record, dict) and isinstance(record.get("number"), int) and not record.get("closed")
                     and str(record.get("push_repository") or "").lower() == self.s.push_repository.lower()):
                 numbers.add(int(record["number"]))
-        return len(numbers) + len(self.pending_records()) + len(self.attempts_in_flight())
+        # An attempt whose draft pull request is open is counted once, as that pull request.
+        attempts = [stem for stem in self.attempts_in_flight()
+                    if (self.state.read_json(self.state.root / "attempts" / f"{stem}.json", {}) or {}).get("pr")
+                    not in numbers]
+        return len(numbers) + len(self.pending_records()) + len(attempts)
 
     def attempts_in_flight(self) -> list[str]:
         """Workers of this state directory with an author attempt under way (their process still runs)."""
@@ -950,6 +1465,7 @@ class Worker:
             self.state.write_json(marker_file, {"pid": os.getpid(), "task": task_id(task), "at": utc_now()})
             self.state.event("author-start", task=task_id(task), title=task.get("title"), agent=self.s.agent.label)
         self._pushed = False
+        self._draft = None
         try:
             return self.attempt(task, target)
         except BaseException:
@@ -958,6 +1474,8 @@ class Worker:
                 self.release(target, "the attempt stopped")
             raise
         finally:
+            self.close_draft(DRAFT_CLOSED)
+            self._draft = None
             marker_file.unlink(missing_ok=True)
 
     def triage_scores(self) -> dict[str, int]:
@@ -1021,6 +1539,7 @@ class Worker:
 
     def abandon(self, task: Mapping[str, object], target: str, outcome: str, notes: str = "",
                 record: bool = True) -> dict[str, object]:
+        self.close_draft(DRAFT_REASONS.get(outcome, DRAFT_CLOSED))
         self.release(target, outcome)
         # A dry run's outcomes stay out of the state a real run reads.
         if record and not self.s.dry_run:
@@ -1080,6 +1599,10 @@ class Worker:
         base_tip = self.fetch_base()
         self.ensure_worktree(base_tip)
         gitops.reset_worktree(self.worktree, base_tip)
+        if self.profile.pr_claim == "draft" and not self.s.dry_run:
+            refused = self.open_draft(task, target, base_tip)
+            if refused is not None:
+                return refused
         lake = gitops.prepare_lake(self.worktree, self.s.checkout)
         phase = str(task.get("phase") or "proof")
         facts: dict[str, dict[str, object]] | None = None
@@ -1158,18 +1681,12 @@ class Worker:
         fields = {"v": 1, "task": task_id(task), "claim": target, "phase": task.get("phase"), "declarations": names}
         title, body = pull_request_text(report, task, profile=self.profile, repository=self.s.repository,
                                         spec=self.s.agent, login=self.s.login, fields=fields)
-        branch = self.branch_name(task)
+        draft = self._draft
+        branch = str(draft["branch"]) if draft else self.branch_name(task)
         tasks = self.task_list(max_age=TASKS_SECONDS)
         # The verified tree is what gets committed: the text repair below runs outside the worktree.
         verified_tree = check.tree
-        # The picker that decides what the text takes runs in this process, which holds the push credentials,
-        # so it comes from the base commit, never from the agent's edit.
-        taken_root = self.worktree
-        if self.profile.taken_module:
-            # The module's whole directory at the base, so that it finds the files beside it.
-            parent = Path(self.profile.taken_module).parent.as_posix()
-            taken_root = gitops.export_tree(self.worktree, base_tip, "" if parent == "." else parent,
-                                            self.scratch / "taken")
+        taken_root = self.taken_root(base_tip)
         for attempt in range(2):
             named = tasks_named_by(self.profile, taken_root, tasks.items, title=title, body=body, branch=branch,
                                    body_html=lambda: self.github.render_markdown(self.s.repository, body))
@@ -1198,9 +1715,17 @@ class Worker:
         sha = gitops.commit(self.worktree, message, author=self.s.author, tree=verified_tree)
         ok, detail = verify.publish_check(self.worktree, profile=self.profile, base=base_tip, head=sha,
                                           metadata={"branch": branch, "title": title, "body": body},
-                                          scratch=self.scratch, env=self.check_env, public=(base_tip,))
+                                          scratch=self.scratch, env=self.check_env,
+                                          public=(base_tip, *([str(draft["head"])] if draft else [])))
         if not ok:
             return self.abandon(task, target, "publish-check-failed", detail)
+        if draft:
+            # The draft takes the task, so the task list no longer shows it free: an older claim is what counts.
+            older = self.older_claims(task, int(draft["number"]), self.task_list(max_age=0).items, base_tip)
+            if older:
+                self.close_draft(f"an older pull request, #{older[0]}, claims the same task, and the first claim stands")
+                return self.abandon(task, target, "taken-before-push", f"#{older[0]} claims the task", record=False)
+            return self.publish_draft(task, target, sha, title, body, check)
         fresh = self.task_list(max_age=0)
         if task_id(task) not in {task_id(item) for item in fresh.free}:
             return self.abandon(task, target, "taken-before-push",
@@ -1231,6 +1756,166 @@ class Worker:
         pending.unlink(missing_ok=True)
         return {"outcome": "pr-opened", "pr": number, "url": link, "branch": branch, "head": sha,
                 "verify": check.brief()}
+
+    def taken_root(self, base_tip: str) -> Path:
+        """Where the profile's ``taken_module`` is loaded from. It runs in this process, which holds the push
+        credentials, so it comes from the base commit, never from the agent's edit: the module's whole directory
+        at the base, so that it finds the files beside it."""
+
+        if not self.profile.taken_module:
+            return self.worktree
+        parent = Path(self.profile.taken_module).parent.as_posix()
+        return gitops.export_tree(self.worktree, base_tip, "" if parent == "." else parent, self.scratch / "taken")
+
+    def older_claims(self, task: Mapping[str, object], number: int, items: Sequence[Mapping[str, object]],
+                     base_tip: str) -> list[int]:
+        """Open pull requests older than ``number`` that take ``task``, by the project's rule (``taken_module``)
+        or by naming its article id."""
+
+        pulls = [{"number": int(row["number"]), "title": row.get("title") or "", "body": row.get("body") or "",
+                  "body_html": row.get("body_html"), "head": {"ref": row.get("branch") or ""},
+                  "branch": row.get("branch") or ""}
+                 for row in self.github.open_pull_request_texts(self.s.repository)
+                 if isinstance(row.get("number"), int) and int(row["number"]) < number]  # type: ignore[arg-type]
+        if not pulls:
+            return []
+        if self.profile.taken_module:
+            taken = load_taken_function(self.taken_root(base_tip), self.profile.taken_module)
+            everything = [dict(item) for item in items] or [dict(task)]
+            if not any(task_id(item) == task_id(task) for item in everything):
+                everything.append(dict(task))
+            held = taken(everything, pulls)
+            return sorted(int(n) for n in held.get(str(task.get("node_id")), []) or [])
+        return sorted(int(pull["number"]) for pull in pulls if generic_taken([task], [pull]))
+
+    def open_draft(self, task: dict[str, object], target: str, base_tip: str) -> dict[str, object] | None:
+        """Claim the task at once with a draft pull request whose branch holds one empty commit on the base tip;
+        ``None`` once it is open (``self._draft``), else the attempt's result. An older open pull request that
+        takes the task wins: the first claim stands."""
+
+        names = declarations(task)
+        fields = {"v": 1, "task": task_id(task), "claim": target, "phase": task.get("phase"), "declarations": names}
+        report = {"pr_body": "This draft claims the task below while the worker loop works on it. The loop marks it "
+                             "ready for review once its change passes the loop's checks, and closes it if the attempt "
+                             "stops."}
+        title, body = pull_request_text(report, task, profile=self.profile, repository=self.s.repository,
+                                        spec=self.s.agent, login=self.s.login, fields=fields)
+        branch = self.branch_name(task)
+        tree = gitops.git(self.worktree, "rev-parse", f"{base_tip}^{{tree}}").stdout.strip()
+        sha = gitops.commit(self.worktree, f"Claim: {title}\n\nTasks: {task.get('article_id') or task_id(task)}",
+                            author=self.s.author, tree=tree)
+        ok, detail = verify.publish_check(self.worktree, profile=self.profile, base=base_tip, head=sha,
+                                          metadata={"branch": branch, "title": title, "body": body},
+                                          scratch=self.scratch, env=self.check_env, public=(base_tip,))
+        if not ok:
+            return self.abandon(task, target, "publish-check-failed", detail)
+        tag = hashlib.sha1(json.dumps(self.origin()).encode()).hexdigest()[:10]
+        pending = self.state.root / "pending" / f"{tag}-{slug(branch, 80)}.json"
+        self.state.write_json(pending, {"branch": branch, "title": title, "body": body, "task": task_id(task),
+                                        "claim": target, "head": sha, "worker": self.s.worker_id, "at": time.time(),
+                                        "declarations": names, "phase": task.get("phase"), "draft": True,
+                                        **self.origin()})
+        try:
+            gitops.safe_push(self.worktree, url=gitops.remote_url(self.s.push_repository), commit_sha=sha,
+                             branch=branch, old=None, prefix=self.s.branch_prefix, protected=self.protected(),
+                             gh=self.github.gh, env=self.env)
+        except GitError:
+            self._pushed = True  # it may have landed: recover_pending looks
+            raise
+        self._pushed = True
+        owner = self.s.push_repository.split("/", 1)[0]
+        number, link = self.github.create_pull_request(self.s.repository, base=self.s.base_branch,
+                                                       head=f"{owner}:{branch}", title=title, body=body, draft=True)
+        self.after_open(number, link, task, target, branch, sha, names)
+        self.state.update_pr(number, draft_claim=True, claim_head=sha, attempt_worker=self.s.worker_id)
+        pending.unlink(missing_ok=True)
+        # From here the draft is the claim: an attempt that stops closes it and releases the claim.
+        self._pushed = False
+        self._draft = {"number": number, "url": link, "branch": branch, "head": sha}
+        marker_file = self.state.root / "attempts" / f"{self.s.worker_id}.json"
+        self.state.write_json(marker_file, {**self.state.read_json(marker_file, {}), "pr": number})  # type: ignore[dict-item]
+        older = self.older_claims(task, number, self.task_list().items, base_tip)
+        if older:
+            self.close_draft(f"an older pull request, #{older[0]}, claims the same task, and the first claim stands")
+            return self.abandon(task, target, "claimed-by-older", f"#{older[0]} claims the task", record=False)
+        gitops.reset_worktree(self.worktree, sha)
+        return None
+
+    def publish_draft(self, task: Mapping[str, object], target: str, sha: str, title: str, body: str,
+                      check: verify.Verification) -> dict[str, object]:
+        """Push the verified commit onto the draft's claim commit (leased, never forced), then give the pull request
+        its title and body and mark it ready for review."""
+
+        draft = self._draft
+        assert draft is not None
+        number = int(draft["number"])
+        # Recorded first: a push that lands without the rest is finished by a later round (tend_draft).
+        self.state.update_pr(number, ready_pending={"head": sha, "title": title, "body": body})
+        draft["pushing"] = True
+        self._pushed = True
+        gitops.safe_push(self.worktree, url=gitops.remote_url(self.s.push_repository), commit_sha=sha,
+                         branch=str(draft["branch"]), old=str(draft["head"]), prefix=self.s.branch_prefix,
+                         protected=self.protected(), gh=self.github.gh, env=self.env)
+        self.state.event("pushed", task=task_id(task), branch=draft["branch"], head=sha, pr=number)
+        self.finish_draft(number, title, body)
+        draft["published"] = True
+        return {"outcome": "pr-opened", "pr": number, "url": draft["url"], "branch": draft["branch"], "head": sha,
+                "verify": check.brief()}
+
+    def finish_draft(self, number: int, title: str, body: str) -> None:
+        """Give a draft whose verified commit is pushed its title and body, and mark it ready (both can be redone)."""
+
+        self.github.update_pull_request(self.s.repository, number, title=title, body=body)
+        pr = self.github.pull_request(self.s.repository, number)
+        if pr.get("draft"):
+            self.github.mark_ready(str(pr["id"]))
+        self.state.update_pr(number, published=True, ready_pending=None, published_at=utc_now())
+        self.state.event("draft-ready", pr=number, head=pr.get("head"))
+        self.invalidate_pull_requests()
+
+    def close_draft(self, reason: str) -> None:
+        """Close the attempt's draft, saying why in a fixed sentence (never local output); best effort, since a
+        later round closes a draft whose attempt is gone (tend_draft)."""
+
+        draft = self._draft
+        if not draft or draft.get("closed") or draft.get("published") or draft.get("pushing"):
+            return
+        draft["closed"] = True
+        try:
+            self.close_pull_request(int(draft["number"]), reason)
+        except (GitHubError, GitError) as error:
+            self.state.event("draft-close-failed", pr=draft["number"], error=str(error)[-500:])
+
+    def close_pull_request(self, number: int, reason: str) -> None:
+        pr = self.github.pull_request(self.s.repository, number)
+        if pr.get("state") != "OPEN":
+            return
+        if not self.posted(pr, closed=True):
+            self.github.comment(self.s.repository, number,
+                                f"The worker loop closed this draft: {reason}.\n\n" + marker({"closed": True}))
+        self.github.update_pull_request(self.s.repository, number, state="closed")
+        self.state.event("draft-closed", pr=number, reason=reason)
+        self.invalidate_pull_requests()
+
+    def tend_draft(self, pr: Mapping[str, object], record: Mapping[str, object]) -> None:
+        """A loop draft that claims a task: leave it while its attempt runs; finish it when its verified commit
+        landed; close it when its attempt is gone."""
+
+        if self.s.dry_run or str(record.get("attempt_worker") or "") in self.attempts_in_flight():
+            return
+        number = int(pr["number"])
+        with self.state.try_lock(f"pr-{number}") as held:
+            if not held:
+                return
+            fresh = self.github.pull_request(self.s.repository, number)
+            record = self.state.pr_record(number)
+            if fresh.get("state") != "OPEN" or not self.owns(fresh) or record.get("published"):
+                return
+            pending = record.get("ready_pending") or {}
+            if pending.get("head") and fresh.get("head") == pending.get("head"):  # type: ignore[union-attr]
+                self.finish_draft(number, str(pending.get("title")), str(pending.get("body")))  # type: ignore[union-attr]
+                return
+            self.close_pull_request(number, DRAFT_CLOSED)
 
     def open_pull_request(self, branch: str, title: str, body: str) -> tuple[int, str]:
         owner = self.s.push_repository.split("/", 1)[0]
@@ -1281,6 +1966,14 @@ class Worker:
                     if not self.state.pr_record(number).get("opened_at"):
                         self.after_open(number, str(existing.get("url") or ""), task, str(data.get("claim")), branch,
                                         str(data.get("head")), list(data.get("declarations") or []), owner=holder)
+                    if data.get("draft"):
+                        # Its attempt stopped: the next round closes the draft (tend_draft).
+                        self.state.update_pr(number, draft_claim=True, claim_head=data.get("head"),
+                                             attempt_worker=holder)
+                elif data.get("draft"):
+                    # A claim branch whose draft never opened: its attempt stopped, so its claim goes.
+                    if data.get("claim"):
+                        self.release(str(data["claim"]), "the draft claiming it never opened", owner=holder)
                 elif gitops.remote_branch(gitops.remote_url(self.s.push_repository), branch,
                                           gh=self.github.gh, env=self.env) == data.get("head"):
                     number, link = self.open_pull_request(branch, str(data["title"]), str(data["body"]))
