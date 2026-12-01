@@ -236,6 +236,15 @@ def supervise(argv: Sequence[str], workers: int, run_id: str, state: State) -> i
     return max(statuses.values(), default=0)
 
 
+def trusted_profile(checkout: Path, repository: str, base_branch: str, explicit: Path | None) -> Profile:
+    """The operator's ``--profile``, else the project's profile as the base branch's tip has it (fetched now),
+    never the working tree's: its commands run with a GitHub token."""
+
+    if explicit is not None:
+        return load_profile(checkout, repository, explicit)
+    return load_profile(checkout, repository, base=gitops.fetch_branch(checkout, repository, base_branch))
+
+
 def run_command(args: argparse.Namespace) -> int:
     try:
         return _run(args)
@@ -254,7 +263,7 @@ def _run(args: argparse.Namespace) -> int:
     login = github.viewer()
     info = _resolve_repository(github, checkout, args.repo)
     repository, base_branch = str(info["full_name"]), str(info.get("default_branch") or "main")
-    profile = load_profile(checkout, repository, args.profile)
+    profile = trusted_profile(checkout, repository, base_branch, args.profile)
     jobs = jobs_of(args)
     for kind, key, value in (("queue", "[merge] check", profile.merge_check),
                              ("review", "[review] guide", profile.review_guide)):
@@ -450,7 +459,7 @@ def _dashboard(args: argparse.Namespace) -> int:
     login = github.viewer()
     info = _resolve_repository(github, checkout, getattr(args, "repo", None))
     repository, base_branch = str(info["full_name"]), str(info.get("default_branch") or "main")
-    profile = load_profile(checkout, repository, getattr(args, "profile", None))
+    profile = trusted_profile(checkout, repository, base_branch, getattr(args, "profile", None))
     root = getattr(args, "state_dir", None) or default_state_dir(repository)
     fork = getattr(args, "fork", None) or github.fork_of(repository) or f"{login}/{repository.split('/', 1)[1]}"
     try:
@@ -527,11 +536,12 @@ def doctor_command(args: argparse.Namespace) -> int:
                 "gh auth refresh -h github.com -s repo")
         else:
             add("gh login", "ok", f"{login}, scopes: {scopes}")
-    repository = ""
+    repository, base_branch = "", "main"
     profile: Profile | None = None
     if checkout is not None and github is not None and login:
         try:
-            repository = str(_resolve_repository(github, checkout, args.repo)["full_name"])
+            info = _resolve_repository(github, checkout, args.repo)
+            repository, base_branch = str(info["full_name"]), str(info.get("default_branch") or "main")
             add("repository", "ok", repository)
         except (GitHubError, WorkerError) as error:
             add("repository", "fail", str(error)[:300], "pass --repo OWNER/NAME, or give the clone a GitHub origin")
@@ -570,8 +580,9 @@ def doctor_command(args: argparse.Namespace) -> int:
                 add(".lake packages", "ok", "dependencies and a build are present")
     if checkout is not None:
         try:
-            # Without the repository, only AutoformBot's built-in profiles go unread.
-            profile = load_profile(checkout, repository, args.profile)
+            # The project's profile as its base branch has it; without the repository, only --profile is read.
+            profile = (trusted_profile(checkout, repository, base_branch, args.profile) if repository
+                       else load_profile(checkout, repository, args.profile))
             jobs = ["fix", *(["queue"] if profile.merge_check else []), *(["review"] if profile.review_guide else []),
                     "author" + (" (draft claim)" if profile.pr_claim == "draft" else "")]
             add("profile", "ok", f"{profile.source}: jobs {', '.join(jobs)}")
@@ -580,6 +591,9 @@ def doctor_command(args: argparse.Namespace) -> int:
                     "Codex cannot, so a Codex worker leaves the job out", "install Claude Code (`claude`) to review")
         except ProfileError as error:
             add("profile", "fail", str(error)[:500], "fix the profile, or pass --profile FILE")
+        except GitError as error:
+            add("profile", "fail", f"cannot fetch the base branch to read its profile: {str(error)[-300:]}",
+                "check the network and the repository, or pass --profile FILE")
     if github is not None and repository:
         try:
             fork = github.fork_of(repository)

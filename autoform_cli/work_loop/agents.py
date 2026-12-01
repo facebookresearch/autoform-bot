@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import lean_probe
@@ -110,9 +110,10 @@ class Usage:
     transcript: str = ""
     resumes: int = 0
     final_text: str = ""
-    #: The tools and MCP servers the agent reported at start (Claude Code's init event), when it did.
-    tools: list[str] | None = None
-    mcp_servers: list[object] | None = None
+    #: Each init event's ``tools`` and ``mcp_servers`` as Claude Code reported them (``None``: absent).
+    inits: list[tuple[object, object]] = field(default_factory=list)
+    #: Whether the last result event reports a run that finished without error.
+    succeeded: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -240,6 +241,16 @@ def agent_env(base: Mapping[str, str], *, scratch: Path,
     return env
 
 
+def confined(usage: Usage, tools: Sequence[str] = REVIEW_TOOLS) -> bool:
+    """Whether a restricted run is known to have had exactly ``tools`` and no MCP server, and finished: every init
+    event it reported lists both, as expected, and it ended with a successful result. A diagnostic of the CLI's
+    own report, not an OS boundary."""
+
+    return (bool(usage.inits) and usage.exit_status == 0 and not usage.timed_out and usage.succeeded
+            and all(isinstance(found, list) and sorted(map(str, found)) == sorted(tools) and len(found) == len(tools)
+                    and servers == [] for found, servers in usage.inits))
+
+
 def parse_usage(backend: str, transcript: Path, price: Price | None = None) -> Usage:
     """Turns, tokens, cost and session of every session segment in a transcript.
 
@@ -263,8 +274,7 @@ def parse_usage(backend: str, transcript: Path, price: Price | None = None) -> U
             continue
         kind = event.get("type")
         if backend == "claude" and kind == "system" and event.get("subtype") == "init":
-            usage.tools = [str(tool) for tool in event.get("tools") or []]
-            usage.mcp_servers = list(event.get("mcp_servers") or [])
+            usage.inits.append((event.get("tools"), event.get("mcp_servers")))
         if backend == "claude" and kind == "result":
             tokens = event.get("usage") or {}
             usage.segments += 1
@@ -281,6 +291,7 @@ def parse_usage(backend: str, transcript: Path, price: Price | None = None) -> U
             usage.rate_limited = status == 429 or bool(event.get("is_error") and _RATE_LIMIT.search(result_text))
             usage.error = result_text[-1000:] if event.get("is_error") else ""
             usage.final_text = result_text
+            usage.succeeded = event.get("subtype") == "success" and event.get("is_error") is False
         elif backend == "codex":
             if kind == "thread.started":
                 usage.session = event.get("thread_id") or usage.session
@@ -348,6 +359,8 @@ class AgentRunner:
     def run(self, spec: AgentSpec, prompt: str, *, cwd: Path, transcript: Path, timeout: float,
             budget_usd: float | None = None, restricted: bool = False) -> Usage:
         transcript.parent.mkdir(parents=True, exist_ok=True)
+        if restricted:
+            transcript.unlink(missing_ok=True)
         transcript.with_suffix(".prompt.md").write_text(prompt, encoding="utf-8")
         start = time.monotonic()
         session: str | None = None
@@ -370,7 +383,8 @@ class AgentRunner:
             if status is None:
                 usage.timed_out = True
                 break
-            if not usage.rate_limited or not usage.session or attempt == self.max_resumes:
+            # A restricted run is never resumed: each run is judged on its own transcript.
+            if restricted or not usage.rate_limited or not usage.session or attempt == self.max_resumes:
                 break
             session, text = usage.session, _RESUME_PROMPT
             self.sleep(min(self.resume_pause * (attempt + 1), max(0.0, timeout - (time.monotonic() - start))))

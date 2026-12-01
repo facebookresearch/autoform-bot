@@ -9,17 +9,17 @@ article id.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import random
 import re
 import sys
+import tempfile
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .gitops import run_command
+from .gitops import GitError, run_command
 from .profile import Profile
 
 ARTICLE_ID = re.compile(r"(?<![0-9A-Za-z])af_[0-9a-f]{24}(?![0-9A-Za-z])", re.IGNORECASE)
@@ -177,39 +177,60 @@ def candidates(
     return pool if limit is None else pool[:limit]
 
 
-def load_taken_function(checkout: Path, module_path: str) -> Callable[..., Mapping[str, Sequence[int]]]:
-    """``taken(items, pulls)`` from a Python file of the checkout, such as atlas-lean's ``scripts/next_task.py``."""
+_TAKEN = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("autoform_work_taken", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+with open(sys.argv[2], encoding="utf-8") as handle:
+    data = json.load(handle)
+json.dump(sorted(str(node) for node in module.taken(data["items"], data["pulls"])), sys.stdout)
+"""
 
-    path = (checkout / module_path).resolve()
-    if not path.is_relative_to(checkout.resolve()) or not path.is_file():
-        raise TaskError(f"[tasks] taken_module {module_path} is not a file of the checkout")
-    spec = importlib.util.spec_from_file_location("autoform_work_taken", path)
-    if spec is None or spec.loader is None:
-        raise TaskError(f"cannot load {module_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    function = getattr(module, "taken", None)
-    if not callable(function):
-        raise TaskError(f"{module_path} has no taken(items, pulls) function")
-    return function
+
+def run_taken(root: Path, module_path: str, items: Sequence[Mapping[str, object]],
+              pulls: Sequence[Mapping[str, object]], *, env: Mapping[str, str]) -> set[str]:
+    """The ids of the tasks that ``pulls`` take by the project's ``taken(items, pulls)``, such as atlas-lean's
+    ``scripts/next_task.py``, run from ``root`` (a copy of the base commit) in a separate Python process that
+    gets ``env`` (no credentials) and nothing else: one call for every pull request."""
+
+    path = (root / module_path).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.is_file():
+        raise TaskError(f"[tasks] taken_module {module_path} is not a file of the base commit")
+    if not pulls:
+        return set()
+    with tempfile.TemporaryDirectory(prefix="autoform-work-taken-") as scratch:
+        data = Path(scratch) / "input.json"
+        data.write_text(json.dumps({"items": [dict(item) for item in items], "pulls": [dict(pull) for pull in pulls]}),
+                        encoding="utf-8")
+        try:
+            done = run_command([sys.executable, "-I", "-c", _TAKEN, path, data], cwd=root, env=env, timeout=600)
+        except GitError as error:
+            raise TaskError(f"{module_path}: taken() did not run: {error}") from None
+    try:
+        held = json.loads(done.stdout) if done.returncode == 0 else None
+    except ValueError:
+        held = None
+    if not isinstance(held, list):
+        raise TaskError(f"{module_path}: taken() failed: {(done.stderr or done.stdout)[-500:]}")
+    by_node = {str(item.get("node_id")): task_id(item) for item in items}
+    return {by_node.get(str(node), str(node)) for node in held}
 
 
 def tasks_named_by(
     profile: Profile,
-    checkout: Path,
+    root: Path,
     items: Sequence[Mapping[str, object]],
     *,
     title: str,
     body: str,
     branch: str,
     body_html: Callable[[], str],
+    env: Mapping[str, str],
 ) -> set[str]:
     """Ids of the tasks a pull request with this title, body and branch would take."""
 
     if profile.taken_module:
-        taken = load_taken_function(checkout, profile.taken_module)
         pull = {"number": 0, "title": title, "body": body, "body_html": body_html(), "head": {"ref": branch}}
-        held = taken([dict(item) for item in items], [pull])
-        by_node = {str(item.get("node_id")): task_id(item) for item in items}
-        return {by_node.get(str(node), str(node)) for node in held}
+        return run_taken(root, profile.taken_module, items, [pull], env=env)
     return generic_taken(items, [{"title": title, "body": body, "branch": branch}])

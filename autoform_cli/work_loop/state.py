@@ -117,20 +117,6 @@ class State:
             return index
         raise RuntimeError(f"all {limit} worker slots of {self.root} are in use")
 
-    def slot_free(self, index: int) -> bool:
-        """Whether no running worker holds slot ``index`` (this process's own slot counts as held)."""
-
-        path = self.root / "locks" / f"slot-{index}.lock"
-        if not path.exists():
-            return True
-        with open(path, "a+") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return False
-            fcntl.flock(handle, fcntl.LOCK_UN)
-            return True
-
     @contextlib.contextmanager
     def try_lock(self, name: str) -> Iterator[bool]:
         """Try ``locks/<name>.lock`` without waiting; yield whether this process holds it."""

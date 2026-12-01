@@ -76,6 +76,8 @@ def searched(q):
     if "reviewed-by:" in q:
         who = q.split("reviewed-by:", 1)[1].split()[0]
         return [pr for pr in open_prs if any(r["author"]["login"] == who for r in pr.get("reviews", []))]
+    if "is:merged" in q:
+        return [pr for pr in state["prs"].values() if pr.get("merged_at")]
     if "review:none" in q:
         return [pr for pr in open_prs if not pr.get("reviews") and not pr.get("draft")
                 and pr.get("author", "octo") != "octo"]
@@ -99,8 +101,10 @@ if path == "graphql":
     fields = dict(a.split("=", 1) for a in args[2:] if "=" in a and not a.startswith("query="))
     query = next(a for a in args if a.startswith("query="))
     if "search(" in query and "is:issue" in fields["q"]:
-        nodes = [{"number": i["number"], "title": i["title"], "body": i["body"], "bodyHTML": "<p>" + i["body"] + "</p>"}
-                 for i in state.get("claim_issues", [])]
+        since = re.search(r"updated:>=(\S+)", fields["q"]).group(1)
+        nodes = [{"number": i["number"], "title": i["title"], "body": i["body"], "bodyHTML": "<p>" + i["body"] + "</p>",
+                  "createdAt": i.get("created_at", "2026-11-20T00:00:00Z")}
+                 for i in state.get("claim_issues", []) if i.get("updated_at", "9999") >= since]
         out({"data": {"search": {"pageInfo": {"hasNextPage": False}, "nodes": nodes}}})
     if "search(" in query:
         found = [node(pr) for pr in searched(fields["q"])]
@@ -121,6 +125,7 @@ if path == "graphql":
         head = head_of(pr)
         logins = pr.get("commit_logins", ["alice"])
         nodes = [{"commit": {"oid": head if index == len(logins) - 1 else f"c{index}",
+                             "message": pr.get("commit_message", "Contribute"),
                              "author": {"user": {"login": login}}, "committer": {"user": {"login": login}},
                              "authors": {"totalCount": pr.get("co_authors", 1), "nodes": [{"user": {"login": login}}]}}}
                  for index, login in enumerate(logins)]
@@ -265,8 +270,8 @@ else:
     with open(report, "w") as f:
         json.dump(step.get("report", {"status": "done"}), f)
     result = "ok"
-print(json.dumps({"type": "result", "total_cost_usd": step.get("cost", 0.25), "num_turns": 3, "usage": {},
-                  "session_id": "session-1", "is_error": False, "result": result}))
+print(json.dumps({"type": "result", "subtype": "success", "total_cost_usd": step.get("cost", 0.25), "num_turns": 3,
+                  "usage": {}, "session_id": "session-1", "is_error": False, "result": result}))
 '''
 
 
@@ -326,7 +331,7 @@ def world(tmp_path: Path) -> dict[str, Path]:
 
 
 def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str = "claude",
-             extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+             extra_env: dict[str, str] | None = None, profile: bool = True) -> subprocess.CompletedProcess[str]:
     root = world["root"]
     env = dict(os.environ, **(extra_env or {}))
     env.update(
@@ -343,7 +348,8 @@ def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str
     )
     command = [
         sys.executable, "-m", "autoform_cli", "work", "run", "--repo", "up/proj", "--checkout", str(world["checkout"]),
-        "--profile", str(root / "profile.toml"), "--tasks", str(root / "tasks.json"), "--agent", agent,
+        *(["--profile", str(root / "profile.toml"), "--tasks", str(root / "tasks.json")] if profile else []),
+        "--agent", agent,
         "--claims-repo", "file://" + str(world["remotes"] / "octo" / "claims.git"),
         "--state-dir", str(root / "state"), *extra,
     ]
@@ -639,16 +645,18 @@ root = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(root, "merge-log.jsonl"), "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "token": os.environ.get("GH_TOKEN"),
                         "leak": os.environ.get("LEAKY_SECRET"), "fake": os.environ.get("FAKE_GH_STATE")}) + "\n")
-verdict = json.load(open(os.path.join(root, "verdict.json")))
-if sys.argv[1] == "check":
-    verdict.setdefault("head", sys.argv[3])
-    print(json.dumps(verdict))
-    sys.exit(0 if verdict.get("ready") else 1)
-state_path = os.path.join(root, "gh-state.json")
-state = json.load(open(state_path))
-state["prs"][sys.argv[2]]["in_queue"] = True
-json.dump(state, open(state_path, "w"))
-print(json.dumps({"ok": True, "position": 1}))
+text = open(os.path.join(root, "verdict.json")).read()
+try:
+    verdict = json.loads(text)
+except ValueError:
+    print(text)  # not JSON at all
+    sys.exit(0)
+if "head" not in verdict:
+    verdict["head"] = sys.argv[3]
+elif verdict["head"] is None:
+    del verdict["head"]
+print(json.dumps(verdict))
+sys.exit(0 if verdict.get("ready") else 1)
 """
 
 
@@ -659,7 +667,6 @@ def with_queue(world, verdict: dict) -> Path:
     write_profile(world, f"""
         [merge]
         check = ["python3", "{script}", "check", "{{number}}", "{{head}}"]
-        command = ["python3", "{script}", "enqueue", "{{number}}", "{{head}}"]
         handoff = ["fork", "codex"]
         """)
     return world["root"] / "merge-log.jsonl"
@@ -669,7 +676,7 @@ def merge_calls(log: Path) -> list[dict]:
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
-NOT_READY = {"verdict": "NOT READY", "ready": False,
+NOT_READY = {"verdict": "NOT READY", "ready": False, "only": None,
              "checks": [{"name": "state", "ok": True}, {"name": "codex", "ok": False}, {"name": "fork", "ok": False}]}
 
 
@@ -728,39 +735,55 @@ def test_an_advisory_failure_is_not_repaired_and_an_approval_asks_for_nothing(wo
     state["prs"]["100"]["reviews"] = [review("APPROVED"), person_review("APPROVED", body="Looks good")]
     set_gh_state(world, state)
     runs = len(agent_log(world))
-    result = run_loop(world, "--only", "fix")
+    result = run_loop(world, "--only", "fix,author")
     assert '"outcome": "merge-ready"' in result.stdout, result.stdout
     assert len(agent_log(world)) == runs and claim_refs(world) == []
 
 
-def test_the_queue_job_hands_off_a_fork_s_approved_head_once_and_never_enqueues_it(world):
+def test_the_queue_job_hands_off_a_fork_s_approved_head_once_and_never_queues_it(world):
     log = with_queue(world, NOT_READY)
     run_loop(world)
     merge_ready(world, "100", person_review("APPROVED"))
     result = run_loop(world, "--only", "queue", extra_env={"LEAKY_SECRET": "s3cr3t"})
     assert '"outcome": "handed-off"' in result.stdout, result.stdout
     calls = merge_calls(log)
-    assert [call["argv"][0] for call in calls] == ["check"]
     head = git(world["remotes"] / "octo" / "proj.git", "rev-parse", f"refs/heads/{gh_state(world)['prs']['100']['branch']}")
-    assert calls[0]["argv"][1:] == ["100", head] and calls[0]["token"] == "fake-token"  # gh's, as preflight reads
+    assert [call["argv"] for call in calls] == [["check", "100", head]] and calls[0]["token"] == "fake-token"
     # The project's command runs from the base checkout, and sees nothing else of the operator's environment.
     assert Path(calls[0]["cwd"]) == world["root"] / "state" / "base"
     assert calls[0]["leak"] is None and calls[0]["fake"] is None
     comments = gh_state(world)["prs"]["100"]["comments"]
-    assert len(comments) == 1 and f"`{head}`, is approved" in comments[0]["body"] and "codex" in comments[0]["body"]
-    # A READY verdict on a fork's head is still not this account's to queue.
-    (world["root"] / "verdict.json").write_text(json.dumps({"verdict": "READY", "ready": True, "checks": []}))
+    assert len(comments) == 1
+    assert comments[0]["body"].startswith(
+        f"This pull request comes from a fork, so its author cannot queue it. Its head `{head}` has an approval from "
+        "carol; a maintainer can check it with `python3 ")
+    assert "and queue it if it passes." in comments[0]["body"]
+    # Another approval makes the job look again, but one handoff is enough for a head.
     state = gh_state(world)
     state["prs"]["100"]["reviews"].append(person_review("APPROVED", who="dave", rid=57))
     set_gh_state(world, state)
     (world["root"] / "state" / "cache" / "pull-requests-octo.json").unlink()  # the 2-minute snapshot
     run_loop(world, "--only", "queue")
-    assert [call["argv"][0] for call in merge_calls(log)] == ["check", "check"]
-    assert len(gh_state(world)["prs"]["100"]["comments"]) == 1  # one handoff per head
+    assert len(merge_calls(log)) == 2 and len(gh_state(world)["prs"]["100"]["comments"]) == 1
 
 
-def test_the_queue_job_leaves_a_head_with_a_standing_change_request_or_a_failure_it_can_fix(world):
-    log = with_queue(world, {**NOT_READY, "checks": [{"name": "freshness", "ok": False}]})
+@pytest.mark.parametrize("output", ["not json", {"ready": True, "checks": [], "head": None},
+                                    {"ready": "yes", "checks": []},
+                                    {"ready": True, "checks": [], "head": "f" * 40},
+                                    {"ready": False, "checks": [{"name": "fork"}]},
+                                    {**NOT_READY, "only": ["fork"]}])
+def test_a_verdict_that_is_incomplete_or_about_another_head_hands_off_nothing(world, output):
+    log = with_queue(world, NOT_READY)
+    (world["root"] / "verdict.json").write_text(output if isinstance(output, str) else json.dumps(output))
+    run_loop(world)
+    merge_ready(world, "100", person_review("APPROVED"))
+    result = run_loop(world, "--only", "queue")
+    assert '"outcome": "check-failed"' in result.stdout, result.stdout
+    assert len(merge_calls(log)) == 1 and gh_state(world)["prs"]["100"]["comments"] == []
+
+
+def test_the_queue_job_hands_off_nothing_with_a_failure_an_author_can_fix_or_a_standing_change_request(world):
+    log = with_queue(world, {**NOT_READY, "checks": [{"name": "freshness", "ok": False}, {"name": "fork", "ok": False}]})
     run_loop(world)
     merge_ready(world, "100", person_review("APPROVED"))
     run_loop(world, "--only", "queue")
@@ -769,55 +792,30 @@ def test_the_queue_job_leaves_a_head_with_a_standing_change_request_or_a_failure
     state = gh_state(world)
     state["prs"]["100"]["reviews"].append(person_review("CHANGES_REQUESTED", who="erin", rid=58))
     set_gh_state(world, state)
+    (world["root"] / "state" / "cache" / "pull-requests-octo.json").unlink()
     run_loop(world, "--only", "queue")
-    assert gh_state(world)["prs"]["100"]["comments"] == []
+    assert len(merge_calls(log)) == 2 and gh_state(world)["prs"]["100"]["comments"] == []
 
 
-def test_the_queue_job_enqueues_only_a_ready_head_of_a_branch_in_the_repository_itself(world):
-    log = with_queue(world, {"verdict": "READY", "ready": True, "checks": []})
+def test_a_head_that_left_the_merge_queue_unmerged_is_not_checked_again_and_the_dashboard_says_so(world):
+    log = with_queue(world, NOT_READY)
     run_loop(world)
-    merge_ready(world)
+    merge_ready(world, "100", person_review("APPROVED"))
     state = gh_state(world)
-    state["prs"]["100"]["head_repo"] = "up/proj"
+    state["prs"]["100"]["in_queue"] = True
     set_gh_state(world, state)
-    result = run_loop(world, "--only", "queue", "--fork", "up/proj")
-    assert '"outcome": "queued"' in result.stdout, result.stdout
-    assert [call["argv"][0] for call in merge_calls(log)] == ["check", "enqueue"]
-    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
-    assert record["queue_run"]["queued"] is True
-    # A queued pull request is left alone, even when a person asks for something.
+    run_loop(world, "--only", "queue")
+    assert merge_calls(log) == []  # queued: nothing to do
     state = gh_state(world)
-    state["prs"]["100"]["comments"].append({"databaseId": 71, "author": {"login": "alice", "__typename": "User"},
-                                            "createdAt": "2026-11-22T13:00:00Z", "body": "Rename it.", "url": ""})
+    state["prs"]["100"]["in_queue"] = False  # removed from the queue at the same head
     set_gh_state(world, state)
-    pushes = len([row for row in events(world) if row["event"] == "pushed"])
-    runs = len(agent_log(world))
-    run_loop(world, "--fork", "up/proj", "--skip", "author")
-    assert len([row for row in events(world) if row["event"] == "pushed"]) == pushes and len(agent_log(world)) == runs
-
-
-def test_an_unknown_enqueue_outcome_is_read_back_before_anything_else(world):
-    log = with_queue(world, {"verdict": "READY", "ready": True, "checks": []})
-    run_loop(world)
-    merge_ready(world)
-    record_path = world["root"] / "state" / "prs" / "100.json"
-    data = json.loads(record_path.read_text())
-    data["queue_run"] = {"status": "running", "head": "x", "key": "x", "at": 0}
-    record_path.write_text(json.dumps(data))
+    (world["root"] / "state" / "cache" / "pull-requests-octo.json").unlink()
     result = run_loop(world, "--only", "queue")
-    assert '"outcome": "unknown"' in result.stdout and merge_calls(log) == []
-    assert json.loads(record_path.read_text())["queue_run"]["status"] == "unknown"
-
-
-def test_a_verdict_about_another_head_queues_nothing(world):
-    log = with_queue(world, {"verdict": "READY", "ready": True, "checks": [], "head": "f" * 40})
-    run_loop(world)
-    merge_ready(world)
-    state = gh_state(world)
-    state["prs"]["100"]["head_repo"] = "up/proj"
-    set_gh_state(world, state)
-    result = run_loop(world, "--only", "queue", "--fork", "up/proj")
-    assert '"outcome": "moved"' in result.stdout and [c["argv"][0] for c in merge_calls(log)] == ["check"]
+    assert '"outcome": "idle"' in result.stdout and merge_calls(log) == []
+    assert gh_state(world)["prs"]["100"]["comments"] == []
+    dashboard = run_dashboard(world)
+    row = dashboard["pull_requests"][0]
+    assert row["action"] == "operator" and "left the merge queue unmerged" in row["reason"]
 
 
 def test_a_repair_is_not_pushed_once_the_head_joins_the_merge_queue(world):
@@ -961,10 +959,11 @@ def test_a_head_that_moves_during_the_claim_is_checked_again_and_this_login_s_co
     state["after_comment"] = {"push": pushed, "fields": {"commit_logins": ["alice", "octo"]}}
     set_gh_state(world, state)
     result = run_loop(world, "--only", "review")
-    assert '"outcome": "stopped-reviewing"' in result.stdout, result.stdout
+    assert '"outcome": "released"' in result.stdout, result.stdout
     pr = gh_state(world)["prs"]["7"]
     assert not pr.get("reviews") and agent_log(world) == []
-    assert "stops reviewing it" in pr["comments"][-1]["body"]
+    assert pr["comments"][-1]["body"].startswith(
+        "This worker releases its claim on this review: this account now has commits on it.")
     run_loop(world, "--only", "review")
     assert len(gh_state(world)["prs"]["7"]["comments"]) == 2  # claim and stop, nothing more
 
@@ -1025,11 +1024,11 @@ def test_a_dry_run_never_posts_a_pending_review_and_a_review_needs_a_confined_ag
     seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
     reviewing(world)
     head = other_pull_request(world)
+    run_loop(world, "--only", "fix")  # the state directory and its site id
     root = world["root"] / "state" / "reviews" / "up__proj" / "octo"
-    root.mkdir(parents=True)
     pending = {"kind": "review", "head": head, "to": "", "body": "Fine.", "event": "APPROVE", "verdict": "approved",
                "seen": []}
-    (root / "7.json").write_text(json.dumps({"number": 7, "claimed_at": "2026-11-22T10:00:00Z", "pending": pending}))
+    claimed_record(world, 7, pending=pending)
     (world["root"] / "plan.json").write_text(json.dumps([approve()]))
     result = run_loop(world, "--only", "review", "--dry-run")
     assert '"outcome": "dry-run-review"' in result.stdout, result.stdout
@@ -1043,14 +1042,16 @@ def test_a_dry_run_never_posts_a_pending_review_and_a_review_needs_a_confined_ag
     assert '"outcome": "review-failed"' in result.stdout and not gh_state(world)["prs"]["7"].get("reviews")
 
 
-def test_a_review_holding_a_secret_is_not_posted(world):
+def test_a_review_holding_a_secret_is_not_posted_and_waits_for_the_operator(world):
     seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
     reviewing(world)
     other_pull_request(world)
-    (world["root"] / "plan.json").write_text(json.dumps([approve("Use ghp_" + "a" * 36 + " to fetch it.")]))
-    result = run_loop(world, "--only", "review", check=False)
-    assert result.returncode == 1 and "looks like a secret" in result.stdout
+    (world["root"] / "plan.json").write_text(json.dumps([approve("Use ghp_" + "a" * 36 + " to fetch it."), approve()]))
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "withheld"' in result.stdout and "ghp_" not in result.stdout + result.stderr, result.stdout
     assert not gh_state(world)["prs"]["7"].get("reviews")
+    run_loop(world, "--only", "review")
+    assert len(agent_log(world)) == 1 and not gh_state(world)["prs"]["7"].get("reviews")
 
 
 def test_the_review_search_pages_past_pull_requests_others_engaged_with(world):
@@ -1098,34 +1099,6 @@ def test_a_worker_slot_holds_one_review_claim_at_a_time_and_names_itself_in_it(w
     result = run_loop(world, "--only", "review")
     assert '"pr": 8' in result.stdout and '"outcome": "reviewed"' in result.stdout, result.stdout
     assert review_records(world)[7]["closed"] == "closed" and len(agent_log(world)) == 2
-
-
-def test_a_claim_is_left_to_its_running_slot_and_taken_over_from_a_stopped_one(world):
-    import fcntl
-
-    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
-    reviewing(world)
-    head = other_pull_request(world, 8)
-    other_pull_request(world, 7)
-    run_loop(world, "--only", "fix")  # makes the state directory and its site id
-    site = (world["root"] / "state" / "site-id").read_text().strip()
-    root = world["root"] / "state" / "reviews" / "up__proj" / "octo"
-    root.mkdir(parents=True)
-    (root / "8.json").write_text(json.dumps({
-        "number": 8, "claimed_at": "2026-11-21T00:00:00Z", "claim_comment": "issue:1", "reviewed_head": head,
-        "seen": [], "worker": f"octo-{site}-w2"}))
-    (world["root"] / "plan.json").write_text(json.dumps([approve()]))
-    with open(world["root"] / "state" / "locks" / "slot-2.lock", "a+") as slot:
-        fcntl.flock(slot, fcntl.LOCK_EX)  # a worker runs in slot 2
-        result = run_loop(world, "--only", "review")
-    assert '"pr": 7' in result.stdout and '"outcome": "reviewed"' in result.stdout, result.stdout
-    assert review_records(world)[8]["worker"] == f"octo-{site}-w2"
-    state = gh_state(world)
-    state["prs"]["7"]["state"] = "CLOSED"
-    set_gh_state(world, state)
-    run_loop(world, "--only", "review")
-    assert review_records(world)[8]["worker"] == f"octo-{site}-w1"
-    assert [row["pr"] for row in events(world) if row["event"] == "review-adopted"] == [8]
 
 
 def test_a_codex_worker_leaves_the_review_job_out(world):
@@ -1224,6 +1197,35 @@ def test_a_draft_left_by_a_stopped_attempt_is_closed_only_while_unchanged(world,
         assert gh_state(world)["prs"]["100"].get("state", "OPEN") == "OPEN" and record["needs_operator"]
 
 
+def dashboard_env(world) -> dict[str, str]:
+    return dict(os.environ, PATH=f"{world['bin']}{os.pathsep}{os.environ.get('PATH', '')}",
+                FAKE_GH_STATE=str(world["root"] / "gh-state.json"), FAKE_GH_REMOTES=str(world["remotes"]),
+                AUTOFORM_WORK_GIT_BASE="file://" + str(world["remotes"]), XDG_STATE_HOME=str(world["root"] / "xdg-state"))
+
+
+def run_dashboard(world) -> dict:
+    common = ["--repo", "up/proj", "--checkout", str(world["checkout"]), "--profile", str(world["root"] / "profile.toml"),
+              "--state-dir", str(world["root"] / "state")]
+    done = subprocess.run([sys.executable, "-m", "autoform_cli", "work", "dashboard", *common, "--json"],
+                          env=dashboard_env(world), capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_without_profile_the_base_branch_s_profile_runs_never_the_working_tree_s(world):
+    picked = world["root"] / "picked"
+    def profile(which: str) -> str:
+        code = f"import json, pathlib; pathlib.Path('{picked}').open('a').write('{which};'); print(json.dumps([]))"
+        return f'schema = "autoform-work-profile/v1"\n[tasks]\ncommand = ["python3", "-c", "{code}"]\n'
+
+    seed_main(world, {".autoform/work.toml": profile("base")})
+    git(world["checkout"], "fetch", "-q", "origin")
+    (world["checkout"] / ".autoform").mkdir(exist_ok=True)
+    (world["checkout"] / ".autoform" / "work.toml").write_text(profile("working tree"))
+    run_loop(world, "--only", "author", profile=False)
+    assert picked.read_text() == "base;"
+
+
 def test_the_dashboard_reads_only_and_says_what_each_job_would_do(world):
     with_queue(world, NOT_READY)
     seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
@@ -1232,15 +1234,8 @@ def test_the_dashboard_reads_only_and_says_what_each_job_would_do(world):
     merge_ready(world)
     other_pull_request(world)
     calls_before = len(gh_state(world)["calls"])
-    env = dict(os.environ, PATH=f"{world['bin']}{os.pathsep}{os.environ.get('PATH', '')}",
-               FAKE_GH_STATE=str(world["root"] / "gh-state.json"), FAKE_GH_REMOTES=str(world["remotes"]),
-               AUTOFORM_WORK_GIT_BASE="file://" + str(world["remotes"]), XDG_STATE_HOME=str(world["root"] / "xdg-state"))
-    common = ["--repo", "up/proj", "--checkout", str(world["checkout"]), "--profile", str(world["root"] / "profile.toml"),
-              "--state-dir", str(world["root"] / "state")]
-    done = subprocess.run([sys.executable, "-m", "autoform_cli", "work", "dashboard", *common, "--json"], env=env,
-                          capture_output=True, text=True, timeout=300)
-    assert done.returncode == 0, done.stderr
-    data = json.loads(done.stdout)
+    env = dashboard_env(world)
+    data = run_dashboard(world)
     assert data["schema"] == "autoform-work-dashboard/v1" and data["login"] == "octo"
     assert data["jobs"]["queue"]["pull_requests"] == [100] and data["jobs"]["review"]["available"] == [7]
     assert data["pull_requests"][0]["action"] == "queue" and data["status"]["schema"] == "autoform-work-status/v1"
@@ -1288,3 +1283,141 @@ def test_a_dry_run_review_posts_nothing_and_keeps_its_text(world):
     kept = list((world["root"] / "state" / "workers").glob("*/dry-run-review-7.md"))
     assert kept and kept[0].read_text().startswith("APPROVE") and "Verdict: approved" in kept[0].read_text()
     assert not (world["root"] / "state" / "reviews").exists()
+
+
+def claim_comment(world, *, at: str, worker: str = "w1", cid: int = 950) -> dict:
+    site = (world["root"] / "state" / "site-id").read_text().strip()
+    mark = json.dumps({"review": "claim", "site": f"octo-{site}", "worker": f"octo-{site}-{worker}"},
+                      sort_keys=True, separators=(",", ":"))
+    return {"databaseId": cid, "author": {"login": "octo", "__typename": "User"}, "createdAt": at,
+            "body": f"Mine.\n\n<!-- autoform-work {mark} -->", "url": ""}
+
+
+def claimed_record(world, number: int, **fields) -> None:
+    site = (world["root"] / "state" / "site-id").read_text().strip()
+    root = world["root"] / "state" / "reviews" / "up__proj" / "octo"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / f"{number}.json").write_text(json.dumps({"number": number, "claimed_at": "2026-11-22T11:00:00Z",
+                                                     "worker": f"octo-{site}-w1", **fields}))
+
+
+def test_a_recovered_claim_answers_to_the_first_claim_rule_and_a_deleted_one_frees_the_slot(world):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    run_loop(world, "--only", "fix")  # the state directory and its site id
+    other_pull_request(world, 7, comments=[
+        {"databaseId": 5, "author": {"login": "bob", "__typename": "User"}, "createdAt": "2026-11-22T10:59:00Z",
+         "body": "I review this.", "url": ""}])
+    state = gh_state(world)
+    state["prs"]["7"]["comments"].append(claim_comment(world, at="2026-11-22T11:00:00Z"))
+    set_gh_state(world, state)
+    claimed_record(world, 7)  # a claim whose response was lost: bob was first
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "claim-lost"' in result.stdout, result.stdout
+    assert [c["author"]["login"] for c in gh_state(world)["prs"]["7"]["comments"]] == ["bob"]
+    assert review_records(world)[7]["closed"] == "lost" and agent_log(world) == []
+    # A claim someone deleted is no claim: the record goes, and the slot claims the next pull request.
+    other_pull_request(world, 8)
+    claimed_record(world, 8, claim_comment="issue:951")
+    (world["root"] / "plan.json").write_text(json.dumps([approve()]))
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "claim-gone"' in result.stdout, result.stdout
+    assert review_records(world)[8]["closed"] == "withdrawn"
+
+
+@pytest.mark.parametrize("case", ["long", "batch"])
+def test_the_review_job_leaves_what_a_review_prompt_cannot_hold_whole_and_graph_sync_batches(world, case):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world, skip_trailers='["Graph-sync-base", "Graph-sync-through"]')
+    if case == "long":
+        other_pull_request(world, files={"Long.md": "x" * 500_000 + "\n"})
+    else:
+        other_pull_request(world, commit_message="Graph sync\n\nPlace two modules.\n\nGraph-sync-base: " + "1" * 40
+                           + "\nGraph-sync-through: " + "2" * 40 + "\n")
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "idle"' in result.stdout, result.stdout
+    assert not gh_state(world)["prs"]["7"].get("comments") and agent_log(world) == []
+    reason = [row["reason"] for row in events(world) if row["event"] == "review-skipped"][-1]
+    assert ("longer than a review prompt" in reason) if case == "long" else ("Graph-sync-base trailer" in reason)
+
+
+def test_a_draft_promoted_while_the_loop_writes_its_closing_comment_is_left_to_the_operator(world):
+    with_draft_claim(world)
+    (world["root"] / "plan.json").write_text(json.dumps([{"report": {"status": "blocked", "notes": "false"}}]))
+    state = gh_state(world)
+    state["after_comment"] = {"fields": {"draft": False}}  # someone marks it ready meanwhile
+    set_gh_state(world, state)
+    run_loop(world)
+    pr = gh_state(world)["prs"]["100"]
+    assert pr.get("state", "OPEN") == "OPEN" and pr["draft"] is False
+    assert json.loads((world["root"] / "state" / "prs" / "100.json").read_text())["needs_operator"]
+
+
+def test_a_push_a_queue_entry_overtook_waits_for_a_later_round_and_parks_nothing(world):
+    run_loop(world)
+    state = gh_state(world)
+    state["prs"]["100"]["comments"] = [{"databaseId": 71, "author": {"login": "alice", "__typename": "User"},
+                                        "createdAt": "2026-11-22T13:00:00Z", "body": "Rename it.", "url": ""}]
+    set_gh_state(world, state)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "renamed\n"}, "report": {"status": "done", "commit_message": "Rename"}, "queue_pr": "100"},
+    ]))
+    result = run_loop(world, "--only", "fix")
+    assert '"outcome": "moved"' in result.stdout, result.stdout
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    assert not record.get("parked") and not record.get("pending_park")
+    assert [c["author"]["login"] for c in gh_state(world)["prs"]["100"]["comments"]] == ["alice"]
+
+
+def test_an_expired_claim_issue_claims_nothing(world):
+    profile_key(world, "tasks", 'claim_issues = "[Claim]"')
+    state = gh_state(world)
+    state["claim_issues"] = [{"number": 40, "title": "[Claim] the great result", "body": f"Tasks: {ARTICLE}",
+                              "updated_at": "2020-01-01T00:00:00Z"}]
+    set_gh_state(world, state)
+    run_loop(world)
+    assert list(gh_state(world)["prs"]) == ["100"]
+
+
+def test_a_task_a_pull_request_merged_before_the_task_list_refreshed_is_not_handed_in(world):
+    with_draft_claim(world)
+    state = gh_state(world)
+    state["prs"]["60"] = {"number": 60, "title": "Prove it", "body": f"Tasks: {ARTICLE}", "branch": "theirs",
+                          "author": "bob", "url": "", "created_at": "2026-11-01T00:00:00Z", "state": "MERGED",
+                          "merged_at": "2026-12-01T00:00:00Z"}
+    set_gh_state(world, state)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"}}]))
+    result = run_loop(world)
+    assert '"outcome": "claimed-by-older"' in result.stdout, result.stdout
+    assert gh_state(world)["prs"]["101"]["state"] == "CLOSED" and claim_refs(world) == []
+
+
+def test_one_pending_publication_is_recovered_per_round(world):
+    fork = world["remotes"] / "octo" / "proj.git"
+    work = world["root"] / "pending-work"
+    git(world["root"], "clone", "-q", str(fork), str(work))
+    pending = world["root"] / "state" / "pending"
+    pending.mkdir(parents=True)
+    for name in ("one", "two"):
+        git(work, "-c", "user.name=O", "-c", "user.email=o@example.invalid", "commit", "-q", "--allow-empty", "-m", name)
+        git(work, "push", "-q", "origin", f"HEAD:refs/heads/autoform-work/{name}")
+        (pending / f"{name}.json").write_text(json.dumps({
+            "branch": f"autoform-work/{name}", "title": name, "body": f"Tasks: {ARTICLE}", "task": ARTICLE,
+            "claim": ARTICLE, "head": git(work, "rev-parse", "HEAD"), "worker": "w", "at": 0, "login": "octo",
+            "repository": "up/proj", "push_repository": "octo/proj",
+            "claims_repo": "file://" + str(world["remotes"] / "octo" / "claims.git")}))
+    result = run_loop(world, "--only", "fix,author")
+    assert '"recovered": true' in result.stdout and len(gh_state(world)["prs"]) == 1, result.stdout
+    run_loop(world, "--only", "fix,author")
+    assert len(gh_state(world)["prs"]) == 2 and not list(pending.glob("*.json"))
+
+
+def test_a_pull_request_text_holding_a_secret_never_leaves_the_machine(world):
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"},
+         "report": {"status": "done", "pr_body": "token ghp_" + "b" * 36, "commit_message": "Prove it"}}]))
+    result = run_loop(world)
+    assert '"outcome": "withheld"' in result.stdout and "ghp_" not in result.stdout, result.stdout
+    assert gh_state(world)["prs"] == {}
+    assert not [call for call in gh_state(world)["calls"] if "markdown" in call]

@@ -199,12 +199,18 @@ def _mark(fields: Mapping[str, object]) -> str:
     return "<!-- autoform-work " + json.dumps(dict(fields), sort_keys=True, separators=(",", ":")) + " -->"
 
 
+def _inert(text: object) -> str:
+    """An agent's text with no HTML comment in it, so that the only marker of what the loop posts is its own."""
+
+    return str(text).replace("<!--", "&lt;!--")
+
+
 def review_body(text: str, *, verdict: str, login: str, agent: str, guide: str, base: str, head: str, site: str,
                 to: str, code_owner: bool) -> str:
     """The posted review: the agent's findings, a line saying an agent wrote it, the loop's marker, and the
     verdict line last."""
 
-    kept = [line for line in str(text).strip().splitlines() if not line.strip().lower().startswith("verdict:")]
+    kept = [line for line in _inert(text).strip().splitlines() if not line.strip().lower().startswith("verdict:")]
     findings = "\n".join(kept).strip()[:_MAX_TEXT]
     note = (
         f"This review was written by an AI agent ({agent}) that `autoform work`, AutoformBot's worker loop, runs for "
@@ -219,5 +225,5 @@ def review_body(text: str, *, verdict: str, login: str, agent: str, guide: str, 
 
 def reply_body(text: str, *, login: str, agent: str, head: str, site: str, to: str) -> str:
     note = f"Written by an AI agent ({agent}) that AutoformBot's worker loop runs for {login}, reviewing this pull request."
-    return f"{str(text).strip()[:_MAX_TEXT]}\n\n---\n{note}\n" + _mark({"review": "reply", "head": head, "site": site,
+    return f"{_inert(text).strip()[:_MAX_TEXT]}\n\n---\n{note}\n" + _mark({"review": "reply", "head": head, "site": site,
                                                                         "to": to}) + "\n"

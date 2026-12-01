@@ -3,13 +3,13 @@
 A worker repeats rounds. Each round does one job, the first that applies:
 fix one of the loop's own open pull requests (answer a person, merge the base
 branch into a conflicting branch, address the review bot's requested changes,
-repair a failed check or a removal from the merge queue), queue one with the
-project's merge command, review someone else's, or author a new ready task;
+repair a failed check), check a merge-ready one with the project's read-only
+merge check and hand it off, review someone else's, or author a new ready task;
 the profile opts in to queueing and reviewing. An author attempt claims the
 task on the claim board (and, if the profile asks, with a draft pull request),
 runs a coding agent without GitHub credentials, verifies the result itself, and
 only then pushes the change and opens or readies its pull request, which is the
-task's public claim. The loop never merges or dequeues, and touches pull
+task's public claim. The loop never merges, queues or dequeues, and touches pull
 requests it did not open only to review them.
 
 The modules: :mod:`.profile` (what the loop knows about a project),

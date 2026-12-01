@@ -60,13 +60,17 @@ class GitHubError(RuntimeError):
     pass
 
 
+class SecretError(GitHubError):
+    """Text the loop would send that looks like it holds a secret."""
+
+
 def refuse_secrets(*texts: object) -> None:
-    """Refuse to publish text that looks like it holds a token or a private key."""
+    """Refuse to send text that looks like it holds a token or a private key (a fixed set of patterns, not every
+    secret). The error never quotes the match."""
 
     for text in texts:
-        match = SECRET.search(str(text or ""))
-        if match:
-            raise GitHubError(f"refusing to post text that looks like a secret ({match.group(0)[:6]}...)")
+        if SECRET.search(str(text or "")):
+            raise SecretError("refusing to send text that looks like it holds a token or a private key")
 
 
 def is_bot(author: Mapping[str, object] | None, extra: frozenset[str] = frozenset()) -> bool:
@@ -388,11 +392,13 @@ class GitHub:
         nodes = (data.get("search") or {}).get("nodes") or []  # type: ignore[union-attr]
         return [normalize_pr(node) for node in nodes if node]
 
-    def search_pull_requests(self, query: str, *, page: int = 50, limit: int = 1000) -> Iterator[dict[str, object]]:
-        """The pull requests a GitHub search returns, page after page in its order (GitHub stops at 1,000)."""
+    def search(self, query: str, fragment: str, *, page: int = 50, limit: int = 1000,
+               complete: bool = False) -> Iterator[dict[str, object]]:
+        """The nodes a GitHub search returns, page after page in its order, each read with ``fragment`` (GitHub
+        stops at 1,000). With ``complete``, more results than ``limit`` are an error rather than cut."""
 
         gql = ("query($q:String!,$n:Int!,$c:String){search(query:$q,type:ISSUE,first:$n,after:$c){"
-               "pageInfo{hasNextPage endCursor} nodes{... on PullRequest{" + SEARCH_FIELDS + "}}}}")
+               "pageInfo{hasNextPage endCursor} nodes{" + fragment + "}}}")
         cursor, seen = None, 0
         while seen < limit:
             variables: dict[str, object] = {"q": query, "n": page}
@@ -407,17 +413,23 @@ class GitHub:
             if not info.get("hasNextPage") or not info.get("endCursor"):
                 return
             cursor = str(info["endCursor"])
+        if complete:
+            raise GitHubError(f"more than {limit} results for {query!r}")
+
+    def search_pull_requests(self, query: str) -> Iterator[dict[str, object]]:
+        return self.search(query, "... on PullRequest{" + SEARCH_FIELDS + "}")
 
     def commit_logins(self, repository: str, number: int, head: str, limit: int = 250) -> set[str] | None:
         """The accounts that authored, co-authored or committed a commit of the pull request at ``head`` (lower
-        case, ``""`` for a person with no account); ``None`` when that cannot be read in full: more than ``limit``
-        commits, a commit with more co-authors than one read returns, or another head."""
+        case, ``""`` for a person with no account), and ``trailer:<key>`` (lower case) for each trailer key of a
+        commit message; ``None`` when that cannot be read in full: more than ``limit`` commits, a commit with more
+        co-authors than one read returns, or another head."""
 
         owner, name = repository.split("/", 1)
         query = (
             "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){"
             "headRefOid commits(first:100,after:$c){totalCount pageInfo{hasNextPage endCursor} nodes{commit{oid "
-            "author{user{login}} committer{user{login}} authors(first:20){totalCount nodes{user{login}}}}}}}}}"
+            "message author{user{login}} committer{user{login}} authors(first:20){totalCount nodes{user{login}}}}}}}}}"
         )
         logins: set[str] = set()
         cursor: str | None = None
@@ -437,6 +449,10 @@ class GitHub:
                     return None
                 for person in (commit.get("author"), commit.get("committer"), *(authors.get("nodes") or [])):
                     logins.add(str(((person or {}).get("user") or {}).get("login") or "").lower())
+                # The message's last paragraph, when every line of it is `Key: value`, holds its trailers.
+                lines = str(commit.get("message") or "").strip().split("\n\n")[-1].splitlines()
+                if lines and all(re.match(r"[A-Za-z0-9-]+: ", line) for line in lines):
+                    logins.update("trailer:" + line.split(":", 1)[0].lower() for line in lines)
                 last = str(commit.get("oid") or "")
             page = commits.get("pageInfo") or {}
             if not page.get("hasNextPage"):
@@ -474,29 +490,19 @@ class GitHub:
     def delete_comment(self, repository: str, comment_id: str) -> None:
         self.api(f"repos/{repository}/issues/comments/{comment_id}", method="DELETE")
 
-    def claim_issue_texts(self, repository: str, prefix: str) -> list[dict[str, object]]:
-        """Title, body (also as GitHub renders it) and number of each open issue whose title starts with
-        ``prefix``, shaped as the task pickers read pull requests."""
+    def claim_issue_texts(self, repository: str, prefix: str, days: int = 30) -> list[dict[str, object]]:
+        """Title, body (also as GitHub renders it), number and opening time of each open issue whose title starts
+        with ``prefix`` and that was updated in the last ``days`` days, shaped as the task pickers read pull
+        requests."""
 
-        query = ("query($q:String!,$c:String){search(query:$q,type:ISSUE,first:100,after:$c){pageInfo{hasNextPage "
-                 "endCursor} nodes{... on Issue{number title body bodyHTML}}}}")
-        found: list[dict[str, object]] = []
-        cursor: str | None = None
-        for _ in range(10):
-            variables: dict[str, object] = {"q": f'repo:{repository} is:issue is:open in:title "{prefix}"'}
-            if cursor:
-                variables["c"] = cursor
-            result = self.graphql(query, **variables).get("search") or {}
-            for node in result.get("nodes") or []:  # type: ignore[union-attr]
-                if node and str(node.get("title") or "").startswith(prefix):
-                    found.append({"number": node.get("number"), "title": node.get("title") or "",
-                                  "body": node.get("body") or "", "body_html": node.get("bodyHTML"),
-                                  "head": {"ref": ""}, "branch": ""})
-            info = result.get("pageInfo") or {}  # type: ignore[union-attr]
-            if not info.get("hasNextPage"):
-                return found
-            cursor = str(info.get("endCursor") or "")
-        raise GitHubError(f"more open {prefix} issues than one read returns")
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+        query = f'repo:{repository} is:issue is:open updated:>={since} in:title "{prefix}"'
+        return [{"number": node.get("number"), "title": node.get("title") or "", "body": node.get("body") or "",
+                 "body_html": node.get("bodyHTML"), "head": {"ref": ""}, "branch": "",
+                 "created_at": node.get("createdAt") or ""}
+                for node in self.search(query, "... on Issue{number title body bodyHTML createdAt}", page=100,
+                                        complete=True)
+                if str(node.get("title") or "").startswith(prefix)]
 
     def team_member(self, org: str, team: str, login: str) -> bool | None:
         """Whether ``login`` is an active member of ``org/team``; ``None`` when that cannot be read, a 404 included:
@@ -507,6 +513,18 @@ class GitHub:
         except GitHubError:
             return None
         return isinstance(data, dict) and data.get("state") == "active"
+
+    def merged_pull_request_texts(self, repository: str, days: int = 3) -> list[dict[str, object]]:
+        """The pull requests merged in the last ``days`` days, shaped as :meth:`open_pull_request_texts` (a task
+        list published before they merged still lists their tasks)."""
+
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+        return [{"number": node.get("number"), "title": node.get("title") or "", "body": node.get("body") or "",
+                 "body_html": node.get("bodyHTML"), "branch": node.get("headRefName") or "",
+                 "created_at": node.get("createdAt") or ""}
+                for node in self.search(f"repo:{repository} is:pr is:merged merged:>={since}",
+                                        "... on PullRequest{number title body bodyHTML headRefName createdAt}",
+                                        page=100, complete=True)]
 
     def open_pull_request_texts(self, repository: str) -> list[dict[str, object]]:
         """Number, title, body (and as GitHub renders it), and branch of every open pull request (the generic taken
@@ -567,7 +585,8 @@ class GitHub:
             return f"(log unavailable: {error})"
 
     def render_markdown(self, repository: str, text: str) -> str:
-        # Rendering writes nothing, so it may be retried.
+        # Rendering writes nothing, so it may be retried; it still sends the text to GitHub.
+        refuse_secrets(text)
         return self.call(
             "api", "markdown", "--method", "POST", "--input", "-",
             input_text=json.dumps({"text": text, "mode": "gfm", "context": repository}),

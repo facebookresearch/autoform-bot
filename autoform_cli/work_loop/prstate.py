@@ -47,13 +47,14 @@ class Action:
 
 
 def parse_marker(body: object) -> dict[str, object]:
-    """The fields of the loop's hidden marker in ``body``, or ``{}``."""
+    """The fields of the loop's hidden marker in ``body``, or ``{}``: the last one, which the loop writes at the
+    end of what it posts, after any text an agent wrote."""
 
-    match = _MARKER.search(str(body or ""))
-    if not match:
+    matches = _MARKER.findall(str(body or ""))
+    if not matches:
         return {}
     try:
-        data = json.loads(match.group(1))
+        data = json.loads(matches[-1])
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
@@ -84,17 +85,17 @@ def check_label(key: tuple[str, ...]) -> str:
 
 def summarize_checks(
     pr: Mapping[str, object], *, required: Iterable[str | tuple[str, int | None]] | None = None,
-    ignore: Iterable[str] = (),
+    ignore: Iterable[object] = (),
 ) -> CheckSummary:
-    """Sort the latest checks into pending, failed, cancelled, waiting and passed, leaving out those named in
-    ``ignore``. A required check with no run yet counts as missing."""
+    """Sort the latest checks into pending, failed, cancelled, waiting and passed, leaving out those ``ignore``
+    names or keys. A required check with no run yet counts as missing."""
 
     ignored = set(ignore)
     buckets: dict[str, list[str]] = {"pending": [], "failed": [], "cancelled": [], "waiting": [], "passed": []}
     failed_names: list[str] = []
     seen: set[str] = set()
     for key, check in sorted(latest_checks(pr).items()):
-        if key[1] in ignored:
+        if key[1] in ignored or key in ignored:
             continue
         seen.add(key[1])
         status, conclusion = str(check.get("status") or ""), str(check.get("conclusion") or "")
@@ -165,15 +166,17 @@ def human_comments(
 
 
 def advisory_checks(pr: Mapping[str, object], required: Iterable[str | tuple[str, int | None]] | None,
-            extra: Iterable[str] = ()) -> list[str]:
-    """The names of the checks that are not counted: when the base branch requires checks, every check that is
-    neither required nor in ``extra`` (the review bot's) is advisory; when it requires none, every check counts."""
+                    extra: Iterable[str] = ()) -> list[tuple[str, str, str]]:
+    """The keys of the checks that are not counted: when the base branch requires checks, every check that is
+    neither required (by name, and by its GitHub App when the rule names one) nor named in ``extra`` (the review
+    bot's) is advisory; when it requires none, every check counts."""
 
-    names = {item[0] if isinstance(item, tuple) else item for item in (required or ())}
-    if not names:
+    wanted = [item if isinstance(item, tuple) else (item, None) for item in (required or ())]
+    if not wanted:
         return []
-    keep = names | set(extra)
-    return sorted({key[1] for key in latest_checks(pr)} - keep)
+    keep = set(extra)
+    return sorted(key for key in latest_checks(pr) if key[1] not in keep
+                  and not any(key[1] == name and (app is None or key[2] == str(app)) for name, app in wanted))
 
 
 def merge_ready(pr: Mapping[str, object], checks: CheckSummary, verdict: Mapping[str, object] | None, *,
@@ -264,7 +267,7 @@ def next_action(
         return Action("fix-ci", "failed checks: " + ", ".join(failing), failing)
     ready, why = merge_ready(pr, summarize_checks(pr, required=required, ignore=advisory), verdict,
                              review_bot=review_bot)
-    failed_advisory = summarize_checks(pr, ignore={key[1] for key in latest_checks(pr)} - set(advisory)).failed
+    failed_advisory = summarize_checks(pr, ignore=set(latest_checks(pr)) - set(advisory)).failed
     if failed_advisory:
         why += "; advisory checks failed: " + ", ".join(failed_advisory)
     return Action("ready" if ready else "wait", why)

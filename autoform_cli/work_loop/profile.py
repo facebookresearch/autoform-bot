@@ -9,10 +9,13 @@ defaults apply. ``reference/work-loop.md`` documents every key.
 
 from __future__ import annotations
 
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import tomli
+
+from .gitops import GitError, export_tree
 
 PROFILE_SCHEMA = "autoform-work-profile/v1"
 PROJECT_PROFILE = Path(".autoform") / "work.toml"
@@ -22,8 +25,8 @@ _SECTIONS: dict[str, frozenset[str]] = {
     "tasks": frozenset({"command", "tasks_option", "taken_module", "phases", "claims_repo", "claim_issues"}),
     "verify": frozenset({"commands", "publish_check", "publish_check_public", "statement_fidelity", "forbidden"}),
     "pull_request": frozenset({"branch_prefix", "body_lines", "blueprint", "claim"}),
-    "review": frozenset({"bot", "markers", "checks", "guide", "claim", "skip_paths", "max_lines"}),
-    "merge": frozenset({"check", "command", "handoff"}),
+    "review": frozenset({"bot", "markers", "checks", "guide", "claim", "skip_paths", "skip_trailers", "max_lines"}),
+    "merge": frozenset({"check", "handoff"}),
     "agent": frozenset({"instructions"}),
 }
 DEFAULT_REVIEW_CLAIM = "I am reviewing this pull request."
@@ -57,19 +60,18 @@ class Profile:
     review_markers: tuple[str, ...] = ()
     review_checks: tuple[str, ...] = ()
     instructions: str = ""
-    #: The instructions file, when the profile names one; a review reads it as the base branch has it.
-    instructions_path: Path | None = None
     #: ``"draft"``: an author attempt claims its task with a draft pull request first.
     pr_claim: str | None = None
     #: The review job, on when ``review_guide`` names the project's review guide (and the files it relies on).
     review_guide: tuple[str, ...] = ()
     review_claim: str = DEFAULT_REVIEW_CLAIM
     review_skip_paths: tuple[str, ...] = ()
+    #: Commit trailer keys that mark a pull request the review job leaves to people.
+    review_skip_trailers: tuple[str, ...] = ()
     review_max_lines: int | None = None
-    #: The queue job, on with ``merge_check``: a read-only command printing a JSON verdict, then ``merge_command``,
-    #: which queues; ``merge_handoff`` names the checks of the verdict that only a maintainer can clear.
+    #: The queue job, on with ``merge_check``: a read-only command printing a JSON verdict on a fork's merge-ready
+    #: head; ``merge_handoff`` names the verdict's checks that only a maintainer can clear for a fork.
     merge_check: tuple[str, ...] | None = None
-    merge_command: tuple[str, ...] | None = None
     merge_handoff: tuple[str, ...] = ()
 
 
@@ -140,7 +142,7 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
     max_lines = review.get("max_lines")
     if max_lines is not None and (not isinstance(max_lines, int) or isinstance(max_lines, bool) or max_lines < 1):
         raise ProfileError(f"{source}: [review] max_lines must be a positive whole number")
-    instructions, instructions_path = "", None
+    instructions = ""
     if (name := optional_string(agent, "instructions", "[agent] instructions")) is not None:
         if base_dir is None:
             raise ProfileError(f"{source}: [agent] instructions needs the profile's directory")
@@ -148,12 +150,11 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
         if not path.is_relative_to(base_dir.resolve()):
             raise ProfileError(f"{source}: [agent] instructions must stay in the profile's directory")
         try:
-            instructions, instructions_path = path.read_text(encoding="utf-8"), path
+            instructions = path.read_text(encoding="utf-8")
         except OSError as error:
             raise ProfileError(f"{source}: cannot read [agent] instructions {name}: {error}") from None
     task_command = tasks.get("command")
     publish_check = verify.get("publish_check")
-    merge_command = merge.get("command")
     return Profile(
         source=source,
         task_command=None if task_command is None else _command(task_command, f"{source}: [tasks] command"),
@@ -175,15 +176,14 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
         review_markers=_strings(review.get("markers", []), f"{source}: [review] markers"),
         review_checks=_strings(review.get("checks", []), f"{source}: [review] checks"),
         instructions=instructions,
-        instructions_path=instructions_path,
         pr_claim=claim,
         claim_issues=optional_string(tasks, "claim_issues", "[tasks] claim_issues"),
         review_guide=guides,
         review_claim=optional_string(review, "claim", "[review] claim") or DEFAULT_REVIEW_CLAIM,
         review_skip_paths=_strings(review.get("skip_paths", []), f"{source}: [review] skip_paths"),
+        review_skip_trailers=_strings(review.get("skip_trailers", []), f"{source}: [review] skip_trailers"),
         review_max_lines=max_lines,
         merge_check=None if "check" not in merge else _command(merge["check"], f"{source}: [merge] check"),
-        merge_command=None if merge_command is None else _command(merge_command, f"{source}: [merge] command"),
         merge_handoff=_strings(merge.get("handoff", []), f"{source}: [merge] handoff"),
     )
 
@@ -195,20 +195,29 @@ def built_in_profile_path(repository: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def load_profile(checkout: Path, repository: str, explicit: Path | None = None) -> Profile:
-    """The first profile found: ``explicit``, the checkout's, Autoform's for ``repository``, else the defaults."""
+def load_profile(checkout: Path, repository: str, explicit: Path | None = None, base: str | None = None) -> Profile:
+    """The first profile found: ``explicit`` (the operator's), the project's as the base commit ``base`` has it
+    (never the checkout's working tree, which a pull request or an agent may have changed), AutoformBot's for
+    ``repository``, else the defaults."""
 
-    for path, label in (
-        (explicit, None),
-        (checkout / PROJECT_PROFILE, None),
-        (built_in_profile_path(repository), "built-in profile for " + repository),
-    ):
-        if path is None:
-            continue
-        if path is explicit or path.is_file():
+    if explicit is not None:
+        try:
+            text = explicit.read_text(encoding="utf-8")
+        except OSError as error:
+            raise ProfileError(f"cannot read profile {explicit}: {error}") from None
+        return parse_profile(text, source=str(explicit), base_dir=explicit.parent)
+    if base is not None:
+        with tempfile.TemporaryDirectory(prefix="autoform-work-profile-") as scratch:
             try:
-                text = path.read_text(encoding="utf-8")
-            except OSError as error:
-                raise ProfileError(f"cannot read profile {path}: {error}") from None
-            return parse_profile(text, source=label or str(path), base_dir=path.parent)
+                root = export_tree(checkout, base, PROJECT_PROFILE.parent.as_posix(), Path(scratch) / "tree")
+            except GitError as error:
+                raise ProfileError(f"cannot read {PROJECT_PROFILE} at {base}: {error}") from None
+            path = root / PROJECT_PROFILE
+            if path.is_file():
+                return parse_profile(path.read_text(encoding="utf-8"), source=f"{PROJECT_PROFILE} at {base[:12]}",
+                                     base_dir=path.parent)
+    built_in = built_in_profile_path(repository)
+    if built_in is not None:
+        return parse_profile(built_in.read_text(encoding="utf-8"), source="built-in profile for " + repository,
+                             base_dir=built_in.parent)
     return Profile()
