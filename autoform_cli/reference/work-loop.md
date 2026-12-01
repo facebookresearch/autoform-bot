@@ -132,7 +132,8 @@ One idempotent step, under the pull request's lock, decides from direct reads
 an error or crash stopped. Each write needs, on a read right before it, the
 claim draft unchanged (claim commit, opening text) or the proof draft unchanged
 (proof, recorded text): open, a draft, the loop's, on the base branch, not
-queued. Text compares exactly, but for CRLF and one final newline.
+queued, with the fork's branch at that commit too (else it waits). Text
+compares exactly, but for CRLF and one final newline.
 
 | Read shows | Record | Action |
 | --- | --- | --- |
@@ -145,8 +146,9 @@ queued. Text compares exactly, but for CRLF and one final newline.
 | anything else, before any write | | yours (`needs_operator`): write nothing |
 
 After the loop's own write, a read that does not show the next state means
-wait, never yours. An error leaves the draft open: a draft with a record closes
-only for an older claim.
+wait, never yours; an error leaves the draft open, and one with a record closes
+only for an older claim. A journal whose draft (or pull request) was opened but
+not answered is recovered only while it is unchanged; else it is yours.
 
 ## Following a pull request
 
@@ -217,9 +219,9 @@ data, a changed file present at the head but not text, or a diff and files
 longer than a prompt holds, rules one out. The claim
 is one comment: the profile's `claim` text, the worker's id and the loop's
 marker. A claim read after anyone but the author and bots took part first, or
-at once, or on an incomplete read, is deleted; one someone deleted is gone.
-Before posting, the loop reads again: the claim standing, the same head, ready,
-required checks passed, out of the merge queue. A draft, pending checks or a
+at once, or on an incomplete read, is deleted by its id (the slot held until it
+is gone); one someone deleted is gone. Right before posting, the loop reads
+again: the claim standing, the same head, ready, checks passed, not queued. A draft, pending checks or a
 queue entry wait; a head it may no longer review (too large, retargeted,
 unreadable, its own commit) releases the claim in one comment.
 

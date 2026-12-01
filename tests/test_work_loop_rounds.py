@@ -58,7 +58,7 @@ def node(pr):
     comments = pr.get("comments", [])
     return {"id": f"PR_{pr['number']}", "number": pr["number"], "title": pr["title"], "url": pr["url"],
             "state": pr.get("state", "OPEN"), "isDraft": bool(pr.get("draft")), "headRefName": pr["branch"],
-            "headRefOid": head, "baseRefName": "main", "mergeable": pr.get("mergeable", "MERGEABLE"),
+            "headRefOid": head, "baseRefName": pr.get("base", "main"), "mergeable": pr.get("mergeable", "MERGEABLE"),
             "mergeStateStatus": "CLEAN", "isInMergeQueue": bool(pr.get("in_queue")),
             "headRepository": {"nameWithOwner": pr.get("head_repo", f"{author}/proj")},
             "headRepositoryOwner": {"login": author},
@@ -123,6 +123,11 @@ if path == "graphql":
         out({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": items}}}}})
     if "commits(first:100" in query:
         pr = state["prs"][fields["n"]]
+        hook = state.get("after_commits")
+        if hook:
+            hook["n"] -= 1
+            if hook["n"] <= 0:
+                pr.update(state.pop("after_commits")["fields"])
         head = head_of(pr)
         logins = pr.get("commit_logins", ["alice"])
         nodes = [{"commit": {"oid": head if index == len(logins) - 1 else f"c{index}",
@@ -148,8 +153,14 @@ if m:
     out([files] if "--slurp" in args else files)
 m = re.match(r"repos/up/proj/issues/comments/(\d+)$", path)
 if m and method == "DELETE":
+    if state.pop("fail_next_delete", False):
+        save()
+        sys.stderr.write("HTTP 502: Bad Gateway"); sys.exit(1)
     for pr in state["prs"].values():
         pr["comments"] = [c for c in pr.get("comments", []) if str(c.get("databaseId")) != m.group(1)]
+    if state.pop("lose_next_delete", False):
+        save()
+        sys.stderr.write("HTTP 502: Bad Gateway"); sys.exit(1)
     out("")
 if re.match(r"repos/up/proj/branches/[^/]+$", path):
     out({"name": path.rsplit("/", 1)[1], "protected": False})
@@ -181,6 +192,9 @@ if path == "repos/up/proj/pulls" and method == "POST":
     state["prs"][str(number)] = {"number": number, "title": body["title"], "body": body["body"], "branch": branch,
                                  "url": f"https://example.invalid/pull/{number}", "created_at": "2026-11-22T10:00:00Z",
                                  "checks": [], "reviews": [], "comments": [], "draft": body.get("draft")}
+    if state.pop("lose_next_create", False):  # it applies, but its answer is lost
+        save()
+        sys.stderr.write("HTTP 502: Bad Gateway"); sys.exit(1)
     out({"number": number, "html_url": f"https://example.invalid/pull/{number}"})
 m = re.match(r"repos/up/proj/pulls/(\d+)/reviews$", path)
 if m and method == "POST":
@@ -225,7 +239,8 @@ if m and method == "POST":
             pr.update(hook.get("fields", {}))
     else:
         pr.setdefault("labels", []).extend(body["labels"])
-    out({"html_url": "https://example.invalid/comment"})
+    out({"html_url": "https://example.invalid/comment",
+         **({"id": pr["comments"][-1]["databaseId"]} if m.group(2) == "comments" else {})})
 if path == "markdown":
     out("<p>" + stdin_json()["text"] + "</p>")
 if "/actions/jobs/" in path:
@@ -1723,3 +1738,69 @@ def test_a_pull_request_someone_engages_with_while_the_loop_looks_at_it_is_not_c
     assert '"outcome": "idle"' in result.stdout, result.stdout
     assert [c["author"]["login"] for c in gh_state(world)["prs"]["7"]["comments"]] == ["bob"]
     assert agent_log(world) == []
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_a_draft_whose_create_answer_was_lost_is_recovered_only_while_unchanged(world, edited):
+    with_draft_claim(world)
+    state = gh_state(world)
+    state["lose_next_create"] = True
+    set_gh_state(world, state)
+    run_loop(world, "--label", "autoform", check=False)
+    assert gh_state(world)["prs"]["100"]["draft"] is True and len(claim_refs(world)) == 1
+    journals = list((world["root"] / "state" / "pending").glob("*.json"))
+    assert len(journals) == 1
+    journals[0].write_text(json.dumps({**json.loads(journals[0].read_text()), "at": 0}))  # ten minutes later
+    if edited:
+        state = gh_state(world)
+        state["prs"]["100"]["title"] = "An operator's title"
+        set_gh_state(world, state)
+    # One open pull request at most, so that the round attempts nothing new after the recovery.
+    run_loop(world, "--only", "author", "--label", "autoform", "--max-open-prs", "1")
+    pr = gh_state(world)["prs"]["100"]
+    assert list(gh_state(world)["prs"]) == ["100"]
+    if edited:
+        # Not what the journal opened: no label, no close, and the journal goes to the operator.
+        assert pr.get("state", "OPEN") == "OPEN" and not pr.get("labels") and len(claim_refs(world)) == 1
+        assert list((world["root"] / "state" / "pending").glob("*.operator"))
+    else:
+        # The unchanged draft of a stopped attempt: labelled, then closed by the hand-in, its claim released once.
+        assert pr.get("labels") == ["autoform"] and pr["state"] == "CLOSED" and claim_refs(world) == []
+        assert len([row for row in events(world) if row["event"] == "released"]) == 1
+
+
+@pytest.mark.parametrize("change", [{"in_queue": True}, {"draft": True}, {"base": "other"}, {"state": "CLOSED"}])
+def test_a_review_is_not_posted_when_the_pull_request_changes_during_the_last_commit_read(world, change):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    other_pull_request(world)
+    (world["root"] / "plan.json").write_text(json.dumps([approve()]))
+    state = gh_state(world)
+    # The commits are read three times: before the claim, before the review, and right before the post.
+    state["after_commits"] = {"n": 3, "fields": change}
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "reviewed"' not in result.stdout, result.stdout
+    assert not gh_state(world)["prs"]["7"].get("reviews") and len(agent_log(world)) == 1
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_claim_withdrawal_that_fails_keeps_the_slot_until_the_comment_is_gone(world, lost):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    other_pull_request(world)
+    other_pull_request(world, 8)
+    state = gh_state(world)
+    state["after_comment"] = {"comments": [{"databaseId": 5, "author": {"login": "bob", "__typename": "User"},
+                                            "createdAt": "2026-11-22T10:59:00Z", "body": "Reviewing.", "url": ""}]}
+    state["lose_next_delete" if lost else "fail_next_delete"] = True
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "withdraw-pending"' in result.stdout, result.stdout
+    record = review_records(world)[7]
+    assert record["withdraw"]["id"] == "issue:900" and not record.get("closed")
+    # The slot still holds #7: nothing new is claimed, and the next round finishes the withdrawal.
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "claim-lost"' in result.stdout, result.stdout
+    assert [c["author"]["login"] for c in gh_state(world)["prs"]["7"]["comments"]] == ["bob"]
+    assert review_records(world)[7]["closed"] == "lost" and not gh_state(world)["prs"]["8"].get("comments")

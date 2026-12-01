@@ -554,9 +554,11 @@ class GitHub:
         return None
 
     def comment(self, repository: str, number: int, body: str) -> str:
+        """Post a comment; its id as pull requests list comments (``issue:<id>``), or ``""`` if not returned."""
+
         refuse_secrets(body)
         data = self.api(f"repos/{repository}/issues/{number}/comments", method="POST", body={"body": body})
-        return str((data or {}).get("html_url") or "") if isinstance(data, dict) else ""
+        return f"issue:{data['id']}" if isinstance(data, dict) and data.get("id") else ""
 
     def add_labels(self, repository: str, number: int, labels: Sequence[str]) -> bool:
         """Add existing labels; ``False`` when the account may not label or a label does not exist."""

@@ -459,7 +459,9 @@ class Worker:
             else:
                 claimed = [int(record["number"]) for record in claims]  # type: ignore[call-overload]
                 review.update(claimed=claimed, available=found)
-                held = ", ".join(f"#{record['number']} by {record.get('worker') or 'a stopped worker'}" for record in claims)
+                held = ", ".join(f"#{record['number']} by {record.get('worker') or 'a stopped worker'}"
+                                 + (" (withdrawing its claim comment)" if record.get("withdraw") else "")
+                                 for record in claims)
                 review["summary"] = (
                     (f"claimed: {held} (one per worker slot, followed until it closes); " if claims else "")
                     + (f"next to claim: #{found[0]}, the oldest ready pull request nobody else engaged with"
@@ -1140,11 +1142,17 @@ class Worker:
         if not ok:
             self.state.event("reply-withheld", pr=pr["number"], detail=detail[-1000:])
             return False
-        if not self.s.dry_run and self.changed(int(pr["number"]), str(pr["head"])):
+        if self.s.dry_run:
+            return True
+        # One last read, right before the post: the pull request as it was, and the reply not on it already.
+        fresh = self.github.pull_request(self.s.repository, int(pr["number"]))
+        if self.still(fresh, str(pr["head"])):
             return None
-        if not self.s.dry_run:
-            self.github.comment(self.s.repository, int(pr["number"]),
-                                text + "\n\n" + marker({"reply": True, **about}))
+        if self.posted(fresh, reply=True, **about):
+            return True
+        if not fresh.get("conversation_complete"):
+            return None  # the reply may be on it beyond what one read shows
+        self.github.comment(self.s.repository, int(pr["number"]), text + "\n\n" + marker({"reply": True, **about}))
         return True
 
     @staticmethod
@@ -1339,9 +1347,11 @@ class Worker:
         # Recorded before the claim goes out: from here this worker slot treats the review as its own.
         self.update_review(number, claimed_at=utc_now(), claim_head=pr["head"], worker=self.s.worker_id)
         if self.claim_of(fresh) is None:
-            self.github.comment(self.s.repository, number,
-                                f"{self.profile.review_claim.strip()}\n\nWorker: `{self.s.worker_id}`.\n\n"
-                                + marker({"review": "claim", "site": self.site, "worker": self.s.worker_id}))
+            posted = self.github.comment(self.s.repository, number,
+                                         f"{self.profile.review_claim.strip()}\n\nWorker: `{self.s.worker_id}`.\n\n"
+                                         + marker({"review": "claim", "site": self.site, "worker": self.s.worker_id}))
+            if posted:
+                self.update_review(number, claim_comment=posted)
         lost = self.settle_claim(self.github.pull_request(self.s.repository, number))
         if lost is not None:
             return lost
@@ -1375,14 +1385,33 @@ class Worker:
             return None
         # The claim the read showed, else the one recorded when it was posted (a long thread may hide it).
         stored = claim.get("id") if claim is not None else self.review_record(number).get("claim_comment")
-        if stored:
+        self.update_review(number, withdraw={"id": stored, "why": "lost" if earlier else "unclear"}, pending=None)
+        self.state.event("review-claim-lost", pr=number, to=earlier[0] if earlier else None)
+        return {**out, **self.withdraw(pr), **({"to": earlier[0]} if earlier else {})}
+
+    def withdraw(self, pr: Mapping[str, object]) -> dict[str, object]:
+        """Delete this login's claim comment on ``pr`` (a fresh read) by its own id, and free the slot only once it
+        is deleted or a complete read shows it absent; otherwise the withdrawal is kept, retried each round and
+        shown on the dashboard."""
+
+        number = int(pr["number"])
+        pending = dict(self.review_record(number).get("withdraw") or {})
+        cid = pending.get("id") or (self.claim_of(pr) or {}).get("id")
+        complete = bool(pr.get("conversation_complete"))
+        if cid and (str(cid) in {str(item.get("id")) for item in pr.get("comments") or []} or not complete):  # type: ignore[union-attr]
             try:
-                self.github.delete_comment(self.s.repository, str(stored).split(":", 1)[-1])
+                self.github.delete_comment(self.s.repository, str(cid).split(":", 1)[-1])
+                gone = True
             except GitHubError as error:
                 self.state.event("claim-delete-failed", pr=number, error=str(error)[-300:])
-        self.update_review(number, closed="lost" if earlier else "unclear", pending=None)
-        self.state.event("review-claim-lost", pr=number, to=earlier[0] if earlier else None)
-        return {**out, "outcome": "claim-lost", **({"to": earlier[0]} if earlier else {})}
+                gone = False
+        else:
+            gone = complete  # not on a complete read: absent
+        if not gone:
+            self.update_review(number, withdraw={**pending, "id": cid})
+            return {"phase": "review", "pr": number, "outcome": "withdraw-pending"}
+        self.update_review(number, closed=str(pending.get("why") or "lost"), withdraw=None)
+        return {"phase": "review", "pr": number, "outcome": "claim-lost"}
 
     def review_due(self, pr: Mapping[str, object], record: Mapping[str, object]) -> tuple[str, str]:
         """``("review", "")`` for a head this login has not reviewed, ``("respond", comment id)`` when the author
@@ -1406,13 +1435,15 @@ class Worker:
             if not self.s.dry_run:
                 self.update_review(number, closed=str(pr.get("state") or "closed").lower())
             return None
+        if record.get("withdraw") and not self.s.dry_run:
+            return self.withdraw(pr)
         if not self.s.dry_run:
             lost = self.settle_claim(pr)
             if lost is not None:
                 return lost
             pending = record.get("pending")
             if isinstance(pending, dict):
-                return self.post_pending(pr, pending)
+                return self.post_pending(number, pending)
         lasting = lasting_problem(pr, base=self.s.base_branch, max_lines=self.profile.review_max_lines)
         if lasting:
             return self.release_review(pr, lasting)  # it will not become reviewable: the slot is freed
@@ -1504,23 +1535,25 @@ class Worker:
         pending = {"kind": kind, "head": head, "to": to, "body": body, "event": event, "verdict": verdict,
                    "seen": author_comments(pr)}
         self.update_review(number, pending=pending)
-        return {**out, **self.post_pending(self.github.pull_request(self.s.repository, number), pending)}
+        return {**out, **self.post_pending(number, pending)}
 
-    def post_pending(self, pr: Mapping[str, object], pending: Mapping[str, object]) -> dict[str, object]:
-        """Post a written review or reply once, on a fresh read: only while this slot's claim stands, the pull
-        request is open, ready, out of the merge queue, on the same base, at the head reviewed, with its required
-        checks passed and no commit of this login's, and only when a complete read shows it absent."""
+    def post_pending(self, number: int, pending: Mapping[str, object]) -> dict[str, object]:
+        """Post a written review or reply once: after the commits at the head reviewed are read again (no commit
+        of this login's), one last full read must show this slot's claim standing, the pull request open, ready,
+        out of the merge queue, on the same base, at that head, with its required checks passed, and, as a
+        complete read, not showing the text posted already."""
 
-        number, head = int(pr["number"]), str(pending.get("head"))
+        head = str(pending.get("head"))
         out: dict[str, object] = {"phase": "review", "pr": number, "head": head}
+        committers = self.github.commit_logins(self.s.repository, number, head)
+        pr = self.github.pull_request(self.s.repository, number)
         lost = self.settle_claim(pr)
         if lost is not None:
             return lost
         problem = ("the head moved" if pr.get("head") != head else "it is in the merge queue"
                    if pr.get("in_merge_queue") else self.review_problem(pr, claimed=True))
-        if not problem:
-            committers = self.github.commit_logins(self.s.repository, number, head)
-            problem = "its commits changed" if committers is None or self.s.login.lower() in committers else ""
+        if not problem and (committers is None or self.s.login.lower() in committers):
+            problem = "its commits changed"
         if problem:
             self.update_review(number, pending=None)
             return {**out, "outcome": "moved", "detail": problem}
@@ -1556,7 +1589,18 @@ class Worker:
         number = int(pr["number"])
         if self.s.dry_run:
             return None
-        if not self.posted(pr, review="released", site=self.site):
+        # A fresh read right before the comment: still open, at the head the reason is about, and this slot's claim.
+        fresh = self.github.pull_request(self.s.repository, number)
+        if fresh.get("state") != "OPEN":
+            self.update_review(number, closed=str(fresh.get("state") or "closed").lower())
+            return None
+        if fresh.get("head") != pr.get("head") or self.review_record(number).get("worker") != self.s.worker_id:
+            return None  # the next round decides on the new state
+        if self.claim_of(fresh) is None:
+            if fresh.get("conversation_complete"):
+                self.update_review(number, closed="withdrawn")  # someone removed the claim: nothing to release
+            return None
+        if not self.posted(fresh, review="released", site=self.site):
             self.github.comment(self.s.repository, number, f"This worker releases its claim on this review: {reason}."
                                 "\n\n" + marker({"review": "released", "site": self.site}))
         self.update_review(number, stopped=utc_now(), stopped_why=reason, pending=None)
@@ -2248,9 +2292,7 @@ class Worker:
         number, link = self.github.create_pull_request(self.s.repository, base=self.s.base_branch,
                                                        head=f"{owner}:{branch}", title=title, body=body, draft=True)
         self.after_open(number, link, task, target, branch, sha, names)
-        opened_at = utc_now()
-        self.state.update_pr(number, draft_claim=True, claim_head=sha, attempt_worker=self.s.worker_id,
-                             opened_at=opened_at, claim_text=text_key(title, body))
+        opened_at = self.record_draft(number, sha, title, body, self.s.worker_id)
         pending.unlink(missing_ok=True)
         # From here the draft is the claim: an attempt that stops before its proof closes it (or a later round does).
         self._pushed = False
@@ -2276,6 +2318,14 @@ class Worker:
         if not problem and text_key(pr.get("title"), pr.get("body")) != text:
             problem = "its title or body changed"
         return problem
+
+    def fork_at(self, pr: Mapping[str, object], sha: str) -> bool:
+        """Whether the draft's branch on the fork (the recorded one, which ``pr`` must name) is at ``sha``: checked
+        with the pull request's read before each write that means "at this commit", as GitHub's read may lag."""
+
+        branch = str(self.state.pr_record(int(pr["number"])).get("branch") or pr.get("branch") or "")
+        return pr.get("branch") == branch and gitops.remote_branch(
+            gitops.remote_url(self.s.push_repository), branch, gh=self.github.gh, env=self.env) == sha
 
     def hand_in(self, number: int) -> dict[str, object]:
         """One idempotent step of a draft's hand-in, decided from direct reads of the pull request alone, whatever
@@ -2336,6 +2386,8 @@ class Worker:
                 self.invalidate_pull_requests()
                 pr = read()
             if not self.expect(pr, proof, opening):
+                if not self.fork_at(pr, proof):
+                    return {**out, "outcome": "pushed" if wrote else "waiting", "detail": "its branch is elsewhere"}
                 step = "text"
                 self.github.update_pull_request(self.s.repository, number, title=str(plan["title"]),
                                                 body=str(plan["body"]))
@@ -2344,7 +2396,7 @@ class Worker:
             if not self.expect(pr, proof, final):
                 ours = self.still_ours({"article_id": record.get("task")}, number, str(record.get("opened_at")))
                 pr = read()  # afresh after the picker, on both paths
-                if self.expect(pr, proof, final):
+                if self.expect(pr, proof, final) or not self.fork_at(pr, proof):
                     return {**out, "outcome": "pushed" if wrote else "waiting"}
                 if not ours:
                     step = "close"
@@ -2397,13 +2449,13 @@ class Worker:
         :meth:`expect`): comment why, read it again, and close it only if it still is; whether it closed it."""
 
         pr = self.github.pull_request(self.s.repository, number)
-        if self.expect(pr, head, text):
+        if self.expect(pr, head, text) or not self.fork_at(pr, head):
             return False
         if not self.posted(pr, closed=True):
             self.github.comment(self.s.repository, number,
                                 f"Closing this draft: {reason}.\n\n" + marker({"closed": True}))
             pr = self.github.pull_request(self.s.repository, number)
-        if self.expect(pr, head, text):
+        if self.expect(pr, head, text) or not self.fork_at(pr, head):
             return False
         self.github.update_pull_request(self.s.repository, number, state="closed")
         self.state.event("draft-closed", pr=number, reason=reason)
@@ -2436,6 +2488,27 @@ class Worker:
         owner = self.s.push_repository.split("/", 1)[0]
         return self.github.create_pull_request(self.s.repository, base=self.s.base_branch, head=f"{owner}:{branch}",
                                                title=title, body=body)
+
+    def record_draft(self, number: int, head: str, title: object, body: object, worker: str) -> str:
+        """Record the loop's claim draft: its empty claim commit and opening text, which the hand-in expects, and
+        when it was opened (the first claim stands). The same on a normal open and on recovery."""
+
+        opened_at = utc_now()
+        self.state.update_pr(number, draft_claim=True, claim_head=head, claim_text=text_key(title, body),
+                             attempt_worker=worker, opened_at=opened_at)
+        return opened_at
+
+    def journal_matches(self, pr: Mapping[str, object], data: Mapping[str, object]) -> str:
+        """Why ``pr``, a direct read, is not the pull request a pending journal ``data`` opened, unchanged; ``""``
+        when it is: open, the loop's, on its branch at its commit, with its title and body and draft flag."""
+
+        if pr.get("state") != "OPEN" or not self.owns(pr) or pr.get("branch") != data.get("branch"):
+            return "it is closed, or not the loop's on that branch"
+        if pr.get("head") != data.get("head") or bool(pr.get("draft")) != bool(data.get("draft")):
+            return "its head or draft state changed"
+        if text_key(pr.get("title"), pr.get("body")) != text_key(data.get("title"), data.get("body")):
+            return "its title or body changed"
+        return ""
 
     def after_open(self, number: int, link: str, task: Mapping[str, object], target: str, branch: str, sha: str,
                    names: Sequence[str], owner: str | None = None) -> None:
@@ -2477,15 +2550,19 @@ class Worker:
                 holder = str(data.get("worker") or self.s.worker_id)
                 existing = self.github.find_pull_request(self.s.repository, f"{owner}:{branch}")
                 if existing is not None:
-                    # Opened after all: finish its bookkeeping once.
+                    # Opened after all: finish its bookkeeping once, if it is still what this journal opened.
                     number = int(existing["number"])
+                    problem = self.journal_matches(self.github.pull_request(self.s.repository, number), data)
+                    if problem:
+                        path.rename(path.with_suffix(".operator"))
+                        self.state.event("pending-handed-off", pr=number, branch=branch, reason=problem)
+                        continue
                     if not self.state.pr_record(number).get("opened_at"):
                         self.after_open(number, str(existing.get("url") or ""), task, str(data.get("claim")), branch,
                                         str(data.get("head")), list(data.get("declarations") or []), owner=holder)
                     if data.get("draft"):
-                        # Its attempt stopped: the next round closes the draft (tend_drafts).
-                        self.state.update_pr(number, draft_claim=True, claim_head=data.get("head"),
-                                             attempt_worker=holder)
+                        # Its attempt stopped: the next round closes the unchanged draft (tend_drafts).
+                        self.record_draft(number, str(data.get("head")), data.get("title"), data.get("body"), holder)
                 elif data.get("draft"):
                     # A claim branch whose draft never opened: its attempt stopped, so its claim goes.
                     if data.get("claim"):

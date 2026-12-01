@@ -1089,23 +1089,38 @@ def test_an_unknown_cost_stops_every_worker_of_the_run_for_good(tmp_path):
 def test_a_withheld_reply_is_not_an_answer_and_a_delivered_one_is_not_posted_twice(tmp_path):
     comments = []
 
+    owned = {"number": 1, "head": "h", "state": "OPEN", "draft": False, "author": "me", "base": "main",
+             "head_repository": "me/r", "branch": "autoform-work/x", "conversation_complete": True,
+             "body": '<!-- autoform-work {"task":"af_x"} -->'}
+
     class GitHubStub:
+        visible: list = []
+
         def comment(self, repository, number, body):
             comments.append(body)
+
+        def pull_request(self, repository, number):
+            return {**owned, "comments": [{"author": "me", "body": text} for text in self.visible]}
 
     refusing = make_worker(tmp_path / "a", github=GitHubStub(),
                            profile=Profile(publish_check=(sys.executable, "-c", "raise SystemExit(1)")))
     refusing.base_checkout = lambda: tmp_path  # the check runs from the base branch's checkout
     assert refusing.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is False
     assert comments == []
-    worker = make_worker(tmp_path / "b", github=GitHubStub())
+    github = GitHubStub()
+    worker = make_worker(tmp_path / "b", github=github)
     # A pull request that changed while the reply was checked gets it in a later round.
-    worker.changed = lambda number, head, draft=False: "its head moved to h2"
+    owned["head"] = "h2"
     assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is None and comments == []
-    worker.changed = lambda number, head, draft=False: ""
+    owned["head"] = "h"
     assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is True
     delivered = {"number": 1, "head": "h", "comments": [{"author": "me", "body": comments[0]}]}
     assert worker.reply(delivered, "Done.", to=["c1"]) is True and len(comments) == 1
+    # A reply only the last read shows (its answer was lost) is not posted again; an incomplete read waits.
+    github.visible = [comments[0]]
+    assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is True and len(comments) == 1
+    github.visible, owned["conversation_complete"] = [], False
+    assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c2"]) is None and len(comments) == 1
 
 
 @posix_only
@@ -1783,7 +1798,9 @@ class HandInGitHub:
             raise GitHubError("HTTP 502")
         apply()
         self.writes.append(kind)
-        self.pr.update(self.after.pop(kind, {}))
+        changes = dict(self.after.pop(kind, {}))
+        self.branch = changes.pop("_branch", self.branch)
+        self.pr.update(changes)
         if kind in self.lost:
             self.lost.discard(kind)
             raise GitHubError("HTTP 502 after the write")
@@ -1984,3 +2001,48 @@ def test_a_task_the_picker_calls_both_free_and_taken_is_unknown(tmp_path):
                                      task_source=str(listed)),
                              tmp_path, tasks_override=None, env=dict(os.environ), open_pulls=lambda: [])
     assert found.claims is None
+
+
+def test_a_release_reads_the_pull_request_again_and_says_nothing_once_it_closed_or_lost_its_claim(tmp_path):
+    comments = []
+    base = {"number": 7, "head": "h", "state": "OPEN", "conversation_complete": True, "comments": []}
+
+    class GitHubStub:
+        now = dict(base)
+
+        def comment(self, repository, number, body):
+            comments.append(body)
+
+        def pull_request(self, repository, number):
+            return dict(self.now)
+
+    github = GitHubStub()
+    worker = make_worker(tmp_path, github=github)
+    worker.update_review(7, claimed_at="2026-01-01T00:00:00Z", worker="w1")
+    github.now = {**base, "state": "CLOSED"}
+    assert worker.release_review(base, "it changes 2001 lines") is None and comments == []
+    assert worker.review_record(7)["closed"] == "closed"
+    worker.update_review(7, closed=None)
+    github.now = dict(base)  # open, but its claim comment is gone on a complete read
+    assert worker.release_review(base, "it changes 2001 lines") is None and comments == []
+    assert worker.review_record(7)["closed"] == "withdrawn"
+    worker.update_review(7, closed=None)
+    github.now = {**base, "head": "h2"}  # the reason was about another head
+    assert worker.release_review(base, "it changes 2001 lines") is None and comments == []
+
+
+@pytest.mark.parametrize("stage", ["claim", "text", "free", "older"])
+def test_a_pull_request_read_that_disagrees_with_the_fork_branch_means_wait(tmp_path, monkeypatch, stage):
+    case = {"claim": dict(head="claim", record=False), "text": dict(head="proof", text="claim"),
+            "free": dict(head="proof", text="final"), "older": dict(head="proof", text="final", picker=False)}[stage]
+    worker, github = hand_in_world(tmp_path, monkeypatch, branch="other", **case)
+    assert worker.hand_in(5)["outcome"] == "waiting"
+    assert github.writes == [] and github.pr["state"] == "OPEN" and not worker.state.pr_record(5).get("needs_operator")
+
+
+def test_a_branch_moved_after_the_closing_comment_keeps_the_draft_open(tmp_path, monkeypatch):
+    for case in (dict(head="claim", record=False), dict(head="proof", text="final", picker=False)):
+        worker, github = hand_in_world(tmp_path / case["head"], monkeypatch, after={"comment": {"_branch": "d" * 40}},
+                                       **case)
+        assert worker.hand_in(5)["outcome"] == "waiting"
+        assert github.writes == ["comment"] and github.pr["state"] == "OPEN"
