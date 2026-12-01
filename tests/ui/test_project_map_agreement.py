@@ -177,6 +177,8 @@ class _Map:
                 for row in body.get("results", ()):
                     self.home[row["id"]], self.title[row["id"]] = part, row["title"]
         self.named = {self.title[part]: part for part in self.path}
+        # The map draws a part's own results beside its children as a part of their own, titled "<part> itself".
+        self.named |= {f"{self.title[part]} itself": f"{part}#results" for part in self.path}
 
     def chain(self, node: str) -> list[str]:
         """The parts that hold ``node``, outermost first, ending with ``node`` itself when it is a part. A folder's box of
@@ -416,8 +418,6 @@ def atlas(tmp_path_factory: pytest.TempPathFactory) -> tuple[_Map, dict[str | No
 # Each point of #884 that still fails, named as the issue's triage names it, and why it fails.
 _POINTS = {
     4: ("A part's links vanish once it is opened", "the second click drops the pick, the only state the arrows read"),
-    5: ("A folder's own statements get no arrows to its subfolders", "nothing picks them, and no part's links record "
-        "their links to the folder's subfolders"),
 }
 
 
@@ -503,7 +503,6 @@ def test_a_part_opened_by_a_second_click_keeps_its_links_to_other_parts(
     assert opened == picked, f"picked, arrows to {_named(tree, picked)}; opened, links to {_named(tree, opened)}"
 
 
-@_xfail(5)
 def test_picking_a_folders_own_statements_draws_an_arrow_to_each_subfolder_they_use(atlas: tuple[_Map, dict]) -> None:
     """Fages's theorem sits straight in propositional logic and uses four results in logic programs. A click beside its
     card picks what holds it, which draws an arrow to each subfolder its click view reaches; logic programs' pane lists
