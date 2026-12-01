@@ -1,45 +1,38 @@
 """The Cited by list render ends a source note's page with (#593).
 
 Each published article whose ``## Sources`` links a note is listed on the note's page, under the heading of the
-note its link names, or under the note as a whole, with the link's own label beside it, which gives the locator.
-The section is written after the site's checks of each page, so a title and a label go into it only as the text the
-site shows for them, escaped: no markup, link, image or HTML of theirs reaches the note.
+note its link names, or under the note as a whole, with the link's own labels beside it, which give the locator.
+The section is written after the site's checks of each page, so a title, a label and a heading go into it only as
+the text, code and formulas the site reads in them, each written so the site reads it back as that one part.
 """
 
 from __future__ import annotations
 
-import html
-import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from ..graph import Graph, _containers
-from ..markdown import frontmatter_end, render_html, render_tree
+from .integrated_page import _converted_reading, _Element
+from .site_index import _reading_label, _shown_title
 
-#: A heading the page shows, with its id and its HTML.
-_HEADING = re.compile(r"<h[1-6]\b[^>]*\bid=\"([^\"]*)\"[^>]*>(.*?)</h[1-6]>", re.DOTALL)
-_TAG = re.compile(r"<[^>]+>")
-#: Math the site typesets, which a heading's or a label's text keeps as written, for the math extension to read.
-_MATH = re.compile(r"<span class=\"arithmatex\">(.*?)</span>", re.DOTALL)
 #: What Markdown, raw HTML, attribute lists or the math extension could read as markup in plain text.
 _MARKUP = frozenset("\\`*_{}[]<>&$|~^")
-#: The link a label is shown in, as the citing article shows it.
-_LINK = re.compile(r"<a href=\"#\">(.*)</a>", re.DOTALL)
 
-#: Per note, the fragment each citation names ("" for the note as a whole), with the citing article and its label.
-Citations = Mapping[Path, Mapping[str, Sequence[tuple[str, str]]]]
+#: Per note, by the fragment each citation names ("" for the note as a whole), each citing article's labels.
+Citations = dict[str, dict[str, list[str]]]
 
 
-def cited_notes(graph: Graph, published: Mapping[str, object]) -> dict[Path, dict[str, list[tuple[str, str]]]]:
+def cited_notes(graph: Graph, published: Mapping[str, object]) -> dict[Path, Citations]:
     """The citations of each note, by its resolved path, from the articles in *published*.
 
     A chapter or part page, an article the roadmap's folders give children, is left out: its role is recorded, and
-    it lists the notes of its part rather than citing a passage.
+    it lists the notes of its part rather than citing a passage. One article's links to one place in a note, however
+    they spell it, give one entry with each of their labels.
     """
 
     containers = _containers(graph)
-    cited: dict[Path, dict[str, list[tuple[str, str]]]] = {}
+    cited: dict[Path, Citations] = {}
     for node in graph.nodes.values():
         if node.id not in published or node.id in containers:
             continue
@@ -53,94 +46,94 @@ def cited_notes(graph: Graph, published: Mapping[str, object]) -> dict[Path, dic
                 # A malformed target, such as an unclosed IPv6 host or a NUL, names no note; the check that reads it
                 # already warns, and render publishes it as written.
                 continue
-            cited.setdefault(note, {}).setdefault(unquote(parts.fragment), []).append((node.id, label))
+            labels = cited.setdefault(note, {}).setdefault(unquote(parts.fragment), {}).setdefault(node.id, [])
+            if label and label not in labels:
+                labels.append(label)
     return cited
 
 
-def cited_by(
-    page: str,
-    citations: Mapping[str, Sequence[tuple[str, str]]],
-    *,
-    graph: Graph,
-    links: Mapping[str, str],
-    order: Sequence[str],
-) -> str:
+def cited_by(page: str, citations: Citations, *, graph: Graph, links: Mapping[str, str], order: Sequence[str]) -> str:
     """The Cited by section for a note whose published Markdown is *page*.
 
     Citations are grouped by the heading their fragment names, in the page's order, after those of the note as a
-    whole, which also take a fragment the page has no heading for. Articles follow the book's reading order.
+    whole, which also take a fragment the page has no heading for. The headings are read as the site converts the
+    page, so a note published as HTML has them too. Articles follow the book's reading order.
     """
 
-    lines = page.splitlines()
     headings = {
-        anchor: _plain(inner)
-        for anchor, inner in _HEADING.findall(render_html("\n".join(lines[frontmatter_end(lines) :])))
+        element.attrs["id"]: _written(element)
+        for element in _converted_reading(page).descendants()
+        if element.level() and element.attrs.get("id")
     }
-    groups: dict[str, list[tuple[str, str]]] = {"": []}
-    groups.update((anchor, []) for anchor in headings)
-    for fragment, cited in citations.items():
-        groups[fragment if fragment in headings else ""].extend(cited)
+    groups: dict[str, dict[str, list[str]]] = {"": {}}
+    groups.update((anchor, {}) for anchor in headings)
+    for fragment, articles in citations.items():
+        group = groups[fragment if fragment in headings else ""]
+        for node_id, labels in articles.items():
+            group.setdefault(node_id, []).extend(label for label in labels if label not in group.get(node_id, ()))
     place = {node_id: index for index, node_id in enumerate(order)}
-    count = len({node_id for cited in groups.values() for node_id, _ in cited})
-    cite = "article cites" if count == 1 else "articles cite"
-    out = ["## Cited by", "", f"{count} {cite} this note in their Sources.", ""]
-    for anchor, cited in groups.items():
-        if not cited:
+    count = len({node_id for group in groups.values() for node_id in group})
+    out = ["## Cited by", "", f"{count} {'article cites' if count == 1 else 'articles cite'} this note.", ""]
+    for anchor, group in groups.items():
+        if not group:
             continue
         depth = ""
         if anchor:
-            out.append(f"- [{headings[anchor]}](#{anchor})")
+            out.append(f"- [{headings[anchor]}](#{quote(anchor, safe='')})")
             depth = "    "
-        for node_id, label in sorted(cited, key=lambda item: (place.get(item[0], len(place)), item[0])):
-            title, shown = _title(graph.nodes[node_id].title), _label(label)
-            out.append(f"{depth}- [{title}]({links[node_id]})" + (f": {shown}" if shown else ""))
+        for node_id in sorted(group, key=lambda node_id: (place.get(node_id, len(place)), node_id)):
+            shown = "; ".join(_inline(label) for label in group[node_id])
+            out.append(
+                f"{depth}- [{_inline(graph.nodes[node_id].title)}]({_link(links[node_id])})"
+                + (f": {shown}" if shown else "")
+            )
     return "\n".join(out) + "\n"
 
 
-def _label(label: str) -> str:
-    """A link's authored label as the text the site shows in the link, in Markdown that shows the same."""
+def _link(href: str) -> str:
+    """*href* with its fragment percent-encoded, so the site reads it as written, as the path already is."""
 
-    return _shown(label, f"[{label}](#)", _LINK, 1)
-
-
-def _title(title: str) -> str:
-    """An article's authored title as the text the site shows in its heading, in Markdown that shows the same."""
-
-    return _shown(title, f"# {title}", _HEADING, 2)
+    path, hashed, fragment = href.partition("#")
+    return f"{path}#{quote(fragment, safe='')}" if hashed else path
 
 
-def _shown(text: str, source: str, element: re.Pattern[str], group: int) -> str:
-    """*text*, written as *source*, as the text the site shows in the *element* it converts *source* to.
-
-    Raw HTML in *text* could forge anything, a formula's span among them, so text holding any is shown as typed,
-    as the site shows a page holding it. Otherwise only the converter wrote the HTML, and its formulas are kept.
+def _inline(text: str) -> str:
+    """Authored inline text, a title or a link's label, as the parts the site reads in it: its formulas and code,
+    which only the converter wrote, and the rest as text; one holding raw HTML, a link or an image is text as typed.
     """
 
-    if render_tree(source, allow_html=False) is None:
-        return _literal(" ".join(text.split()))
-    shown = element.search(render_html(source))
-    return _plain(shown.group(group)) if shown else _literal(" ".join(text.split()))
+    reading = _reading_label(text, require_math=False)
+    if reading is None:
+        return _literal(" ".join(_shown_title(text).split()))
+    return "".join(_part(kind, value) for kind, value in reading["parts"])
 
 
-def _plain(inner: str) -> str:
-    """HTML as Markdown text that shows the same: its typeset math as written, the rest as escaped text."""
+def _written(element: _Element) -> str:
+    """A heading the site converted, as the parts it shows: its formulas and code, and the rest as text."""
 
-    pieces, end = [], 0
-    for math in _MATH.finditer(inner):
-        pieces += [_escaped(inner[end : math.start()]), html.unescape(math.group(1))]
-        end = math.end()
-    return " ".join("".join([*pieces, _escaped(inner[end:])]).split())
+    out = []
+    for child in element.children:
+        if isinstance(child, str):
+            out.append(_part("text", child))
+        elif child.tag in {"span", "div"} and child.classes() == {"arithmatex"}:
+            out.append(_part("math", child.text()))
+        elif child.tag == "code":
+            out.append(_part("code", child.text()))
+        else:
+            out.append(_written(child))
+    return " ".join("".join(out).split())
+
+
+def _part(kind: str, value: str) -> str:
+    """One part written so the site reads it back as that part alone: a formula as one span holding its TeX, code
+    as one code element, text as text, with every character the site could read as markup a character reference."""
+
+    if kind == "math":
+        return f'<span class="arithmatex">{_literal(value)}</span>'
+    if kind == "code":
+        return f"<code>{_literal(value)}</code>"
+    return _literal(value)
 
 
 def _literal(text: str) -> str:
-    """*text* as typed, with every character Markdown, raw HTML or the math extension could read written as a
-    character reference."""
-
     return "".join(f"&#{ord(character)};" if character in _MARKUP else character for character in text)
-
-
-def _escaped(fragment: str) -> str:
-    """The text of an HTML *fragment*, with every character Markdown, raw HTML or the math extension could read as
-    markup written as a character reference."""
-
-    return _literal(html.unescape(_TAG.sub("", fragment)))
