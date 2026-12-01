@@ -1717,23 +1717,23 @@ def test_a_draft_still_holds_its_task_unless_an_older_claim_takes_it(tmp_path):
     other = dict(TASK, article_id="af_" + "1" * 24, node_id="c/d")
     worker = make_worker(tmp_path)
 
-    def ours(free, claims, issues=None, items=(TASK, other)):
+    def verdict(free, claims, issues=None, items=(TASK, other), created="2026-11-22T10:00:00Z"):
         worker.task_list = lambda max_age=0: tasks.TaskList(items=tuple(items), free=tuple(free), source="t",
                                                              claims=claims)
         worker._issue_claims = issues or {}
-        return worker.still_ours(TASK, 100, "2026-11-22T10:00:00Z")
+        return worker.still_ours(TASK, 100, created)[0]
 
     tid = TASK["article_id"]
-    assert ours([TASK], {}) and ours([], {tid: [100]})
-    assert not ours([], {tid: [100, 90]}) and not ours([], {tid: [90]})  # an older pull request
-    assert ours([], {tid: [100, 2623]})  # the first claim stands: a younger one does not beat the draft
-    assert not ours([TASK], {}, items=(other,))  # no longer ready
-    assert not ours([], {tid: [100]}, {tid: ["2026-11-22T09:00:00Z"]})  # a claim issue opened before the draft
-    assert ours([], {tid: [100]}, {tid: ["2026-11-22T11:00:00Z"]})
-    with pytest.raises(tasks.TaskError):
-        ours([], None)  # the picker did not say who takes what
-    with pytest.raises(tasks.TaskError):
-        ours([], {})  # nor listed the task as free
+    assert verdict([TASK], {}) == verdict([], {tid: [100]}) == "ours"
+    assert verdict([], {tid: [100, 90]}) == verdict([], {tid: [90]}) == "older"  # an older pull request
+    assert verdict([], {tid: [100, 2623]}) == "ours"  # the first claim stands: a younger one does not count
+    assert verdict([], {tid: [100]}, {tid: ["2026-11-22T09:00:00Z"]}) == "older"  # an older claim issue
+    assert verdict([], {tid: [100]}, {tid: ["2026-11-22T11:00:00Z"]}) == "ours"
+    # No positive evidence of an older claim: unknown, never "older".
+    assert verdict([TASK], {}, items=(other,)) == "unknown"  # no longer listed
+    assert verdict([], None) == verdict([], {}) == "unknown"
+    assert verdict([], {tid: [100]}, {tid: ["2026-11-22T09:00:00Z"]}, created=None) == "unknown"
+    assert verdict([], {tid: [100]}, {tid: [""]}) == "unknown"
 
 
 def test_base_failures_match_their_producer_and_a_fork_must_be_known(tmp_path):
@@ -1867,12 +1867,9 @@ def hand_in_world(tmp_path, monkeypatch, *, head="claim", branch=None, draft=Tru
         worker.state.update_pr(5, handin={"claim": claim, "proof": proof, "title": texts["final"][0],
                                           "body": texts["final"][1]})
 
-    def still_ours(task, number, opened_at):
-        if callable(picker):
-            return picker(github)
-        if picker is None:
-            raise tasks.TaskError("the picker failed")
-        return picker
+    def still_ours(task, number, created_at):
+        answer = picker(github) if callable(picker) else picker
+        return {True: ("ours", ""), False: ("older", "#3 is older"), None: ("unknown", "the picker failed")}[answer]
 
     def safe_push(path, *, commit_sha, old, **options):
         assert old == claim and github.branch == claim  # leased on the claim commit
@@ -1892,7 +1889,7 @@ def hand_in_world(tmp_path, monkeypatch, *, head="claim", branch=None, draft=Tru
     (dict(head="claim", proof_here=False), "waiting", []),
     (dict(head="proof", text="claim"), "pr-opened", ["text", "ready"]),
     (dict(head="proof", text="final", picker=False), "claimed-by-older", ["comment", "close"]),
-    (dict(head="proof", text="final", picker=None), "waiting", []),
+    (dict(head="proof", text="final", picker=None), "waiting", []),  # unknown, the task unlisted among them
     (dict(head="proof", text="final"), "pr-opened", ["ready"]),
     (dict(head="proof", text="final", draft=False), "pr-opened", []),
     (dict(head="other", text="final"), "operator", []),

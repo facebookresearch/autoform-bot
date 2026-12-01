@@ -119,8 +119,9 @@ round, so an outage never reads as having nothing to do.
    then it keeps its claim, its task is not attempted again, and the loop does
    not exit; only the operator and fork that pushed it reconcile it. A reply or
    notice whose response was lost is found by its marker, not posted twice.
-   With a draft claim, the worker records the claim commit, the verified commit
-   and the checked title and body, then hands the draft in (below).
+   With a draft claim, a local ref (`refs/autoform-work/proof/<number>`) holds
+   the verified commit until the fork has it; the worker records the claim
+   commit, that commit and the checked title and body, then hands it in (below).
 
 An attempt that stops before that releases its claim (retried until it
 succeeds) and closes its unchanged draft with a fixed reason.
@@ -141,7 +142,7 @@ compares exactly, but for CRLF and one final newline.
 | the claim draft unchanged | yes, branch at the claim | push the proof, leased (wait if it cannot be read here) |
 | the claim draft unchanged | yes, branch at the proof | GitHub lags: wait |
 | the proof, opening text | yes | set the recorded title and body |
-| the proof draft unchanged | yes | run the picker, read again: an older claim closes it (the proof stays); none marks it ready; no answer waits |
+| the proof draft unchanged | yes | run the picker, read again: an older claim, by number or GitHub's creation time, closes it (the proof stays); none marks it ready; anything else (no answer, the task no longer listed) waits |
 | the proof, ready, recorded text | yes | record it ready (a ready-mark whose answer was lost) |
 | anything else, before any write | | yours (`needs_operator`): write nothing |
 

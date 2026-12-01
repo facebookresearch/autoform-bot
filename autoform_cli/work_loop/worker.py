@@ -58,6 +58,8 @@ PROMPTS = Path(__file__).resolve().parent / "prompts"
 _RULE_FILES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "REVIEWING.md")
 _MAX_BODY = 60000
 SNAPSHOT_SECONDS = 120.0
+# Holds a draft's verified commit, in the checkout, until the fork's branch has it.
+PROOF_REF = "refs/autoform-work/proof/"
 # Why the loop parks a pull request whose reply the outgoing-text filter refused (it never quotes the text).
 WITHHELD = "a reply was withheld by the outgoing-text filter"
 TASKS_SECONDS = 600.0
@@ -415,8 +417,8 @@ class Worker:
                 proof = (record.get("handin") or {}).get("proof")  # type: ignore[union-attr]
                 action = "operator" if record.get("needs_operator") else "draft"
                 reason = str(record.get("needs_operator") or (
-                    "proof on the draft, waiting for the final check" if proof and pr.get("head") == proof
-                    else "claims a task for an attempt"))
+                    f"proof on the draft, waiting: {record.get('waiting_for') or 'the final check'}"
+                    if proof and pr.get("head") == proof else "claims a task for an attempt"))
             else:
                 decided = self.decide(pr, record, required)
                 action, reason = decided.kind, decided.reason
@@ -1821,25 +1823,35 @@ class Worker:
         return TaskList(items=tuple(data["items"]), free=tuple(data["free"]), source=str(data["source"]),
                         commit=data.get("commit"), taken=int(data.get("taken") or 0), claims=data.get("claims"))
 
-    def still_ours(self, task: Mapping[str, object], number: int, opened_at: str) -> bool:
-        """Whether the draft pull request ``number``, opened at ``opened_at``, may still hand ``task`` in, by one
-        fresh run of the project's picker: the task is ready, and no pull request (merged ones included) or claim
-        issue opened before the draft takes it. The first claim stands: a younger claimant does not count. GitHub
-        numbers pull requests in the order they are opened, so a smaller number is an older one. Raises
-        :class:`TaskError` when the picker fails or does not say who takes each task."""
+    def still_ours(self, task: Mapping[str, object], number: int, created_at: object) -> tuple[str, str]:
+        """Whether the draft pull request ``number``, which GitHub says was created at ``created_at``, may still
+        hand ``task`` in, by one fresh run of the project's picker: ``("ours", "")`` when no pull request (merged
+        ones included) or claim issue opened before the draft takes the task (the first claim stands, so a younger
+        claimant does not count; GitHub numbers pull requests in the order they are opened), ``("older", why)``
+        on positive evidence that an older one does, and ``("unknown", why)`` otherwise: the picker fails or does
+        not say, the task is no longer listed, or a creation time is missing."""
 
-        tasks = self.task_list(max_age=0)
+        try:
+            tasks = self.task_list(max_age=0)
+        except (TaskError, GitHubError, GitError) as error:
+            return "unknown", f"the task picker failed: {str(error)[-200:]}"
         tid = task_id(task)
         if tasks.claims is None:
-            raise TaskError("the task picker did not say which pull requests take each task")
+            return "unknown", "the task picker did not say which pull requests take each task"
         if tid not in {task_id(item) for item in tasks.items}:
-            return False
+            return "unknown", "the task is no longer listed"
         if tid not in tasks.claims and tid not in {task_id(item) for item in tasks.free} \
                 and tid not in self._issue_claims:
-            raise TaskError("the task picker neither lists the task as free nor says what takes it")
-        if any(int(other) < number for other in tasks.claims.get(tid, [])):
-            return False
-        return not any(created and created < opened_at for created in self._issue_claims.get(tid, []))
+            return "unknown", "the task picker neither lists the task as free nor says what takes it"
+        older = sorted(int(other) for other in tasks.claims.get(tid, []) if int(other) < number)
+        if older:
+            return "older", f"#{older[0]} is older"
+        issues = self._issue_claims.get(tid, [])
+        if issues and (not created_at or not all(issues)):
+            return "unknown", "a creation time is missing"
+        if any(created < str(created_at) for created in issues):
+            return "older", "an older claim issue takes it"
+        return "ours", ""
 
     def origin(self) -> dict[str, str]:
         """Who made a pending publication or a release obligation: only a worker of the same origin acts on it."""
@@ -2193,7 +2205,9 @@ class Worker:
             return self.abandon(task, target, "publish-check-failed", detail)
         if draft:
             number = int(draft["number"])
-            # The hand-in record goes first: whatever stops this attempt, a later round finishes the hand-in from it.
+            # A ref holds the proof until the fork has it, then the hand-in record: whatever stops this attempt, a
+            # later round finishes the hand-in from them.
+            gitops.git(self.s.checkout, "update-ref", f"{PROOF_REF}{number}", sha)
             self.state.update_pr(number, handin={"claim": draft["head"], "proof": sha, "title": title, "body": body})
             self._pushed, self._draft = True, None  # the draft keeps the claim; nothing here closes it any more
             with self.state.lock(f"pr-{number}"):
@@ -2292,19 +2306,17 @@ class Worker:
         number, link = self.github.create_pull_request(self.s.repository, base=self.s.base_branch,
                                                        head=f"{owner}:{branch}", title=title, body=body, draft=True)
         self.after_open(number, link, task, target, branch, sha, names)
-        opened_at = self.record_draft(number, sha, title, body, self.s.worker_id)
+        self.record_draft(number, sha, title, body, self.s.worker_id)
         pending.unlink(missing_ok=True)
         # From here the draft is the claim: an attempt that stops before its proof closes it (or a later round does).
         self._pushed = False
         self._draft = {"number": number, "branch": branch, "head": sha}
         marker_file = self.state.root / "attempts" / f"{self.s.worker_id}.json"
         self.state.write_json(marker_file, {**self.state.read_json(marker_file, {}), "pr": number})  # type: ignore[dict-item]
-        try:
-            ours = self.still_ours(task, number, opened_at)
-        except (TaskError, GitHubError, GitError):
-            ours = True  # the final check, before the draft is handed in, decides
-        if not ours:
-            return self.abandon(task, target, "claimed-by-older", "another claim takes the task", record=False)
+        # GitHub's creation time, never this machine's: a claim issue opened meanwhile is younger.
+        verdict, _ = self.still_ours(task, number, self.github.pull_request(self.s.repository, number).get("created_at"))
+        if verdict == "older":  # anything else: the final check, before the draft is handed in, decides
+            return self.abandon(task, target, "claimed-by-older", "an older claim takes the task", record=False)
         gitops.reset_worktree(self.worktree, sha)
         return None
 
@@ -2353,6 +2365,13 @@ class Worker:
         def read() -> dict[str, object]:
             return self.github.pull_request(self.s.repository, number)
 
+        def at_proof(pr: Mapping[str, object]) -> bool:
+            # The fork has the proof: the local ref that held it goes (only if it still names that proof).
+            landed = self.fork_at(pr, proof)
+            if landed:
+                gitops.git(self.s.checkout, "update-ref", "-d", f"{PROOF_REF}{number}", proof, check=False)
+            return landed
+
         try:
             pr = read()
             if pr.get("state") != "OPEN":
@@ -2371,6 +2390,8 @@ class Worker:
                                               gh=self.github.gh, env=self.env)
                 if branch != claim:
                     # The proof already (GitHub has not caught up), or someone's push: the next round decides.
+                    if branch == proof:
+                        gitops.git(self.s.checkout, "update-ref", "-d", f"{PROOF_REF}{number}", proof, check=False)
                     return {**out, "outcome": "waiting", "detail": f"its branch is at {branch}"}
                 if gitops.git(self.s.checkout, "cat-file", "-e", f"{proof}^{{commit}}", check=False).returncode:
                     return {**out, "outcome": "waiting", "detail": "the proof cannot be read here"}
@@ -2382,11 +2403,13 @@ class Worker:
                                  branch=str(pr["branch"]), old=claim, prefix=self.s.branch_prefix, protected=protected,
                                  gh=self.github.gh, env=self.env)
                 step, wrote = "", True
+                # safe_push read the branch back at the proof: the ref that held it goes.
+                gitops.git(self.s.checkout, "update-ref", "-d", f"{PROOF_REF}{number}", proof, check=False)
                 self.state.event("pushed", pr=number, head=proof)
                 self.invalidate_pull_requests()
                 pr = read()
             if not self.expect(pr, proof, opening):
-                if not self.fork_at(pr, proof):
+                if not at_proof(pr):
                     return {**out, "outcome": "pushed" if wrote else "waiting", "detail": "its branch is elsewhere"}
                 step = "text"
                 self.github.update_pull_request(self.s.repository, number, title=str(plan["title"]),
@@ -2394,17 +2417,20 @@ class Worker:
                 step, wrote = "", True
                 pr = read()
             if not self.expect(pr, proof, final):
-                ours = self.still_ours({"article_id": record.get("task")}, number, str(record.get("opened_at")))
+                verdict, why = self.still_ours({"article_id": record.get("task")}, number, pr.get("created_at"))
                 pr = read()  # afresh after the picker, on both paths
-                if self.expect(pr, proof, final) or not self.fork_at(pr, proof):
+                if self.expect(pr, proof, final) or not at_proof(pr):
                     return {**out, "outcome": "pushed" if wrote else "waiting"}
-                if not ours:
+                if verdict == "unknown":
+                    self.state.update_pr(number, waiting_for=why)
+                    return {**out, "outcome": "pushed" if wrote else "waiting", "detail": why}
+                if verdict == "older":
                     step = "close"
                     closed = self.close_claim(number, proof, final, DRAFT_REASONS["claimed-by-older"])
                     return {**out, "outcome": "claimed-by-older" if closed else "waiting"}
                 step = "ready"
                 self.github.mark_ready(str(pr["id"]))
-                self.state.update_pr(number, published=True, published_at=utc_now())
+                self.state.update_pr(number, published=True, published_at=utc_now(), waiting_for=None)
                 self.state.event("draft-ready", pr=number, head=proof)
                 self.invalidate_pull_requests()
                 return {**out, "outcome": "pr-opened"}
@@ -2489,14 +2515,12 @@ class Worker:
         return self.github.create_pull_request(self.s.repository, base=self.s.base_branch, head=f"{owner}:{branch}",
                                                title=title, body=body)
 
-    def record_draft(self, number: int, head: str, title: object, body: object, worker: str) -> str:
-        """Record the loop's claim draft: its empty claim commit and opening text, which the hand-in expects, and
-        when it was opened (the first claim stands). The same on a normal open and on recovery."""
+    def record_draft(self, number: int, head: str, title: object, body: object, worker: str) -> None:
+        """Record the loop's claim draft: its empty claim commit and opening text, which the hand-in expects. The
+        same on a normal open and on recovery."""
 
-        opened_at = utc_now()
         self.state.update_pr(number, draft_claim=True, claim_head=head, claim_text=text_key(title, body),
-                             attempt_worker=worker, opened_at=opened_at)
-        return opened_at
+                             attempt_worker=worker)
 
     def journal_matches(self, pr: Mapping[str, object], data: Mapping[str, object]) -> str:
         """Why ``pr``, a direct read, is not the pull request a pending journal ``data`` opened, unchanged; ``""``

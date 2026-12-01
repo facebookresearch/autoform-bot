@@ -106,6 +106,9 @@ if path == "graphql":
         nodes = [{"number": i["number"], "title": i["title"], "body": i["body"], "bodyHTML": "<p>" + i["body"] + "</p>",
                   "createdAt": i.get("created_at", "2026-11-20T00:00:00Z")}
                  for i in state.get("claim_issues", []) if i.get("updated_at", "9999") >= since]
+        state["issue_searches"] = state.get("issue_searches", 0) + 1
+        if state.get("late_issues") and state["issue_searches"] == 1:
+            nodes = []  # opened after the first search
         out({"data": {"search": {"pageInfo": {"hasNextPage": False}, "nodes": nodes}}})
     if "search(" in query:
         found = [node(pr) for pr in searched(fields["q"])]
@@ -268,6 +271,13 @@ if step.get("die"):
     # The worker's process dies mid-attempt, as when its machine stops.
     os.kill(os.getppid(), 9)
     sys.exit(1)
+if step.get("republish"):
+    with open(step["republish"], "w") as f:
+        json.dump({"items": []}, f)  # the task list, republished without the task
+if step.get("refuse_pushes"):
+    with open(step["refuse_pushes"], "w") as f:
+        f.write("#!/bin/sh\nexit 1\n")
+    os.chmod(step["refuse_pushes"], 0o755)
 if step.get("picker"):
     with open(os.path.join(os.path.dirname(os.environ["FAKE_GH_STATE"]), "picker.json"), "w") as f:
         json.dump(step["picker"], f)
@@ -1804,3 +1814,63 @@ def test_a_claim_withdrawal_that_fails_keeps_the_slot_until_the_comment_is_gone(
     assert '"outcome": "claim-lost"' in result.stdout, result.stdout
     assert [c["author"]["login"] for c in gh_state(world)["prs"]["7"]["comments"]] == ["bob"]
     assert review_records(world)[7]["closed"] == "lost" and not gh_state(world)["prs"]["8"].get("comments")
+
+
+def test_a_refreshed_task_list_without_the_task_leaves_the_draft_and_its_proof_open(world):
+    with_draft_claim(world)
+    with_picker(world)
+    # The list is republished while the agent works: the task is gone from it, and no pull request takes it.
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"},
+         "republish": str(world["root"] / "tasks.json")}]))
+    result = run_loop(world)
+    assert '"outcome": "pushed"' in result.stdout, result.stdout
+    pr = gh_state(world)["prs"]["100"]
+    assert pr["draft"] is True and pr.get("state", "OPEN") == "OPEN" and not pr.get("comments")
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    assert record["waiting_for"] == "the task is no longer listed" and not record.get("published")
+    row = run_dashboard(world)["pull_requests"][0]
+    assert row["reason"] == "proof on the draft, waiting: the task is no longer listed"
+
+
+def test_a_claim_issue_opened_after_github_created_the_draft_is_younger(world):
+    with_draft_claim(world)
+    profile_key(world, "tasks", 'claim_issues = "[Claim]"')
+    state = gh_state(world)
+    # GitHub created the draft at 10:00:00; the issue at 10:00:01, before this machine wrote anything down.
+    state["claim_issues"] = [{"number": 40, "title": "[Claim] the great result", "body": f"Tasks: {ARTICLE}",
+                              "created_at": "2026-11-22T10:00:01Z", "updated_at": "9999"}]
+    state["late_issues"] = True
+    set_gh_state(world, state)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"}}]))
+    result = run_loop(world)
+    assert '"outcome": "pr-opened"' in result.stdout, result.stdout
+    assert gh_state(world)["prs"]["100"]["draft"] is False
+
+
+def test_a_proof_whose_push_was_refused_survives_garbage_collection_and_is_pushed_later(world):
+    with_draft_claim(world)
+    fork = world["remotes"] / "octo" / "proj.git"
+    hook = fork / "hooks" / "pre-receive"
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"},
+         "refuse_pushes": str(hook)}]))
+    result = run_loop(world)
+    assert '"outcome": "unknown"' in result.stdout and '"step": "push"' in result.stdout, result.stdout
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    proof = record["handin"]["proof"]
+    assert git(world["checkout"], "rev-parse", "refs/autoform-work/proof/100") == proof
+    # The worktree is reused for other work, and Git cleans up: only the ref keeps the proof.
+    for line in git(world["checkout"], "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree ") and Path(line.split(" ", 1)[1]) != world["checkout"].resolve():
+            git(Path(line.split(" ", 1)[1]), "checkout", "-q", "--detach", "origin/main")
+    git(world["checkout"], "reflog", "expire", "--expire=now", "--all")
+    git(world["checkout"], "gc", "-q", "--prune=now")
+    hook.unlink()
+    result = run_loop(world, "--only", "author")
+    assert '"outcome": "pr-opened"' in result.stdout, result.stdout
+    branch = gh_state(world)["prs"]["100"]["branch"]
+    assert git(fork, "rev-parse", f"refs/heads/{branch}") == proof
+    assert subprocess.run(["git", "-C", str(world["checkout"]), "rev-parse", "--verify", "-q",
+                           "refs/autoform-work/proof/100"], capture_output=True).returncode != 0
