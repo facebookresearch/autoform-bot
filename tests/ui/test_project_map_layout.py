@@ -148,6 +148,24 @@ def test_children_fill_their_parent_without_moving_it() -> None:
     """)
 
 
+def test_a_parts_own_results_take_their_place_in_its_childrens_dependency_order() -> None:
+    """The payload files no edge between a part's own results and its children (#884), so the order reads them from the
+    part's boundary edges and the chains of parts around their other ends."""
+    _run(r"""
+    const parent = {x: 0, y: 0, w: 900, h: 600, unit: 1, band: 52, depth: 1};
+    const children = ['p/c0', 'p/c1', 'p/c2', 'p/c3'].map(id => summary(id, 5));
+    const part = extra => Object.assign({part: summary('p', 25), children, edges: [], results: [{id: 'p/a'}, {id: 'p/b'}]}, extra);
+    const order = data => readingOrder(L.packPart(data, parent, DESKTOP));
+    // Linked with no child, the own results come first, as they always did.
+    assert.deepEqual(order(part({})), ['p#results', 'p/c0', 'p/c1', 'p/c2', 'p/c3']);
+    // Using a result deep in c3 and used by one in c0, they come after c3 and before c0; a link to a result outside the
+    // part weighs nothing here.
+    const outside = [['p/c0/x', 'x', ['p', 'p/c0']], ['p/c3/d/y', 'y', ['p', 'p/c3', 'p/c3/d']], ['q/z', 'z', ['q']]];
+    const edges = [['p/a', 'p/c3/d/y', 0, 1], ['p/c0/x', 'p/b', 1, 0], ['p/a', 'q/z', 9, 0]];
+    assert.deepEqual(order(part({boundary_edges: edges, outside})), ['p/c1', 'p/c2', 'p/c3', 'p#results', 'p/c0']);
+    """)
+
+
 def test_a_flat_part_with_one_dominant_child_keeps_every_box_in_shape() -> None:
     _run(r"""
     const parent = {x: 0, y: 0, w: 700, h: 190, unit: 0.75, band: 52, depth: 2};
@@ -284,7 +302,8 @@ def test_implied_links_are_routed_when_first_read() -> None:
     const edges = [['c', 'b', 1, 0], ['b', 'a', 1, 0], ['c', 'a', 1, 0]];
     const view = L.layoutCommunity(results, edges, [], {x: 0, y: 0, w: 520, h: 600, unit: 1});
     // The view holds what a draw reads, and none of the layout's scratch state.
-    assert.deepEqual(Object.keys(view).sort(), ['cards', 'fold', 'implied', 'routes', 'stubs']);
+    assert.deepEqual(Object.keys(view).sort(), ['cards', 'fold', 'implied', 'impliedLinks', 'routes', 'stubs']);
+    assert.deepEqual(view.impliedLinks, [['c', 'a', 1, 0]]);
     // A draw reads them only around a selected result, so laying out a part routes none of them:
     // a card dropped before the first read takes its implied link with it.
     const early = L.layoutCommunity(results, edges, [], {x: 0, y: 0, w: 520, h: 600, unit: 1});
@@ -294,6 +313,39 @@ def test_implied_links_are_routed_when_first_read() -> None:
     assert.strictEqual(view.implied, implied, 'routed once');
     assert.deepEqual(implied.map(r => [r.from, r.to].sort().join()), ['a,c']);
     checkRoutes(implied, view.cards);
+    """)
+
+
+def test_only_statement_links_imply_a_statement_link() -> None:
+    # #884: a link used only in a proof says nothing about what a statement needs, so it never hides a statement link.
+    _run(r"""
+    const box = {x: 0, y: 0, w: 1300, h: 800, unit: 1};
+    const lay = (ids, edges) => L.layoutCommunity(ids.map(id => ({id, title: id})), edges, [], box);
+    const drawn = view => view.routes.map(r => r.to + ' uses ' + r.from).sort();
+    const left = view => view.impliedLinks.map(e => e[0] + ' uses ' + e[1]).sort();
+    // c uses b only in its proof and b uses a, so c's statement still needs a link to a.
+    let view = lay(['c', 'b', 'a'], [['c', 'b', 0, 1], ['b', 'a', 1, 0], ['c', 'a', 1, 0]]);
+    assert.deepEqual(drawn(view), ['b uses a', 'c uses a', 'c uses b']);
+    assert.deepEqual(left(view), []);
+    // A link used only in proofs is implied by any chain.
+    view = lay(['c', 'b', 'a'], [['c', 'b', 1, 0], ['b', 'a', 1, 0], ['c', 'a', 0, 1]]);
+    assert.deepEqual(drawn(view), ['b uses a', 'c uses b']);
+    assert.deepEqual(left(view), ['c uses a']);
+    // ATLAS's Horn satisfiability folder: Horn formula's three statement links all show, as in its local graph. Only
+    // proof links are left out.
+    const horn = ['is-horn', 'body-in', 'derive', 'close', 'least-model', 'least-model-le', 'satisfies-least-model-iff',
+      'horn-sat', 'horn-sat-eq-true-iff'];
+    const S = 'satisfies-least-model-iff', T = 'horn-sat-eq-true-iff', LE = 'least-model-le';
+    view = lay(horn, [['derive', 'body-in', 1, 0], [LE, 'body-in', 0, 1], [S, 'body-in', 0, 1], ['least-model', 'close', 1, 0],
+      [LE, 'close', 0, 1], [S, 'close', 0, 1], ['close', 'derive', 1, 0], [LE, 'derive', 0, 1], [S, 'derive', 0, 1],
+      [T, 'horn-sat', 1, 0], [T, 'is-horn', 1, 0], [LE, 'is-horn', 1, 0], [S, 'is-horn', 1, 0], ['horn-sat', 'least-model', 1, 0],
+      [T, 'least-model', 0, 1], [LE, 'least-model', 1, 0], [S, 'least-model', 1, 0], [S, LE, 0, 1], [T, S, 0, 1]]);
+    assert.deepEqual(drawn(view).filter(link => link.endsWith(' uses is-horn')), [T + ' uses is-horn', LE + ' uses is-horn', S + ' uses is-horn']);
+    assert.equal(view.routes.length, 12);
+    assert.deepEqual(left(view), [LE + ' uses body-in', LE + ' uses close', LE + ' uses derive', S + ' uses body-in', S + ' uses close',
+      S + ' uses derive', T + ' uses least-model'].sort());
+    assert(view.impliedLinks.every(edge => !edge[2]), 'only proof links are left out');
+    checkRoutes(view.routes, view.cards);
     """)
 
 
@@ -388,4 +440,18 @@ def test_labels_appear_only_where_they_fit() -> None:
     assert(full(L.placeLabels(many, focus, DESKTOP)) > full(L.placeLabels(many, fit, DESKTOP)));
     // A part whose children are readable at its fit opens fitted.
     assert.deepEqual(L.focusCamera(packed.boxes.r0, kids, DESKTOP), L.fitCamera(L.contentOf(packed.boxes.r0), DESKTOP));
+    // Given the cards of the part's own results, it comes no closer than keeps one of them whole on the stage. A card
+    // whole at the closer camera leaves it as it was; otherwise it comes as close as the nearest card allows, or opens
+    // fitted.
+    const content = L.contentOf(packed.boxes.r1), pad = (content.x - focus.x) * focus.z;
+    const whole = (card, camera) => card.x >= camera.x - EPS && card.y >= camera.y - EPS &&
+      (card.x + card.w - camera.x) * camera.z <= DESKTOP.w + EPS && (card.y + card.h - camera.y) * camera.z <= DESKTOP.h + EPS;
+    const card = (right, y) => ({x: right - 20, y, w: 20, h: 10});
+    const topLeft = card(content.x + 20, content.y), bottomRight = card(content.x + content.w, content.y + content.h - 10);
+    const between = (fit.z + focus.z) / 2, midway = card(content.x + (DESKTOP.w - pad) / between, content.y);
+    assert(focus.z > fit.z + EPS && whole(topLeft, focus) && !whole(bottomRight, focus) && !whole(midway, focus));
+    assert.deepEqual(L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight, topLeft]), focus);
+    const capped = L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight, midway]);
+    assert(Math.abs(capped.z - between) < EPS && whole(midway, capped), JSON.stringify(capped));
+    assert.deepEqual(L.focusCamera(packed.boxes.r1, many, DESKTOP, [bottomRight]), fit);
     """)

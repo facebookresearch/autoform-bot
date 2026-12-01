@@ -42,7 +42,7 @@ and never as one case of a recursive proof, since Lean-generated auxiliaries
 count as helpers. `lake build --wfail` and `warningAsError` cannot be combined
 with open statements; the generated workflow runs plain `lake build`.
 
-The generated `autoform-verify.yml` reads the policy with `python3
+The generated `autoform-verify.yml` reads the policy with `python3 -I
 .github/autoform_audit.py --policy blueprint`, which prints `allowed` or
 `forbidden` (`forbidden` when `roadmap/README.md` or the key is absent) and
 exits 1 with `error: ...` on malformed frontmatter. Under either policy it
@@ -94,8 +94,8 @@ import of the modules outside the root package, logging `kernel replay of the
 root package skipped: it runs once every other check passes` until then. The
 workflow's scan for the kernel-check bypass option is only lexical. The probe
 runs no project code: the workflow runs it with plain `lean`, not `lake env
-lean`, with the project's search path in `AUTOFORM_AUDIT_LEAN_PATH` and
-`LEAN_ABORT_ON_PANIC=1`.
+lean`, with the root package's unpacked build ahead of the dependencies' search
+path in `AUTOFORM_AUDIT_LEAN_PATH`, and `LEAN_ABORT_ON_PANIC=1`.
 
 The audits' errors, each naming what to change:
 
@@ -128,14 +128,14 @@ The audits' errors, each naming what to change:
 - `AUTOFORM_AUDIT_LEAN_PATH is not set; ...` or `LEAN_PATH is set, ...`: run
   the probe as the local reproduction below does.
 
-The audit does not cover build-time IO: `lake build` runs root and dependency
-code and the Lake configuration on the same runner first, and that code can
-rewrite the audit script, the toolchain, the workflow's inputs, or the
-blueprint. Nor does it defend against a malicious dependency, edits to the
-workflow, or crafted `.olean` bytes; closing those needs a separate audit job
-that runs no project code, which the generated workflow does not have. The
-audit trusts whatever toolchain `lean-toolchain` names: elan, installed with
-`--default-toolchain none`, installs any, a fork on GitHub included.
+The `audit` job audits on a fresh runner. Before Lake runs, it refuses tracked
+symbolic links and deletes tracked files under `.lake` and the manifest's
+packages directory, then its Lean files but the top-level `lakefile.lean` and a
+required path dependency's. Of `compile`'s archive it takes only the root
+`.olean` files, whose structure Lean does not check; statement reviews stay in
+`compile`. It trusts the dependencies, Mathlib's cache, the workflow, Lake's
+configuration and manifest (a `lakefile.lean` and in-repository dependencies run
+there), GitHub, and the release `lean-toolchain` names, a fork's included.
 
 `autoform init` writes `.github/CODEOWNERS.autoform.example`; its comments say
 how to activate owner rules for the policy and `.github/`. Owner rules put

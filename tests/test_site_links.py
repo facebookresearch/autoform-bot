@@ -12,17 +12,20 @@ import random
 import re
 from collections import Counter
 
+import html5lib
 import pytest
 from markdown.blockparser import BlockParser
 from markdown.util import AMP_SUBSTITUTE
 
 from autoform_cli.markdown import (
+    _RAW_TEXT_ELEMENT,
     PAGE_HEADER,
     SiteLink,
     SiteReadingError,
     _site_tree,
     markdown_links,
     published_page,
+    render_html,
     site_links,
 )
 from tests.test_markdown import LINK_CORPUS, LINK_DESTINATIONS
@@ -38,9 +41,14 @@ def _read(text: str) -> list[tuple[str, str | None, int | None, str | None]]:
 
 
 def _site_anchors(text: str) -> Counter[tuple[str, str | None]]:
-    """The address and title of each link the site's converter reads on *text*'s page, read without marks."""
+    """The address and title of each link the site's converter reads on *text*'s page, read without marks; on a page
+    with a raw-text element, such as ``<textarea>``, each a browser builds from the page."""
 
-    root = _site_tree(published_page(text).removeprefix(PAGE_HEADER))
+    page = published_page(text).removeprefix(PAGE_HEADER)
+    if _RAW_TEXT_ELEMENT.search(page):
+        built = html5lib.parse(render_html(page), treebuilder="etree", namespaceHTMLElements=False)
+        return Counter((a.get("href"), a.get("title")) for a in built.iter("a") if a.get("href") is not None)
+    root = _site_tree(page)
     return Counter(
         (html.unescape(anchor.get("href").replace(AMP_SUBSTITUTE, "&")), anchor.get("title"))
         for anchor in root.iter("a")
@@ -52,20 +60,50 @@ def test_an_inline_link_is_placed_on_its_destination_with_its_title_and_section(
     text = '# Title\n\n## Depends on\n\nSee [a](a.md) and [b](sub/b.md "Bee").\n'
 
     assert site_links(text) == [
-        SiteLink("a.md", None, "inline", "Depends on", 5, (32, 36)),
-        SiteLink("sub/b.md", "Bee", "inline", "Depends on", 5, (46, 54)),
+        SiteLink("a.md", None, "inline", "Depends on", 5, 4, (32, 36)),
+        SiteLink("sub/b.md", "Bee", "inline", "Depends on", 5, 18, (46, 54)),
     ]
 
 
-def test_a_reference_link_is_placed_on_its_definition_s_destination() -> None:
+def test_a_reference_link_stands_where_its_text_starts_and_spans_its_definition_s_destination() -> None:
     text = "## Uses\n\n[full][r], [r][] and [R].\n\n[r]: target.md\n"
 
     links = site_links(text)
 
     assert [(link.href, link.kind, link.section, link.line) for link in links] == [
-        ("target.md", "reference", "Uses", 5)
+        ("target.md", "reference", "Uses", 3)
     ] * 3
     assert {text[slice(*link.span)] for link in links} == {"target.md"}
+
+
+def test_a_link_stands_on_the_line_its_text_starts_on() -> None:
+    # As the loader numbers a link. A link whose text is [] takes its destination's line, and so does an autolink.
+    text = "See [the base\ntheorem][base], [Base\n  theorem](base.md),\n[][base] and [base][], <https://x.org/a>.\n\n[base]: base.md\n"
+
+    assert [(link.kind, link.line) for link in site_links(text)] == [
+        ("reference", 1),
+        ("inline", 2),
+        ("reference", 6),
+        ("reference", 4),
+        ("autolink", 4),
+    ]
+
+
+@pytest.mark.parametrize(
+    "written", ["> See [x]\n> [](base.md)", "See [x]<!-- c -->[](base.md)"], ids=["quote-marker", "comment"]
+)
+def test_an_empty_text_after_a_label_past_a_quote_marker_or_a_comment_opens_no_link(written: str) -> None:
+    # The site reads [x][] as a collapsed reference past the marker or the comment it drops, and (base.md) as text.
+    assert [link.href for link in site_links(f"# T\n\n{written}\n\n[x]: lemma.md\n")] == ["lemma.md"]
+
+
+def test_marks_after_a_bracket_leave_the_table_of_contents_and_labels_as_written() -> None:
+    text = "# T\n\n[TOC]\n\n## See [base]\n\n[ Base ]: base.md\n"
+
+    assert [(link.href, link.kind, link.section, link.line) for link in site_links(text)] == [
+        ("#see-base", None, None, None),
+        ("base.md", "reference", "See base", 5),
+    ]
 
 
 def test_autolinks_are_links_placed_at_their_end() -> None:
@@ -92,7 +130,7 @@ def test_a_linked_image_is_one_link_to_its_outer_destination() -> None:
         # The address is not the text the page holds, so it has no span; the line still comes from its mark.
         pytest.param("[a](a\\_b.md)\n", [("a_b.md", "inline", 1, None)], id="escape"),
         pytest.param(
-            "[a][r]\n\n[r]:\n  next-line.md\n", [("next-line.md", "reference", 4, "next-line.md")], id="next-line"
+            "[a][r]\n\n[r]:\n  next-line.md\n", [("next-line.md", "reference", 1, "next-line.md")], id="next-line"
         ),
     ],
 )
@@ -103,7 +141,7 @@ def test_destination_forms(text: str, expected: list[tuple[str, str | None, int 
 def test_lines_are_the_page_s_own_past_frontmatter_comments_and_crlf() -> None:
     text = "---\ntitle: x\n---\n<!-- a comment\n[hidden](no.md)\nover lines -->\n# T\r\n\r\n[a](a.md)\r\n[b][r]\r\n\r\n[r]:\r\n  r.md\r\n"
 
-    assert _read(text) == [("a.md", "inline", 9, "a.md"), ("r.md", "reference", 13, "r.md")]
+    assert _read(text) == [("a.md", "inline", 9, "a.md"), ("r.md", "reference", 10, "r.md")]
 
 
 @pytest.mark.parametrize(("source", "expected"), LINK_CORPUS)
@@ -123,15 +161,15 @@ def test_site_links_reads_the_site_s_targets_in_the_link_corpus(source: str, exp
 )
 def test_a_fence_opened_in_a_quote_or_list_item_shows_code(text: str) -> None:
     assert [link.href for link in site_links(text)] == ["after.md"]
-    assert "in-fence.md" in [target for _, target, _ in markdown_links(text)]
+    assert "in-fence.md" in [target for _, _, target, _ in markdown_links(text)]
 
 
 @pytest.mark.parametrize(
     ("text", "line"),
     [
-        pytest.param("> [x][r]\n>\n> [r]:\n> next-q.md\n", 4, id="quote-next-line"),
-        pytest.param("- [x][r]\n- [r]: next-q.md\n", 2, id="list-item"),
-        pytest.param("- see [x][r]\n\n- [r]:\n  next-q.md\n", 4, id="list-item-next-line"),
+        pytest.param("> [x][r]\n>\n> [r]:\n> next-q.md\n", 1, id="quote-next-line"),
+        pytest.param("- [x][r]\n- [r]: next-q.md\n", 1, id="list-item"),
+        pytest.param("- see [x][r]\n\n- [r]:\n  next-q.md\n", 1, id="list-item-next-line"),
     ],
 )
 def test_a_definition_in_a_quote_or_list_item_is_read(text: str, line: int) -> None:

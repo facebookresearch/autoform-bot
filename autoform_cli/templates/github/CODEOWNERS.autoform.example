@@ -8,7 +8,8 @@
 # The roadmap rule protects open_statements, which decides whether a theorem
 # may merge with a sorry proof. The .github rule protects Autoform's workflows
 # and audit script. Consider rules for lakefile.toml or lakefile.lean,
-# lean-toolchain, and lake-manifest.json too; they decide what CI compiles.
+# lean-toolchain, lake-manifest.json and the directory of any dependency inside
+# the repository too; they decide what CI compiles and runs.
 #
 # GitHub reads CODEOWNERS from a pull request's base branch. New rules cannot
 # protect their own activation unless equivalent coverage already exists

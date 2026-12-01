@@ -733,7 +733,7 @@ def test_blank_lines_inside_a_comment_or_a_fence_belong_to_it(text: str, hidden:
 def test_markdown_links_report_visible_links_with_line_numbers(
     text: str, expected: list[tuple[int, str, bool]]
 ) -> None:
-    assert markdown_links(text) == expected
+    assert [(line, target, wrapped) for line, _, target, wrapped in markdown_links(text)] == expected
 
 
 #: A display formula from an ATLAS page, whose brackets look like links but are TeX.
@@ -851,7 +851,7 @@ def test_links_are_the_ones_the_configured_renderer_publishes(source: str, expec
     published = re.findall(r'<a href="([^"]*)"', render_html(source))
 
     assert [html.unescape(href) for href in published] == expected
-    assert [target for _, target, _ in markdown_links(source)] == expected
+    assert [target for _, _, target, _ in markdown_links(source)] == expected
 
 
 @pytest.mark.parametrize(
@@ -874,7 +874,7 @@ def test_a_definition_whose_target_is_on_the_next_line_is_read(source: str, expe
 
     assert published == list(expected.values())
     assert link_definitions(content_lines(source)) == expected
-    assert [(target, wrapped) for _, target, wrapped in markdown_links(source)] == [
+    assert [(target, wrapped) for _, _, target, wrapped in markdown_links(source)] == [
         (target, True) for target in expected.values()
     ]
 
@@ -1289,7 +1289,7 @@ def test_a_title_after_a_space_closed_by_a_later_link_is_not_warned_about() -> N
 
     assert re.findall(r'<a href="([^"]*)"', render_html(source)) == ["b.md"]
     assert quoted_destinations(source) == []
-    assert [target for _, target, _ in markdown_links(source)] == ["b.md", "d.md"]
+    assert [target for _, _, target, _ in markdown_links(source)] == ["b.md", "d.md"]
 
 
 def test_the_site_reading_is_the_tree_its_inline_pass_reads() -> None:
@@ -1381,7 +1381,7 @@ def test_retarget_links_retargets_every_link_the_site_publishes(source: str, exp
     published = render_html(moved.text)
 
     assert moved.stale == ()
-    assert [target for _, target, _ in markdown_links(moved.text)] == [f"moved/{target}" for target in expected]
+    assert [target for _, _, target, _ in markdown_links(moved.text)] == [f"moved/{target}" for target in expected]
     assert [html.unescape(href) for href in re.findall(r'<a href="([^"]*)"', published)] == [
         f"moved/{target}" for target in expected
     ]
@@ -1514,7 +1514,7 @@ def test_retarget_links_retargets_a_link_in_wrapped_code_and_names_it() -> None:
 
     moved = retarget_links(source, lambda destination: "new.md" if destination == "old.md" else None)
 
-    assert markdown_links(source) == [(4, "old.md", False)]
+    assert markdown_links(source) == [(4, 0, "old.md", False)]
     assert moved.text == source.replace("(old.md)", "(new.md)")
     assert (moved.stale, moved.uncounted, moved.unshown) == ((), (), ((4, "old.md"),))
 

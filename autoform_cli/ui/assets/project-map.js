@@ -253,6 +253,7 @@
   }
   // A part's children and its own results, once both its box and its file are known.
   function packChildren(record) {
+    if (record && record.data) linksFromOwn(record);
     if (!record || !record.box || !record.data) return;
     var boxes = L.packPart(record.data, record.box, stageSize);
     record.kids.forEach(function (id) { part(id).box = boxes[id] || null; });
@@ -263,7 +264,114 @@
     record.view = record.ownBox && results.length ?
       L.layoutCommunity(results, record.data.result_edges || [], record.data.boundary_edges || [], record.ownBox) : null;
     record.results.forEach(function (id) { var entry = model.results.get(id); if (entry) entry.box = record.view ? record.view.cards[id] || null : null; });
+    ownPart(record);
     record.kids.forEach(function (id) { if (part(id).data) packChildren(part(id)); });
+  }
+  // As many neighbours as the server lists in each direction of a part's links (project_map.TOP_LINKS), and as many
+  // results as it lists as a part's most used (project_map.TOP_EXPORTS).
+  var LINKS_LISTED = 8, EXPORTS_LISTED = 8;
+  // A part's own results beside its children are a part of their own on the map, "<part>#results", which a click picks
+  // and opens as it does a part. The server files no link for them (a result straight in a part and one in a child of
+  // it have that part as their common ancestor), so their links come from the part's boundary edges and the chain of
+  // parts around each edge's other end. They sit one level below the part, beside its children, and name what the
+  // server's links name for a part there: the other end's part at that depth, or its deepest part where that is
+  // shallower, which, for a result straight in a part around this one, is that part's own results. So the rows depend
+  // only on the part's file. They get their titles when the pane shows them (showPart, titleOwn), so loading a part
+  // never reads search. The parts inside it that its results link with list it in turn (linksFromOwn). Its most-used
+  // results count the edges into each from outside them, as the server counts a part's. The record stays out of the
+  // part's kids, which the layout packs and the map draws as parts.
+  function ownPart(record) {
+    var id = record.id + "#results", own = part(id), data = record.data, results = data.results || [];
+    if (!record.ownBox || !record.kids.length || !results.length) { if (own) own.box = null; return; }
+    if (!own) {
+      var mine = new Set(results.map(function (row) { return row.id; })), around = chainOf(record.id), depth = around.length;
+      var chains = new Map((data.outside || []).map(function (row) { return [row[0], row[2]]; }));
+      var named = {uses: new Map(), used_by: new Map()}, back = new Map(), parents = new Map(), titles = new Map();
+      data.links.uses.concat(data.links.used_by).forEach(function (row) { titles.set(row[0], row[1]); });
+      (data.boundary_edges || []).forEach(function (edge) {
+        var userMine = mine.has(edge[0]), other = userMine ? edge[1] : edge[0], chain = chains.get(other);
+        if (!chain || userMine === mine.has(edge[1])) return;
+        var level = Math.min(depth, chain.length - 1), at = chain[level];
+        if (around.indexOf(at) >= 0) at += "#results";
+        else parents.set(at, level ? chain[level - 1] : null);
+        var table = named[userMine ? "uses" : "used_by"];
+        (table.get(at) || table.set(at, new Set()).get(at)).add(other);
+        if (chain[depth - 1] === record.id) chain.slice(depth).forEach(function (holder) {
+          var counts = back.get(holder) || back.set(holder, {uses: new Set(), usedBy: new Set()}).get(holder);
+          counts[userMine ? "usedBy" : "uses"].add(userMine ? edge[0] : edge[1]);
+        });
+      });
+      // Most results first, then the part's own reading order for its children, then ids: the map does not know where
+      // a part outside reads.
+      var rank = function (at) { var k = record.kids.indexOf(at); return k < 0 ? Infinity : k; };
+      var rows = function (table) {
+        return Array.from(table.keys()).map(function (at) { return [at, null, null, table.get(at).size]; })
+          .sort(function (a, b) { return b[3] - a[3] || rank(a[0]) - rank(b[0]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); });
+      };
+      var uses = rows(named.uses), usedBy = rows(named.used_by), status = {}, exported = new Map();
+      results.forEach(function (row) { status[String(row.status)] = (status[String(row.status)] || 0) + 1; });
+      (data.boundary_edges || []).forEach(function (edge) {
+        if (mine.has(edge[1]) && !mine.has(edge[0])) exported.set(edge[1], (exported.get(edge[1]) || 0) + 1);
+      });
+      // Most used first, then in the part's reading order.
+      var api = results.filter(function (row) { return exported.has(row.id); })
+        .map(function (row) { return [row.id, row.title, exported.get(row.id)]; })
+        .sort(function (a, b) { return b[2] - a[2]; });
+      own = {id: id, parent: record.id, loading: null, box: null, ownBox: null, view: null, kids: [], results: [], back: back,
+        parents: parents, titles: titles,
+        summary: {id: id, title: record.summary.title + " itself", results: results.length, status: status, parts: 0,
+          api: api.slice(0, EXPORTS_LISTED), api_total: api.length, imports_total: 0, file: record.summary.file},
+        data: {links: {uses: uses.slice(0, LINKS_LISTED), uses_total: uses.length,
+          used_by: usedBy.slice(0, LINKS_LISTED), used_by_total: usedBy.length}}};
+      model.parts.set(id, own);
+      back.forEach(function (counts, holder) { if (part(holder) && part(holder).data) linksFromOwn(part(holder)); });
+    }
+    own.box = record.ownBox;
+  }
+  // An own part's rows get the titles of the parts they name, and of those parts' parents, from the parts the map has
+  // loaded, the part's own links or search; while search loads, a row the map knows no title for shows its id.
+  function titleOwn(own) {
+    var missing = false;
+    function titleOf(at) {
+      var folder = /#results$/.test(at) && part(at.slice(0, -"#results".length));
+      if (folder) return folder.summary.title + " itself";
+      var row = model.search && model.search.partById.get(at);
+      return part(at) ? part(at).summary.title : own.titles.has(at) ? own.titles.get(at) : row ? row[1] : null;
+    }
+    own.data.links.uses.concat(own.data.links.used_by).forEach(function (row) {
+      var title = titleOf(row[0]), parent = own.parents.get(row[0]);
+      row[1] = title === null ? row[0] : title;
+      row[2] = parent ? titleOf(parent) : null;
+      missing = missing || title === null || Boolean(parent) && row[2] === null;
+    });
+    if (missing && !model.search) {
+      loadSearch().then(function () { titleOwn(own); if (shownPart === own.id) shownPart = null; schedule(); }, function () { /* ids stay */ });
+    }
+  }
+  // A part inside another lists the other's own results among its links, once, where its results link with them. Their
+  // title names the part they are in, so the row needs no parent's title.
+  function linksFromOwn(record) {
+    var links = record.data.links;
+    if (!links || record.id === ROOT) return;
+    chainOf(record.parent).forEach(function (around) {
+      var own = part(around + "#results"), counts = own && own.back && own.back.get(record.id);
+      if (!counts || (record.fromOwn || (record.fromOwn = new Set())).has(own.id)) return;
+      record.fromOwn.add(own.id);
+      [["uses", counts.uses], ["used_by", counts.usedBy]].forEach(function (pair) {
+        if (pair[1].size) addLink(links, pair[0], [own.id, own.summary.title, null, pair[1].size]);
+      });
+    });
+  }
+  // A row joins a part's links by its count. Where the list is full, as the server cuts it, it joins only with more
+  // links than the last listed, which then goes.
+  function addLink(links, key, row) {
+    var rows = links[key], total = links[key + "_total"] || rows.length, at = 0;
+    var cut = total > rows.length || rows.length >= LINKS_LISTED;
+    while (at < rows.length && rows[at][3] >= row[3]) at++;
+    links[key + "_total"] = total + 1;
+    if (cut && at >= rows.length) return;
+    rows.splice(at, 0, row);
+    if (cut) rows.pop();
   }
 
   // ---------------------------------------------------------------- page shell
@@ -395,11 +503,13 @@
     flight.frame = requestAnimationFrame(step);
   }
   // Opening a part fits its content, not its whole box, or comes closer when most of its children would be too small
-  // to label (the layout module decides); the layout module's camera holds the stage's top-left corner.
+  // to label (the layout module decides); the layout module's camera holds the stage's top-left corner, and keeps a
+  // card of the part's own results whole on the stage.
   function contentCamera(record) {
-    var children = {};
+    var children = {}, cards = [];
     record.kids.forEach(function (id) { var child = part(id); if (child && child.box) children[id] = child.box; });
-    var corner = L.focusCamera(record.box, children, size);
+    if (record.view) record.results.forEach(function (id) { if (record.view.cards[id]) cards.push(record.view.cards[id]); });
+    var corner = L.focusCamera(record.box, children, size, cards);
     return {x: corner.x + size.w / 2 / corner.z, y: corner.y + size.h / 2 / corner.z, k: corner.z};
   }
   function flyToContent(record, done) { flyTo(contentCamera(record), done); framed = record.id; }
@@ -530,22 +640,25 @@
     if (state.local) { drawLocal(); sweep(); return; }
     deepestAtCenter = part(ROOT);
     var onPath = state.selected && model.results.get(state.selected) ? new Set(chainOf(model.results.get(state.selected).home)) : null;
-    var labelBoxes = {}, closed = {}, communities = [], drawn = new Set();
+    var labelBoxes = {}, closed = {}, communities = [], drawn = new Set(), tiles = [];
     (function visit(record) {
       if (!record.box) return;
       var b = screenBox(record.box);
-      if (record.id !== ROOT && !onScreen(b)) return;
+      // A part off the stage is not drawn, but its box still keeps arrows between neighbours out (bow).
+      if (record.id !== ROOT && !onScreen(b)) { tiles.push(b); return; }
       if (record.id !== ROOT && !holdLoads && !record.data && b.w >= OPEN_W && b.h >= OPEN_H && !(record.retryAt > performance.now())) load(record.id).catch(report);
       var open = isOpen(record, b);
       if (record.id !== ROOT) {
         if (open && covers(b)) deepestAtCenter = record;
         drawPart(record, b, open, onPath);
-        drawn.add(record.id);
+        drawn.add(record.id); tiles.push(b);
         if (b.w >= LABEL_MIN_W) labelBoxes[record.id] = record.box;
         if (!open) closed[record.id] = true;
       }
       if (!open) return;
       record.kids.forEach(function (id) { visit(part(id)); });
+      var ownTile = drawOwnBox(record);
+      if (ownTile) tiles.push(ownTile);
       if (record.view) communities.push(record);
       // Beside other children, a part's own results have a band of their own to name them.
       if (record.ownBox && record.ownBox.band && record.kids.length && screenBox(record.ownBox).w >= LABEL_MIN_W) labelBoxes[record.id + "#results"] = record.ownBox;
@@ -554,7 +667,7 @@
     var pinnedPart = pinned(), slots = L.placeLabels(labelBoxes, cornerCamera(),
       pinnedPart ? {w: size.w, h: size.h, top: L.constants.TITLE_ROOM, pinned: pinnedPart.id} : size, closed);
     communities.forEach(function (record) { if (drawCommunity(record)) drawn.add(record.id + "#results"); });
-    drawLinks();
+    drawLinks(tiles);
     drawLabels(slots);
     drawPin(pinnedPart);
     explainEmpty(drawn);
@@ -595,7 +708,7 @@
         (record.summary.api_total ? ", " + num(record.summary.api_total) + " used elsewhere" : "")});
     var shape = holder.firstChild || holder.appendChild(svg("rect"));
     placeRect(shape, b);
-    shape.setAttribute("rx", clamp(Math.min(b.w, b.h) * 0.05, 1.5, 10));
+    shape.setAttribute("rx", corner(b));
     // Its hover text gives its share and the counts, as the reading pane does, which the book's map does not show.
     if (!holder.querySelector("title")) {
       holder.appendChild(svg("title")).textContent = plain(record.summary.title) + (fully ? " · " + fully.text + " (" + fully.of + ")" : "");
@@ -608,6 +721,29 @@
       var mini = keep(miniLayer, "mini:" + id, "rect", {class: "pm-mini pm-mini-" + tileKind(kid.summary.status), rx: 2});
       placeRect(mini, screenBox(kid.box));
     });
+  }
+  // An open part's own results beside its children, as a part of their own (ownPart): a box under their cards, which a
+  // click beside the cards picks. Transparent, it is outlined only while hovered, focused, picked, the view's part, or
+  // a neighbour of the part shown (project-map.css). Returns its box on the screen, drawn or off the stage, which keeps
+  // arrows between neighbours out as a part's tile does (bow).
+  function drawOwnBox(record) {
+    var own = part(record.id + "#results");
+    if (!own || !own.box) return null;
+    var b = screenBox(own.box);
+    if (!onScreen(b)) return b;
+    // As wide as the stage, its outline would read as a rule across it, as on a part (drawPart).
+    var wide = b.x <= 0 && b.x + b.w >= size.w;
+    var holder = keep(partLayer, "part:" + own.id, "g", {
+      class: "pm-part pm-own" + (state.focusPart === own.id ? " pm-focus" : "") +
+        (!state.selected && state.links && state.links.has(own.id) ? " pm-" + state.links.get(own.id) : "") +
+        (state.linkHover === own.id ? " pm-link-hover" : "") + (state.picked === own.id ? " pm-picked" : "") +
+        (wide ? " pm-stage-wide" : ""),
+      tabindex: 0, role: "button", "data-part": own.id, "aria-label": plain(own.summary.title) + ", " + num(own.summary.results) + " results"});
+    var shape = holder.firstChild || holder.appendChild(svg("rect"));
+    placeRect(shape, b);
+    shape.setAttribute("rx", corner(b));
+    if (!holder.querySelector("title")) holder.appendChild(svg("title")).textContent = plain(own.summary.title);
+    return b;
   }
   // An orthogonal route as a screen path, its corners rounded to radius.
   function routePath(points, radius) {
@@ -643,42 +779,150 @@
   // The picked part's arrows, the only links the map draws between parts, so the overview stays quiet until a reader
   // asks: straight to each neighbour the map has a box for, in from what it builds on, out to what uses it, thicker for
   // more results. Dots flow along each from what is used to what uses it. A pair linked both ways gets two arrows,
-  // bowed apart.
-  function drawLinks() {
+  // kept apart. A part inside a closed tile shows only as that tile, on the stage or off it, so its arrows end there:
+  // the arrows that end on one tile become one, and one whose ends both fall in one tile is not drawn. Its count is a
+  // floor when the pane lists only some of that side's parts, unless the tile is the one part a row names and that
+  // row counts all of it: a row names a part at the picked part's depth, counting everything inside it, or, when the
+  // other part is shallower, that part's own results. Tiles are the boxes of the parts this frame drew or left off the
+  // stage, which an arrow between neighbours keeps out of (bow).
+  function drawLinks(tiles) {
     var record = !state.selected && state.picked ? part(state.picked) : null, links = record && record.data && record.data.links;
     if (!links || !record.box) return;
-    var here = screenBox(record.box), rows = links.uses.concat(links.used_by);
-    var most = Math.max.apply(null, rows.map(function (row) { return row[3]; }).concat([1]));
+    function shownAs(id) {
+      return part(chainOf(id).filter(function (p) { return !isOpen(part(p), screenBox(part(p).box)); })[0] || id);
+    }
+    var home = shownAs(record.id), here = screenBox(home.box), ends = new Map(), most = 1;
     [["uses", links.uses], ["used-by", links.used_by]].forEach(function (pair) {
       pair[1].forEach(function (row) {
-        var other = part(row[0]);
-        if (!other || !other.box) return;
-        var there = screenBox(other.box), ends = pair[0] === "uses" ? [there, here] : [here, there];
-        var away = there.x > size.w || there.y > size.h || there.x + there.w < 0 || there.y + there.h < 0;
-        var d = bow(ends[0], ends[1]), width = (1.5 + 3 * Math.sqrt(row[3] / most)).toFixed(2);
-        var path = keep(linkLayer, "link:" + pair[0] + ":" + row[0], "path", {
-          d: d, class: "pm-link" + (state.linkHover === row[0] ? " pm-link-hover" : "") + (away ? " pm-link-away" : ""),
-          "stroke-width": width, "marker-end": arrow(true)});
-        keep(linkLayer, "flow:" + pair[0] + ":" + row[0], "path", {d: d, class: "pm-link pm-flowing" + (away ? " pm-link-away" : ""), "stroke-width": width});
-        var title = plain(record.summary.title), name = plain(row[1]), count = num(row[3]) + (row[3] === 1 ? " result" : " results");
-        setText(path.firstChild || path.appendChild(svg("title")),
-          pair[0] === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + " use " + title);
+        var tile = part(row[0]) && part(row[0]).box ? shownAs(row[0]) : null;
+        if (!tile || tile === home) return;
+        var key = pair[0] + ":" + tile.id, end = ends.get(key) || {role: pair[0], tile: tile, count: 0, ids: []};
+        end.count += row[3]; end.ids.push(row[0]); ends.set(key, end); most = Math.max(most, end.count);
       });
     });
+    ends.forEach(function (end, key) {
+      var there = screenBox(end.tile.box), pair = end.role === "uses" ? [there, here] : [here, there];
+      var away = there.x > size.w || there.y > size.h || there.x + there.w < 0 || there.y + there.h < 0;
+      var both = ends.has((end.role === "uses" ? "used-by:" : "uses:") + end.tile.id);
+      var d = bow(pair[0], pair[1], both, tiles), width = (1.5 + 3 * Math.sqrt(end.count / most)).toFixed(2);
+      var path = keep(linkLayer, "link:" + key, "path", {
+        d: d, class: "pm-link" + (end.ids.indexOf(state.linkHover) >= 0 ? " pm-link-hover" : "") + (away ? " pm-link-away" : ""),
+        "stroke-width": width, "marker-end": arrow(true)});
+      keep(linkLayer, "flow:" + key, "path", {d: d, class: "pm-link pm-flowing" + (away ? " pm-link-away" : ""), "stroke-width": width});
+      var title = plain(record.summary.title), name = plain(end.tile.summary.title);
+      var some = end.role === "uses" ? links.uses.length < links.uses_total : links.used_by.length < links.used_by_total;
+      var whole = end.ids.join() === end.tile.id && (chainOf(end.tile.id).length === chainOf(record.id).length || !end.tile.summary.parts);
+      var count = (some && !whole ? "at least " : "") + num(end.count) + (end.count === 1 ? " result" : " results");
+      setText(path.firstChild || path.appendChild(svg("title")),
+        end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + (end.count === 1 ? " uses " : " use ") + title);
+    });
   }
-  // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Boxes
-  // side by side would leave only a stub in the gap between them, so then the arrow runs between their middles.
-  function bow(a, b) {
+  // A gentle curve from one box's edge to the other's, bowed to its left, so a reverse arrow bows the other way. Its
+  // ends lie where the line between the boxes' middles leaves them, moved clear of the corners drawPart rounds. Boxes
+  // less than 60 px apart with a clear gap between two of their sides get an arrow along that gap instead (gapRun).
+  function bow(a, b, both, others) {
     var p = edgeToward(a, [b.x + b.w / 2, b.y + b.h / 2]), q = edgeToward(b, [a.x + a.w / 2, a.y + a.h / 2]);
-    if (Math.hypot(q[0] - p[0], q[1] - p[1]) < 60) {
-      p = edgeToward(inset(a), [b.x + b.w / 2, b.y + b.h / 2]); q = edgeToward(inset(b), [a.x + a.w / 2, a.y + a.h / 2]);
+    var dx = q[0] - p[0], dy = q[1] - p[1], length = Math.hypot(dx, dy) || 1, left = [dy / length, -dx / length];
+    var apart = Math.hypot(Math.max(a.x - b.x - b.w, 0, b.x - a.x - a.w), Math.max(a.y - b.y - b.h, 0, b.y - a.y - a.h));
+    var run = apart < 60 ? gapRun(a, b, left, both, others || []) : null, m;
+    if (run) {
+      p = run[0]; m = run[1]; q = run[2];
+    } else {
+      p = alongEdge(a, p, left); q = alongEdge(b, q, left);
+      var bend = Math.min(90, length * 0.18);
+      m = [(p[0] + q[0]) / 2 + dy / length * bend, (p[1] + q[1]) / 2 - dx / length * bend];
     }
-    var dx = q[0] - p[0], dy = q[1] - p[1], length = Math.hypot(dx, dy) || 1, bend = Math.min(90, length * 0.18);
-    var m = [(p[0] + q[0]) / 2 + dy / length * bend, (p[1] + q[1]) / 2 - dx / length * bend];
     return "M" + cx(p[0]).toFixed(1) + "," + cy(p[1]).toFixed(1) + " Q" + cx(m[0]).toFixed(1) + "," + cy(m[1]).toFixed(1) +
       " " + cx(q[0]).toFixed(1) + "," + cy(q[1]).toFixed(1);
   }
-  function inset(box) { return {x: box.x + box.w * 0.3, y: box.y + box.h * 0.3, w: box.w * 0.4, h: box.h * 0.4}; }
+  // An arrow along the gap between a side of a and the side of b across it, as [tail, bend, head]: its ends lie on
+  // those sides, clear of their rounded corners, up to 4 + 0.6 x (60 - the gap) px apart along it, its head toward
+  // b's middle, or to the arrow's left when the middles line up. It bends halfway across the gap to land square on b.
+  // A lone arrow centres, as far as the sides allow, on where they face each other, or on the gaps' crossing when the
+  // boxes meet only at a corner. A pair linked both ways shares a point there, and each arrow leaves it for its own
+  // side as far as that side has room, so the two never cross; their ends keep 8 px apart where the sides have room.
+  // Where the sides face each other, an end keeps off any stretch of its side that faces, across the gap, a third part
+  // level with the other side, unless that leaves an arrow under 24 px long. With a gap along both axes, as at a
+  // corner, the arrow crosses the wider one it can, the one across x on a tie; null when another part lies in the way
+  // across both. Ties count to within rounding, so the choices hold while the camera moves.
+  function gapRun(a, b, left, both, others) {
+    var best = null, widest = -Infinity;
+    function edge(low, high, r) { return [Math.min(low + r, high - r), Math.max(low + r, high - r)]; }
+    // The offsets from s, times sign, at which a point lies on edge e.
+    function room(e, s, sign) { return sign > 0 ? [e[0] - s, e[1] - s] : [s - e[1], s - e[0]]; }
+    function holds(o, x) { return o.x <= x.x + 0.5 && o.y <= x.y + 0.5 && o.x + o.w >= x.x + x.w - 0.5 && o.y + o.h >= x.y + x.h - 0.5; }
+    for (var k = 0; k < 2; k++) {
+      var j = 1 - k, lo = [a.x, a.y], hi = [a.x + a.w, a.y + a.h], LO = [b.x, b.y], HI = [b.x + b.w, b.y + b.h];
+      var from = hi[k] < LO[k] ? hi[k] : HI[k] < lo[k] ? lo[k] : null, to = hi[k] < LO[k] ? LO[k] : HI[k];
+      var g = from === null ? 0 : Math.abs(to - from);
+      if (from === null || g <= widest + 1e-6) continue;
+      var ea = edge(lo[j], hi[j], corner(a)), eb = edge(LO[j], HI[j], corner(b));
+      var u0 = Math.max(ea[0], eb[0]), u1 = Math.min(ea[1], eb[1]), middle = (LO[j] + HI[j]) - (lo[j] + hi[j]);
+      // Where the sides face each other, the stretches of each that no third part faces across the gap.
+      var clearA = ea.slice(), clearB = eb.slice();
+      if (u0 <= u1) others.forEach(function (o) {
+        if (holds(o, a) || holds(o, b)) return;
+        var o0 = k ? o.y : o.x, o1 = k ? o.y + o.h : o.x + o.w, p0 = j ? o.y : o.x, p1 = j ? o.y + o.h : o.x + o.w;
+        if (p0 < u1 - 1e-6 && p1 > u0 + 1e-6) return;
+        // One level with a's side faces b's, and one level with b's faces a's.
+        [[clearB, from], [clearA, to]].forEach(function (pair) {
+          if (o0 > pair[1] + 0.5 || o1 < pair[1] - 0.5) return;
+          if (p1 <= u0 + 1e-6) pair[0][0] = Math.max(pair[0][0], p1); else pair[0][1] = Math.min(pair[0][1], p0);
+        });
+      });
+      var sign = middle > 1e-6 ? 1 : middle < -1e-6 ? -1 : left[j] < 0 ? -1 : 1, want = 4 + 0.6 * (60 - g);
+      // Ends keep to those stretches, or to the whole sides when that leaves an arrow under 24 px long.
+      for (var pass = 0, found = null; pass < 2 && !(found && found.long); pass++) {
+        var onA = pass ? ea : clearA, onB = pass ? eb : clearB, s = (u0 + u1) / 2, w, v, heads, ends, shortest;
+        if (both) {
+          // The reverse arrow's head lies at -back, on a; each head goes as far as its own side has room.
+          if (u0 <= u1) s = clamp(sign > 0 ? (onA[0] + onB[1]) / 2 : (onB[0] + onA[1]) / 2, u0, u1);
+          var tails = room(onA, s, sign), tailsBack = room(onB, s, -sign), headsBack = room(onA, s, -sign);
+          heads = room(onB, s, sign);
+          w = clamp(0, Math.max(tails[0], tailsBack[0]), Math.min(tails[1], tailsBack[1]));
+          v = Math.min(heads[1], Math.max(heads[0], 8 - w, w + want));
+          var back = Math.min(headsBack[1], Math.max(headsBack[0], 8 - w, w + want));
+          shortest = Math.min(v, back) - w;
+          if (shortest < 1) continue;
+          ends = [w, v, -w, -back];
+        } else {
+          var t = room(onA, s, sign), length = clamp(want, (heads = room(onB, s, sign))[0] - t[1], heads[1] - t[0]);
+          w = clamp(-length / 2, Math.max(t[0], heads[0] - length), Math.min(t[1], heads[1] - length));
+          v = w + length; shortest = length;
+          if (length < 1) continue;
+          ends = [w, v];
+        }
+        ends = ends.map(function (o) { return s + sign * o; });
+        var x0 = [], x1 = [];
+        x0[j] = Math.min.apply(null, ends) + 1e-6; x1[j] = Math.max.apply(null, ends) - 1e-6;
+        x0[k] = Math.min(from, to) + 1e-6; x1[k] = Math.max(from, to) - 1e-6;
+        if (others.some(function (o) {
+          return !holds(o, a) && !holds(o, b) && o.x < x1[0] && o.x + o.w > x0[0] && o.y < x1[1] && o.y + o.h > x0[1];
+        })) continue;
+        var tail = [], head = [], bend = [];
+        tail[j] = s + sign * w; tail[k] = from; head[j] = bend[j] = s + sign * v; head[k] = to;
+        bend[k] = (from + to) / 2;
+        found = {run: [tail, bend, head], long: Math.hypot(g, shortest) >= 24};
+      }
+      if (found) { best = found.run; widest = g; }
+    }
+    return best;
+  }
+
+  // The radius drawPart rounds a box's corners by.
+  function corner(box) { return clamp(Math.min(box.w, box.h) * 0.05, 1.5, 10); }
+  // A point on a box's edge, moved along it clear of the corners drawPart rounds. A point on a corner takes the edge
+  // running more the way `left` does, or the upright edge when `left` runs as much across as down, both to within
+  // rounding, so the choice holds while the camera moves.
+  function alongEdge(box, point, left) {
+    var c = [box.x + box.w / 2, box.y + box.h / 2];
+    var across = Math.abs(point[0] - c[0]) / (box.w / 2), down = Math.abs(point[1] - c[1]) / (box.h / 2);
+    var tie = Math.abs(across - down) <= 1e-9, upright = Math.abs(left[1]) - Math.abs(left[0]) > -1e-9;
+    var i = across - down > 1e-9 || (tie && upright) ? 1 : 0;
+    var lo = (i ? box.y : box.x) + corner(box), hi = (i ? box.y + box.h : box.x + box.w) - corner(box), moved = point.slice();
+    moved[i] = clamp(point[i], Math.min(lo, hi), Math.max(lo, hi));
+    return moved;
+  }
   function edgeToward(box, point) {
     var c = [box.x + box.w / 2, box.y + box.h / 2], dx = point[0] - c[0], dy = point[1] - c[1];
     var s = Math.min(dx ? box.w / 2 / Math.abs(dx) : Infinity, dy ? box.h / 2 / Math.abs(dy) : Infinity, 1);
@@ -692,16 +936,17 @@
     if (!text) return shown > 0;
     var selected = state.selected && model.results.get(state.selected) && model.results.get(state.selected).home === record.id ? state.selected : null;
     function titleOf(id) { var entry = model.results.get(id); return plain(entry ? entry.row.title : id); }
+    // The selected result's implied links are faint, as in its local graph.
     view.routes.concat(selected ? view.implied.filter(function (route) { return route.from === selected || route.to === selected; }) : [])
-      .forEach(function (route) {
+      .forEach(function (route, index) {
         if (!route.points || !routeVisible(route.points)) return;
-        var involved = selected && (route.from === selected || route.to === selected);
+        var involved = selected && (route.from === selected || route.to === selected), implied = index >= view.routes.length;
         var path = keep(cardRouteLayer, "croute:" + route.from + ">" + route.to, "path", {
           d: routePath(route.points, route.radius),
-          class: "pm-route pm-card-route" + (route.kind === "proof" ? " pm-proof" : "") + (involved ? " pm-involved" : "") + (selected && !involved ? " pm-dimmed" : ""),
+          class: "pm-route pm-card-route" + (route.kind === "proof" ? " pm-proof" : "") + (involved ? " pm-involved" : "") + (implied ? " pm-implied" : "") + (selected && !involved ? " pm-dimmed" : ""),
           "stroke-width": involved ? 2 : 1.25, "marker-end": arrow(involved), "marker-start": route.both ? arrow(involved) : "none"});
-        setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf));
-        if (involved && !route.both) keep(cardRouteLayer, "cflow:" + route.from + ">" + route.to, "path", {d: path.getAttribute("d"), class: "pm-route pm-involved pm-flowing"});
+        setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf) + (implied ? LEFT_OUT : ""));
+        if (involved && !route.both && !implied) keep(cardRouteLayer, "cflow:" + route.from + ">" + route.to, "path", {d: path.getAttribute("d"), class: "pm-route pm-involved pm-flowing"});
       });
     return shown > 0;
   }
@@ -733,9 +978,11 @@
     var pad = 10, width = b.w - 2 * pad, cls = (dim ? " pm-dimmed" : "") + (arriving ? " pm-arriving" : ""), most = whole ? Infinity : b.h >= 58 ? 2 : 1;
     var lines = whole ? wholeTitle(row.title, b.w) : wrap(plain(row.title), Math.max(4, Math.floor(width / CARD_EM)), most);
     // The card's fill says it is finished, the common case; the status line names any other status, or where the
-    // project tracks no Lean, the result's kind.
-    var stub = view.stubs[row.id], meta = b.h < 52 ? "" : [group(row.status) === "done" ? "" : standing(row),
-      stub && stub.usedBy ? "used " + num(stub.usedBy) + "× elsewhere" : ""].filter(Boolean).join(" · ");
+    // project tracks no Lean, the result's kind, then its links outside its box, both ways.
+    var stub = view.stubs[row.id], chars = Math.max(4, Math.floor(width / CARD_META_EM));
+    var meta = b.h < 52 ? "" : wholeParts([group(row.status) === "done" ? "" : standing(row),
+      stub && stub.usedBy ? "used " + num(stub.usedBy) + "× elsewhere" : "",
+      stub && stub.uses ? "uses " + num(stub.uses) + " elsewhere" : ""], chars);
     var tex = hasMath(row.title), centred = whole && !tex;
     var top = centred ? b.y + Math.max(0, (b.h - cardTextHeight(lines.length, meta)) / 2) : b.y;
     if (whole && tex) most = Math.max(1, Math.floor((b.h - cardTextHeight(1, meta)) / 17) + 1);
@@ -745,9 +992,19 @@
     });
     if (meta) {
       var metaY = centred ? top + pad + 13 + 17 * (lines.length - 1) + 18 : b.y + b.h - pad;
-      setText(keep(labelLayer, "cm:" + row.id, "text", {x: b.x + pad, y: metaY, class: "pm-card-meta" + cls}), clip(meta, Math.max(4, Math.floor(width / CARD_META_EM))));
+      setText(keep(labelLayer, "cm:" + row.id, "text", {x: b.x + pad, y: metaY, class: "pm-card-meta" + cls}), clip(meta, chars));
     }
     return true;
+  }
+  // A status line's parts, joined up to the first that does not fit in chars, so each shows whole or not at all and
+  // none without those before it; a first part longer than the line is cut where it is drawn.
+  function wholeParts(parts, chars) {
+    var line = "";
+    for (var texts = parts.filter(Boolean), i = 0; i < texts.length; i++) {
+      if (line && line.length + 3 + texts[i].length > chars) break;
+      line = line ? line + " · " + texts[i] : texts[i];
+    }
+    return line;
   }
   // Titles and progress in each box's header band, where the layout module finds room for them. A closed tile's title
   // wraps down the tile, up to the lines the module allows. A title the module puts over a box's content (its band still
@@ -927,9 +1184,13 @@
     for (var at = position; at >= 0; at = rows[at][3]) chain.unshift(rows[at][0]);
     return chain;
   }
-  // Any part, loaded or not, with its chain loaded: search knows every part's chain.
+  // Any part, loaded or not, with its chain loaded: search knows every part's chain. A part's own results are a part
+  // once that part has loaded (ownPart).
   function ensurePart(id) {
     if (part(id)) return ensureChain(chainOf(id));
+    if (/#results$/.test(id)) {
+      return ensurePart(id.slice(0, -"#results".length)).then(function () { if (!part(id)) throw new Error("Unknown part " + id); });
+    }
     return loadSearch().then(function () {
       var row = model.search.partById.get(id);
       if (!row) throw new Error("Unknown part " + id);
@@ -980,6 +1241,13 @@
       x0 = Math.min(x0, box.x); y0 = Math.min(y0, box.y); x1 = Math.max(x1, box.x + box.w); y1 = Math.max(y1, box.y + box.h);
     });
     var wide = {x: x0, y: y0, w: x1 - x0, h: y1 - y0}, k = Math.max(fitK(wide, 0.92), Math.min(fitK(area), PICKED_MIN_W / record.box.w));
+    // Close enough that every part around it opens, so the picked part has a tile of its own for its arrows: a hair past
+    // the zoom where each opens, so that rounding, in the flight too, cannot leave one closed.
+    chainOf(record.parent).forEach(function (id) {
+      var around = part(id);
+      if (!around.kidW) return;
+      k = Math.max(k, (1 + 1e-9) * Math.max(KID_LABEL_W / around.kidW, OPEN_W / around.box.w, OPEN_H / around.box.h));
+    });
     // Aim at the middle of the neighbourhood, moved only as far as keeps the picked part on the stage.
     var at = centerOf(wide), b = record.box, halfW = size.w / 2 / k, halfH = size.h / 2 / k, margin = 40 / k;
     flyTo({x: clamp(at[0], b.x + b.w + margin - halfW, b.x - margin + halfW), y: clamp(at[1], b.y + b.h + margin - halfH, b.y - margin + halfH), k: k});
@@ -1298,11 +1566,26 @@
     var lines = wholeTitle(title, LG.constants.FOCUS_W * k).length + (hasMath(title) ? 1 : 0);
     var focusH = Math.max(cardTextHeight(lines, true) / k, L.sideFor(into, gap), L.sideFor(view.feeds.length, gap));
     var layout = LG.layout(view, focusH), routes = [];
-    view.edges.forEach(function (edge) { routes.push({key: "lr:" + edge[0] + ">" + edge[1], from: String(edge[1]), to: String(edge[0]), rest: edge[0] === view.focus || edge[1] === view.focus}); });
+    layout.leftOut = leftOut(view);
+    view.edges.forEach(function (edge) { routes.push({key: localKey(layout, edge), from: String(edge[1]), to: String(edge[0]), rest: edge[0] === view.focus || edge[1] === view.focus}); });
     view.via.forEach(function (edge) { routes.push({key: "lv:" + edge[0] + ">" + edge[1], from: String(edge[1]), to: String(edge[0])}); });
     layout.routes = new Map(L.routeColumns(routes, layout.boxes).map(function (route) { return [route.key, route]; }));
     return layout;
   }
+  // The focus's links that the map of its part leaves out, since other links there imply them, as "user>used" rows.
+  // The local graph draws them faint under "li:" keys, so the focus's "lr:" links in its part are ones the map draws.
+  function leftOut(view) {
+    var out = new Set(), rows = model.search.rows, entry = model.results.get(rows[view.focus][3]);
+    var record = entry && part(entry.home), implied = record && record.view ? record.view.impliedLinks : [];
+    if (!implied.length) return out;
+    var pairs = new Set(implied.map(function (edge) { return edge[0] + "\n" + edge[1]; }));
+    view.edges.forEach(function (edge) {
+      if ((edge[0] === view.focus || edge[1] === view.focus) && pairs.has(rows[edge[0]][3] + "\n" + rows[edge[1]][3])) out.add(edge[0] + ">" + edge[1]);
+    });
+    return out;
+  }
+  function localKey(layout, edge) { return (layout.leftOut.has(edge[0] + ">" + edge[1]) ? "li:" : "lr:") + edge[0] + ">" + edge[1]; }
+  var LEFT_OUT = "; other links imply it, so the map leaves it out";
   // The level is named only where the panel offers levels.
   function localWords() {
     var v = state.local.view, adds = state.local.levels.adds;
@@ -1396,7 +1679,8 @@
   }
   // Drawn instead of the map while open: the focus, what it builds on to its left in columns by depth, and what it
   // feeds into to its right in a column for each step forward, as cards in the map's status colours. Arrows run from
-  // what is used to what uses it, and a dotted "via n" edge stands for n results between that are not drawn.
+  // what is used to what uses it, and a dotted "via n" edge stands for n results between that are not drawn. A link of
+  // the focus that the map of its part leaves out, since other links imply it, is faint.
   var NO_STUBS = {stubs: {}};
   function drawLocal() {
     var local = state.local, v = local.view, text = LG.constants.CARD_W * camera.k >= CARD_TEXT_W, g = model.graph;
@@ -1407,9 +1691,9 @@
         box: local.layout.boxes[row]}, NO_STUBS, text, row === v.focus);
     });
     v.edges.forEach(function (edge) {
-      var on = edge[0] === v.focus || edge[1] === v.focus;
-      localLink("lr:" + edge[0] + ">" + edge[1], edge, "pm-route pm-card-route" + (edge[2] ? " pm-proof" : "") + (on ? " pm-involved" : " pm-background-route"), on,
-        plain(localTitle(edge[0])) + " uses " + plain(localTitle(edge[1])) + (edge[2] ? " in its proof" : ""));
+      var on = edge[0] === v.focus || edge[1] === v.focus, implied = local.layout.leftOut.has(edge[0] + ">" + edge[1]);
+      localLink(localKey(local.layout, edge), edge, "pm-route pm-card-route" + (edge[2] ? " pm-proof" : "") + (on ? " pm-involved" : " pm-background-route") + (implied ? " pm-implied" : ""), on,
+        plain(localTitle(edge[0])) + " uses " + plain(localTitle(edge[1])) + (edge[2] ? " in its proof" : "") + (implied ? LEFT_OUT : ""));
     });
     v.via.forEach(function (edge) {
       var off = edge[0] !== v.focus && edge[1] !== v.focus;
@@ -1556,9 +1840,10 @@
     }
     // The links the map draws: a picked part's arrows to its neighbours, and the routes between a part's results.
     var key = el("div", "pm-edge-key");
-    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route", 1.25, "a result, to what uses it"], ["pm-route pm-proof", 1.25, "used only in proofs"]].forEach(function (row) {
+    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route", 1.25, "a result, to what uses it"], ["pm-route pm-proof", 1.25, "used only in proofs"],
+      ["pm-route pm-involved pm-implied", 1.25, "implied by other links"]].forEach(function (row) {
       var item = el("span"), sample = svg("svg", {width: 30, height: 10, "aria-hidden": "true"});
-      sample.appendChild(svg("path", {d: "M2,5H24", class: row[0], "stroke-width": row[1], "marker-end": arrow(row[0] === "pm-key-link")}));
+      sample.appendChild(svg("path", {d: "M2,5H24", class: row[0], "stroke-width": row[1], "marker-end": arrow(row[0] === "pm-key-link" || row[0].indexOf("pm-involved") >= 0)}));
       item.append(sample, document.createTextNode(row[2])); key.append(item);
     });
     sideInner.append(key);
@@ -1620,6 +1905,8 @@
     if (!record || state.selected || shownPart === record.id) return;
     shownPart = record.id;
     reader.scrollTop = 0;
+    // Parts its rows name may have loaded since it was built.
+    if (record.titles) titleOwn(record);
     var links = record.id !== ROOT && record.data && record.data.links;
     state.links = links ? new Map() : null;
     if (links) {
@@ -2033,9 +2320,10 @@
     if (state.local) return;
     var partNode = target.closest && target.closest("[data-part]");
     if (partNode) {
-      var id = partNode.getAttribute("data-part"), inside = state.focusPart === id;
+      var id = partNode.getAttribute("data-part"), inside = state.focusPart === id || state.focusPart + "#results" === id;
       if (state.picked === id) flyToPart(id).catch(report); else pick(id).catch(report);
-      // A click in the part the view is already in, between its cards, leaves the reader on its page.
+      // A click in the part the view is already in, between its cards or its own results' cards, leaves the reader on
+      // its page.
       if (!inside) tell(id);
       return;
     }
@@ -2190,7 +2478,7 @@
     var mid = toWorld(size.w / 2, size.h / 2);
     for (;;) {
       var best = null;
-      record.results.map(function (id) { return model.results.get(id); }).concat(record.kids.map(part)).forEach(function (item) {
+      cardsOf(record).map(function (id) { return model.results.get(id); }).concat(record.kids.map(part)).forEach(function (item) {
         if (item && item.box && (!best || distance(item.box, mid) < distance(best.box, mid))) best = item;
       });
       if (!best) return {item: record, owner: record};
@@ -2198,9 +2486,13 @@
       record = best;
     }
   }
+  // A part's own cards; a part's own results (ownPart) are its folder's.
+  function cardsOf(record) {
+    return /#results$/.test(record.id) && part(record.parent) ? part(record.parent).results : record.results;
+  }
   // The box around a part's own cards and parts, or its own box when it has none.
   function contentBox(record) {
-    var boxes = record.results.map(function (id) { var entry = model.results.get(id); return entry && entry.box; })
+    var boxes = cardsOf(record).map(function (id) { var entry = model.results.get(id); return entry && entry.box; })
       .concat(record.kids.map(function (id) { return part(id) && part(id).box; })).filter(Boolean);
     if (!boxes.length) return record.box;
     var x0 = Math.min.apply(null, boxes.map(function (b) { return b.x; })), y0 = Math.min.apply(null, boxes.map(function (b) { return b.y; }));
@@ -2295,7 +2587,7 @@
     if (!part(ROOT)) return;
     missed = size.w <= 1;
     if (missed) return;
-    if (id && id === fromBook && (state.selected === id || state.picked === id || state.focusPart === id)) return;
+    if (id && id === fromBook && [state.selected, state.picked, state.focusPart].some(function (at) { return at === id || at === id + "#results"; })) return;
     fromBook = id || null; reading = null;
     // While a local graph is open, the book's next result becomes its focus, and the book showing its focus again (a
     // stage shown or packed again) is no move; anything else closes it. While it is still on the result it opened on,
@@ -2372,8 +2664,9 @@
       return usualPath(id);
     });
   }
-  // project_map.py names the parts it makes up "region:..." or ".../~n": they, and the map's own root, have no page.
-  function hasPage(id) { return id !== ROOT && !/^region:|\/~/.test(id); }
+  // project_map.py names the parts it makes up "region:..." or ".../~n", and the map a part's own results
+  // "<part>#results": they, and the map's own root, have no page.
+  function hasPage(id) { return id !== ROOT && !/^region:|\/~|#results$/.test(id); }
   // Search lists every part, loaded or not.
   function knownPart(id) { return Boolean(part(id) || model.search && model.search.partById.has(id)); }
   // A page the map has no card for, such as an article that states nothing, opens the part whose folder holds it.
@@ -2384,6 +2677,8 @@
   // Embedded, a part the reader picks, opens or goes up to on the map opens its page in the book, as a picked result
   // does.
   function tell(id) {
+    // A part's own results are written on its page.
+    if (/#results$/.test(id || "")) id = id.slice(0, -"#results".length);
     if (!embedded || !id || id === fromBook || !hasPage(id)) return;
     fromBook = id;
     // Focus stays on the map, so the part can be opened there next.

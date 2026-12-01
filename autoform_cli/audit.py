@@ -57,6 +57,7 @@ from .markdown import is_placeholder as _is_placeholder
 from .markdown import local_target_issue as _local_target_issue
 from .markdown import markdown_links as _markdown_links
 from .markdown import visible_prose as _visible_prose
+from .site_reading import coverage_warnings as _coverage_site_reading
 
 #: More siblings than this at one level is a table of contents, not a chapter.
 _MAX_DIRECT_CHILDREN = 24
@@ -431,6 +432,11 @@ def audit_graph(
         if not any(node.path.is_relative_to(folder) for folder in graph.unpublished)
         for warning in node.site_heading_warnings
     )
+    # The coverage links reading as the site does would judge otherwise from 0.9.0; check warns about articles' links.
+    warnings.extend(
+        AuditWarning(_relative_path(path, graph.blueprint_dir), "site-reading", warning, ())
+        for path, warning in _coverage_site_reading(graph.blueprint_dir, graph.unpublished)
+    )
     warnings.extend(_duplicate_target_warnings(graph))
     for issue in () if coverage is None else validate_coverage_roles(graph, coverage):
         reason = f"{issue.reason}{f' (line {issue.line})' if issue.line else ''}"
@@ -576,7 +582,7 @@ def _coverage_findings(
                 )
             continue
 
-        for line_number, target, wrapped in _markdown_links(text):
+        for line_number, _, target, wrapped in _markdown_links(text):
             issue = _local_target_issue(path, target, blueprint, label="coverage", unpublished=unpublished)
             if issue is not None:
                 code, reason = issue

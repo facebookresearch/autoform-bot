@@ -281,7 +281,7 @@ def test_markdown_links_and_anchors_resolve(repo_root: Path) -> None:
         where = page.relative_to(repo_root).as_posix()
         text = page.read_text(encoding="utf-8")
         base = repo_root if where.startswith("changelog.d/") else page.parent  # fragments link as CHANGELOG.md does
-        for line, target, _ in markdown_links(text):
+        for line, _, target, _ in markdown_links(text):
             if re.match(r"[a-z][a-z0-9+.-]*:|/", target):
                 continue
             checked += 1

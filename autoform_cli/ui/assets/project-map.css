@@ -71,6 +71,9 @@ body.pm-page { background: var(--pm-bg); color: var(--pm-fg); font: 14px/1.45 va
 .pm-hint.pm-hint-strong { left: 50%; bottom: 50%; transform: translate(-50%, 50%); padding: 10px 14px; background: var(--pm-panel); border: 1px solid var(--pm-border); color: var(--pm-fg); font-size: 14px; box-shadow: 0 4px 16px rgba(0,0,0,.08); }
 .pm-part > rect { fill: var(--pm-region); stroke: var(--pm-region-stroke); stroke-width: 1; cursor: zoom-in; }
 .pm-part.pm-open > rect { fill: color-mix(in srgb, var(--pm-bg) 55%, var(--pm-region)); cursor: grab; }
+/* A part's own results beside its children: a box for clicks, outlined only while hovered, focused, picked, or a
+   neighbour of the part shown. Between the cards it pans, as the open part around them does. */
+.pm-part.pm-own > rect { fill: transparent; stroke: none; cursor: grab; }
 .pm-tile-done > rect { fill: color-mix(in srgb, var(--pm-proved) 10%, var(--pm-region)); }
 .pm-tile-progress > rect { fill: color-mix(in srgb, var(--pm-progress) 10%, var(--pm-region)); }
 .pm-part:hover > rect { stroke: color-mix(in srgb, var(--pm-accent) 55%, var(--pm-region-stroke)); }
@@ -82,6 +85,8 @@ body.pm-page { background: var(--pm-bg); color: var(--pm-fg); font: 14px/1.45 va
 .pm-part.pm-link-hover > rect { stroke-width: 4; fill: color-mix(in srgb, var(--pm-role, var(--pm-accent)) 10%, var(--pm-region)); }
 .pm-part.pm-picked > rect { stroke: var(--pm-select); stroke-width: 3; }
 .pm-part.pm-stage-wide:is(.pm-focus, .pm-on-path, .pm-picked) > rect { stroke: var(--pm-region-stroke); stroke-width: 1; }
+/* An own box has no outline at rest, so as wide as the stage it keeps none. */
+.pm-part.pm-own.pm-stage-wide:is(.pm-focus, .pm-picked) > rect { stroke: none; }
 /* A picked part's arrows to its neighbours, over the boxes they cross, with a halo in the page colour. */
 .pm-link { fill: none; stroke: var(--pm-accent); stroke-linecap: round; opacity: .35; filter: drop-shadow(0 0 1.5px var(--pm-bg)); pointer-events: stroke; }
 .pm-link.pm-link-away { opacity: .35; }
@@ -118,6 +123,7 @@ body.pm-page { background: var(--pm-bg); color: var(--pm-fg); font: 14px/1.45 va
 .pm-route { fill: none; stroke: var(--pm-edge); stroke-linejoin: round; stroke-linecap: round; opacity: .85; }
 .pm-route.pm-proof { stroke-dasharray: 6 4; }
 .pm-route.pm-involved { stroke: var(--pm-accent); opacity: 1; }
+.pm-route.pm-implied { opacity: .45; stroke-width: 1.25px; }
 .pm-arrow path { fill: var(--pm-edge); }
 .pm-arrow-on path { fill: var(--pm-accent); }
 .pm-result > rect { stroke-width: 1; cursor: pointer; }

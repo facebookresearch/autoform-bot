@@ -43,7 +43,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import groupby, pairwise
 from pathlib import Path
@@ -71,6 +71,7 @@ from pymdownx.arithmatex import (
     RE_SMART_DOLLAR_INLINE,
     RE_TEX_BLOCK,
 )
+from pymdownx.highlight import HighlightExtension
 from pymdownx.superfences import fence_div_format
 
 from ._fs import directory_path, is_within, resolve, resolved_path
@@ -281,19 +282,29 @@ def strip_line_comments(line: str, in_comment: bool, *, spans: bool = True) -> t
     span could otherwise pair with one inside a comment.
     """
 
-    output: list[str] = []
+    if not in_comment and "<!--" not in line:
+        return line, False
+    kept, in_comment = _comment_cuts(line, in_comment, spans)
+    return "".join(line[begin:end] for begin, end in kept), in_comment
+
+
+def _comment_cuts(line: str, in_comment: bool, spans: bool) -> tuple[list[tuple[int, int]], bool]:
+    """The ``(start, end)`` of each part of *line* that :func:`strip_line_comments` keeps, and whether a comment is
+    still open when the line ends."""
+
+    output: list[tuple[int, int]] = []
     index = 0
     while index < len(line):
         if in_comment:
             end = line.find("-->", index)
             if end < 0:
-                return "".join(output), True
+                return output, True
             index = end + 3
             in_comment = False
             continue
         start = line.find("<!--", index)
         if start < 0:
-            output.append(line[index:])
+            output.append((index, len(line)))
             break
         # A span or comment that starts before the `<!--` can only be a code span, and needs a backtick before it.
         # Backslash escapes are read past as the page reads them.
@@ -304,13 +315,13 @@ def strip_line_comments(line: str, in_comment: bool, *, spans: bool = True) -> t
             else None
         )
         if span is not None and span.start() < start:
-            output.append(line[index : span.end()])
+            output.append((index, span.end()))
             index = span.end()
             continue
-        output.append(line[index:start])
+        output.append((index, start))
         index = start + 4
         in_comment = True
-    return "".join(output), in_comment
+    return output, in_comment
 
 
 def _leaves_a_span_open(line: str, opened_in_comment: bool, in_comment: bool) -> bool:
@@ -533,53 +544,60 @@ def _references_placed(value: str, references: dict[str, str], *, image: bool) -
     )
 
 
-def _block_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, str]]:
-    """``(index, target)`` for each link the site reads in a block :func:`text_blocks` finds.
+def _block_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, int, str]]:
+    """``(index, column, target)`` for each link the site reads in a block :func:`text_blocks` finds.
 
     The block's *lines* are read together without their quote markers, as the
     site reads a paragraph, so a link can wrap across them. *index* is the
-    line it starts on, counted from the block's first. A block the site reads
+    line it starts on, counted from the block's first, and *column* where its
+    ``[`` stands on that line, quote markers included. A block the site reads
     as a display formula shows none.
     """
 
     if _display_formula(lines):
         return []
-    block = "\n".join(_unquoted(line)[0] for line in lines)
+    unquoted = [_unquoted(line)[0] for line in lines]
+    block = "\n".join(unquoted)
     # The site expands tabs before it reads a definition, which links nothing.
     if _LINK_DEFINITION.match(block.expandtabs(_CODE_INDENT)):
         return []
-    return [(block.count("\n", 0, begin), target) for begin, target in _links(block, references)]
+    found: list[tuple[int, int, str]] = []
+    for begin, target in _links(block, references):
+        index = block.count("\n", 0, begin)
+        column = begin - block.rfind("\n", 0, begin) - 1 + len(lines[index]) - len(unquoted[index])
+        found.append((index, column, target))
+    return found
 
 
-def _line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, str]]:
-    """``(index, target)`` for each link a line of a block read alone finds, as
+def _line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, int, str]]:
+    """``(index, column, target)`` for each link a line of a block read alone finds, as
     check always read one, but one the site pairs a code span around on that
     line. A span the site pairs across lines leaves its links read (#325).
     Where a span from an earlier line closes on this one, the line's own pairing
     can put a link the site shows in a span; the block reading then finds it,
-    marked wrapped. A block the site reads as a display formula shows none."""
-
-    return [(index, target) for index, _, target in _labelled_line_links(lines, references)]
-
-
-def _labelled_line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int, str, str]]:
-    """``(index, label, target)`` for each link :func:`_line_links` reads, with its label as written between its
-    brackets, such as the locator a `## Sources` entry gives."""
+    marked wrapped. A block the site reads as a display formula shows none.
+    *column* is where the link's ``[`` stands on its line."""
 
     if _display_formula(lines):
         return []
-    found: list[tuple[int, str, str]] = []
+    found: list[tuple[int, int, str]] = []
     for index, line in enumerate(lines):
         code = [match.span() for match in _PAGE_CODE_OR_COMMENT.finditer(line) if match[1]]
-        # Brackets close as _links matches them, past code, math and escapes.
-        masked = _INLINE_MATH.sub(_blank, INLINE_CODE.sub(_blank_code, line))
-        closing = _closing_brackets(_BRACKET_ESCAPE.sub(_blank, masked))
         found.extend(
-            (index, line[start + 1 : closing[start]].strip(), target)
+            (index, start, target)
             for start, target in _links(line, references, INLINE_CODE, _INLINE_TARGET)
             if not any(begin <= start < end for begin, end in code)
         )
     return found
+
+
+def _link_label(line: str, column: int) -> str:
+    """The label of the link whose ``[`` stands at *column* of *line*, as :func:`_line_links` places it, as written
+    between its brackets, which close as :func:`_links` matches them, past code, math and escapes."""
+
+    masked = _BRACKET_ESCAPE.sub(_blank, _INLINE_MATH.sub(_blank, INLINE_CODE.sub(_blank_code, line)))
+    close = _closing_brackets(masked).get(column)
+    return line[column + 1 : close].strip() if close is not None else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1001,8 +1019,8 @@ def _definition_at(lines: list[str], depth: int) -> re.Match[str] | None:
     return _LINK_DEFINITION.match("\n".join(contents).expandtabs(_CODE_INDENT))
 
 
-def markdown_links(text: str) -> list[tuple[int, str, bool]]:
-    """Return ``(line number, target, wrapped)`` for every visible link in ``text``.
+def markdown_links(text: str) -> list[tuple[int, int, str, bool]]:
+    """Return ``(line number, column, target, wrapped)`` for every visible link in ``text``.
 
     Links are read a block at a time, as :func:`text_blocks` finds them, so a
     link whose text wraps onto the next line of its paragraph is found, on the
@@ -1015,28 +1033,53 @@ def markdown_links(text: str) -> list[tuple[int, str, bool]]:
     *wrapped*: its text wraps, its definition's target is on the line after the
     label, or the site's reading of code spans across lines or past an escaped
     backtick shows it. A reference link takes the target of its definition
-    anywhere in ``text``.
+    anywhere in ``text``. *column* is where the link's ``[`` stands on its line
+    as written, as :func:`_written_column` counts it.
     """
 
+    written = text.splitlines()
     lines = content_lines(text)
     references, line_references = link_definitions(lines), link_definitions(lines, alone=True)
-    links: list[tuple[int, str, bool]] = []
+    links: list[tuple[int, int, str, bool]] = []
     for start, stop in text_blocks(lines):
-        alone = [(start + index + 1, target) for index, target in _line_links(lines[start:stop], line_references)]
-        whole = [(start + index + 1, target) for index, target in _block_links(lines[start:stop], references)]
-        unpaired = Counter(whole) - Counter(alone)
-        spare = Counter(target for _, target in (Counter(alone) - Counter(whole)).elements())
-        wrapped: list[tuple[int, str]] = []
-        for link in whole:
-            if unpaired[link]:
-                unpaired[link] -= 1
-                if spare[link[1]]:
-                    spare[link[1]] -= 1
+        alone = [(start + index, *link) for index, *link in _line_links(lines[start:stop], line_references)]
+        whole = [(start + index, *link) for index, *link in _block_links(lines[start:stop], references)]
+        # Paired by line and target, whatever their columns.
+        read_alone = Counter((line, target) for line, _, target in alone)
+        read_whole = Counter((line, target) for line, _, target in whole)
+        unpaired = read_whole - read_alone
+        spare = Counter(target for _, target in (read_alone - read_whole).elements())
+        wrapped: list[tuple[int, int, str]] = []
+        for index, column, target in whole:
+            if unpaired[(index, target)]:
+                unpaired[(index, target)] -= 1
+                if spare[target]:
+                    spare[target] -= 1
                 else:
-                    wrapped.append(link)
+                    wrapped.append((index, column, target))
         found = [(*link, False) for link in alone] + [(*link, True) for link in wrapped]
-        links.extend(sorted(found, key=lambda link: link[0]))
+        for index, column, target, wraps in sorted(found, key=lambda link: link[0]):
+            links.append((index + 1, _written_column(written[index], lines[index], column), target, wraps))
     return links
+
+
+def _written_column(written: str, shown: str, column: int) -> int:
+    """*column* of *shown*, a line with its HTML comments cut out, as :func:`content_lines` and
+    :func:`mask_code_and_comments` cut them, as a column of *written*, the line as the page writes it."""
+
+    if written == shown:
+        return column
+    # A comment opened on an earlier line may close on this one, and a '<!--' in a code span may stay: the cut that
+    # gives the line as shown says where each of its parts stands.
+    for opened, spans in ((False, True), (False, False), (True, True), (True, False)):
+        kept, _ = _comment_cuts(written, opened, spans)
+        if "".join(written[begin:end] for begin, end in kept) == shown:
+            left = column
+            for begin, end in kept:
+                if left < end - begin:
+                    return begin + left
+                left -= end - begin
+    return column
 
 
 @dataclass(frozen=True, slots=True)
@@ -1630,9 +1673,9 @@ def _counted_links(text: str) -> Counter[tuple[int, int, str]]:
     for reading, offset, masked in ((0, 0, content_lines(text)), (2, body, mask_code_and_comments(lines[body:]))):
         references, line_references = link_definitions(masked), link_definitions(masked, alone=True)
         for start, stop in text_blocks(masked):
-            for index, target in _line_links(masked[start:stop], line_references):
+            for index, _, target in _line_links(masked[start:stop], line_references):
                 found[(reading, offset + start + index + 1, target)] += 1
-            for index, target in _block_links(masked[start:stop], references):
+            for index, _, target in _block_links(masked[start:stop], references):
                 found[(reading + 1, offset + start + index + 1, target)] += 1
     return found
 
@@ -2141,8 +2184,13 @@ class SiteLink:
     kind: str | None
     #: The text of the H2 heading the site shows the link under (or in), or None before the first and after an H1.
     section: str | None
-    #: The line of the page's text its destination stands on, or None for a link no mark placed.
+    #: The line of the page's text the page shows the link on: where its text starts, after the ``[``, for an inline
+    #: or a reference link alike, or where its destination stands for an autolink or a reference link whose text is
+    #: ``[]``; None for a link no mark placed.
     line: int | None
+    #: Where on that line the link stands, in code points of the line as written: its ``[``, an autolink's ``<``, or
+    #: the destination of a reference link whose text is ``[]``; None for a link no mark placed.
+    column: int | None
     #: Where in the page's text the address stands, ``(start, end)``, when the text there is the address itself.
     span: tuple[int, int] | None
 
@@ -2160,31 +2208,50 @@ _AUTOLINK = re.compile(f"{AUTOLINK_RE}|{AUTOMAIL_RE}", re.DOTALL)
 _AMP_REFERENCE = re.compile(re.escape(AMP_SUBSTITUTE) + r"#(\d+);")
 #: Where an inline link's or image's destination could stand, maybe on the next line, past its quote markers.
 _INLINE_DESTINATION = re.compile(r"\]\([ \t]*(?:\n[ \t>]*)?(?:<([^<>\n]+)>|([^)\s]+))")
+#: A '[' that may open a link's text: no backslash escapes it, as one in ``\[`` would open display math, and it opens
+#: no image, though one after an escaped ``!`` does open a link. It is not ``[]``, which a mark would turn from
+#: ``[text][]`` into a full reference, past a quote marker or a comment too. The lookahead lets the scan skip every
+#: other character fast.
+_LINK_TEXT = re.compile(r"(?=[\\\[])(?<!\\)(?:\\\\)*(?:\\!|(?<!!))\[(?!\])")
 
 
 def site_links(text: str) -> list[SiteLink]:
     """Each link the site shows on the page an author wrote with *text*, in the order the page shows them.
 
     The site's converter reads :func:`published_page`, so this is the site's reading, not a prediction of it.
-    To place each link back on *text*, a loose scan lists every place a destination could stand, and a mark from
-    the Private Use Area goes at the start of each (at the end of an autolink). A link's address carries the mark
-    of the place it was written; a reference link carries its definition's. A mark no address carries stands where
-    the site reads no link: in code, math, raw HTML, a comment or text. Raises :class:`SiteReadingError` for a
-    page the converter fails on, as one nested deeper than it reads.
+    To place each link back on *text*, a loose scan lists every place a destination could stand, and a mark from the
+    Private Use Area goes at the start of each (at the end of an autolink). A link's address carries the mark of the
+    place it was written; a reference link carries its definition's. A second mark right after each ``[`` that may open
+    a link's text gives the line and column of that ``[``, where today's reader places the link too. A mark no address
+    carries stands where the site reads no link: in code, math, raw HTML, a comment or text. A link the converter writes
+    inside a raw-text element, such as ``<textarea>``, is none either, as a browser shows it as text, and a page that
+    can hold no link is not converted. Raises :class:`SiteReadingError` for a page the converter fails on, as one nested
+    deeper than it reads.
     """
 
+    if not _may_link(text):
+        return []
     places = _link_candidates(text)
+    # Where the page shows each link: a second kind of mark goes right after each '[' that may open its text.
+    texts = [found.end() for found in _LINK_TEXT.finditer(text)]
     used = set(text)
     free = (chr(point) for point in range(0xE000, 0xF900) if chr(point) not in used)
-    opening, closing = next(free), next(free)
+    opening, closing, text_opening, text_closing = next(free), next(free), next(free), next(free)
+    inserts = sorted(
+        [(at, 0, index) for index, at in enumerate(places)] + [(at, 1, index) for index, at in enumerate(texts)]
+    )
     marked, end = [], 0
-    for index, at in enumerate(places):
+    for at, kind_of_mark, index in inserts:
         # A whole number of tab stops long, so each tab after it on its line keeps its stop when the site expands it.
         digits = str(index).zfill(len(str(index)) + (-(len(str(index)) + 2) % _CODE_INDENT))
-        marked += [text[end:at], f"{opening}{digits}{closing}"]
+        left, right = (opening, closing) if kind_of_mark == 0 else (text_opening, text_closing)
+        marked += [text[end:at], f"{left}{digits}{right}"]
         end = at
-    root = _site_tree(published_page("".join(marked) + text[end:]).removeprefix(PAGE_HEADER))
+    page = published_page("".join(marked) + text[end:]).removeprefix(PAGE_HEADER)
+    text_marks = _TextMarks(re.compile(f"{text_opening}(\\d+){text_closing}"))
+    root = _site_tree(page, text_marks)
     mark = re.compile(f"{opening}(\\d+){closing}")
+    shown = _shown_anchors(root, mark) if _RAW_TEXT_ELEMENT.search(page) else None
     starts = _line_starts(text)
     at_places = list(places)
     links: list[SiteLink] = []
@@ -2199,11 +2266,20 @@ def site_links(text: str) -> list[SiteLink]:
         href = element.get("href") if element.tag == "a" else None
         if href is None:
             continue
-        href = _AMP_REFERENCE.sub(lambda reference: chr(int(reference[1])), href)
+        # A mail autolink's address is written as references, which the converter's tree held as they are.
+        href = text_marks.pattern.sub("", _AMP_REFERENCE.sub(lambda reference: chr(int(reference[1])), href))
+        if shown is not None:
+            # A browser reads what follows a <textarea> or <xmp> as text, up to its end tag, and builds no link there.
+            key = _anchor_key(href, mark)
+            if not shown or shown[0] != key:
+                if key not in shown:
+                    continue
+                del shown[: shown.index(key)]
+            del shown[0]
         title = element.get("title")
         marks = list(mark.finditer(href))
         address = mark.sub("", href)
-        kind = line = span = None
+        kind = line = column = span = None
         if marks:
             # The mark at the address's start placed it, or at its end for an autolink.
             placing = marks[-1] if marks[0].start() > 0 and marks[-1].end() == len(href) else marks[0]
@@ -2212,13 +2288,63 @@ def site_links(text: str) -> list[SiteLink]:
             start = at - len(address) if kind == "autolink" else at
             if start >= 0 and text[start : start + len(address)] == address:
                 span = (start, start + len(address))
-            line = _spot(starts, start if span else at)[0]
-        links.append(SiteLink(address, None if title is None else mark.sub("", title), kind, section, line, span))
+            line, column = _spot(starts, start if span else at)
+            if kind == "autolink":
+                column = _spot(starts, text.rfind("<", 0, at))[1]
+        if (shown_at := text_marks.starts.get(element)) is not None:
+            line, column = _spot(starts, texts[shown_at] - 1)
+        elif kind == "inline" and (opened := _empty_text(text, at)) is not None:
+            line, column = _spot(starts, opened)
+        title = None if title is None else mark.sub("", title)
+        links.append(SiteLink(address, title, kind, section, line, column, span))
     return links
 
 
 #: A line's quote markers and the blanks around them, from its start.
 _QUOTE_PREFIX = re.compile(r"[ \t>]*")
+
+
+def _empty_text(text: str, at: int) -> int | None:
+    """Where the ``[`` stands of an inline link written ``[](...)``, whose destination starts at *at* in *text*: such
+    a link's text takes no mark, as ``[]`` opens no text. None where no such link's destination starts there."""
+
+    opened = text.rfind("[](", 0, at)
+    found = _INLINE_DESTINATION.match(text, opened + 1) if opened >= 0 else None
+    return opened if found is not None and found.start(found.lastindex) == at else None
+
+
+def _may_link(text: str) -> bool:
+    """Whether the page an author wrote with *text* can show a link, so :func:`site_links` need not convert it.
+
+    The site's extensions link only an inline link, written ``](``, a reference link, which needs a definition and
+    so a ``]:``, and an autolink. An HTML comment, which the page drops, can bring a ``]`` and a ``(`` together.
+    """
+
+    return "](" in text or "]:" in text or "<!--" in text or _AUTOLINK.search(text) is not None
+
+
+def _anchor_key(href: str, mark: re.Pattern[str]) -> tuple[str, ...]:
+    """What tells one link from another in *href*: its marks, or for a link no mark placed, its address."""
+
+    return tuple(mark.findall(href)) or ("", html.unescape(href.replace(AMP_SUBSTITUTE, "&")))
+
+
+def _shown_anchors(root: Element, mark: re.Pattern[str]) -> list[tuple[str, ...]]:
+    """The key of each link a browser builds from the page the converter wrote from *root*, in order.
+
+    The converter writes the links inside a raw-text element, such as ``<textarea>``, but a browser shows them as
+    text: html5lib builds the page as a browser does.
+    """
+
+    converter = _link_converter()
+    written, tag = converter.serializer(root), converter.doc_tag
+    # As Markdown.convert: the page without the element the tree has for its root.
+    start, end = written.find(f"<{tag}>"), written.rfind(f"</{tag}>")
+    written = written[start + len(tag) + 2 : end] if 0 <= start < end else ""
+    for postprocessor in converter.postprocessors:
+        written = postprocessor.run(written)
+    tree = html5lib.parse(written, treebuilder="etree", namespaceHTMLElements=False)
+    return [_anchor_key(anchor.get("href"), mark) for anchor in tree.iter("a") if anchor.get("href") is not None]
 
 
 def _heading_text(heading: Element) -> str:
@@ -2260,25 +2386,110 @@ def _link_candidates(text: str) -> dict[int, str]:
     return dict(sorted(places.items()))
 
 
-def _site_tree(page: str) -> Element:
-    """The tree the site's converter builds from *page*, after its last tree processor, before it serializes."""
+@lru_cache(maxsize=1)
+def _link_converter() -> pymarkdown.Markdown:
+    """The site's converter, but with code left unhighlighted: no link depends on Pygments, which is slow.
 
-    converter = _converter()
+    ``pymdownx.superfences`` reads the site's highlight settings from the disabled ``pymdownx.highlight`` it
+    registers, so it takes the fences the site takes, a ``title``, ``linenums`` or ``hl_lines`` option included. Only
+    the highlighter it builds for each fence runs with ``use_pygments`` off.
+    """
+
+    converter = site_converter()
+    for extension in converter.registeredExtensions:
+        if isinstance(extension, HighlightExtension):
+
+            def unhighlighted(
+                *args: object, highlighter: type = extension.get_pymdownx_highlighter(), **settings: object
+            ) -> object:
+                return highlighter(*args, **{**settings, "use_pygments": False})
+
+            extension.get_pymdownx_highlighter = lambda unhighlighted=unhighlighted: unhighlighted
+    return converter
+
+
+@dataclass(frozen=True, slots=True)
+class _TextMarks:
+    """The marks :func:`site_links` puts after each '[' that may open a link's text, and once the converter has
+    read the page, the index of the one each link's text starts with."""
+
+    pattern: re.Pattern[str]
+    starts: dict[Element, int] = field(default_factory=dict)
+
+
+class _Labels(dict):
+    """A page's reference definitions, read as if no '[' held a text mark: the mark after a label's '[' is no part of
+    the label, so each link finds the definition it finds unmarked."""
+
+    def __init__(self, pattern: re.Pattern[str]) -> None:
+        super().__init__()
+        self.pattern = pattern
+
+    def __setitem__(self, label: str, value: object) -> None:
+        # The converter strips a definition's label, which the mark kept from losing its leading blanks.
+        super().__setitem__(self.pattern.sub("", label).strip(), value)
+
+    def __contains__(self, label: object) -> bool:
+        return super().__contains__(self.pattern.sub("", label) if isinstance(label, str) else label)
+
+    def __getitem__(self, label: str) -> object:
+        return super().__getitem__(self.pattern.sub("", label))
+
+
+def _site_tree(page: str, text_marks: _TextMarks | None = None) -> Element:
+    """The tree the site's converter builds from *page*, after its last tree processor, before it serializes.
+
+    Code is left unhighlighted (:func:`_link_converter`), which changes no link. With *text_marks*, the page's text
+    marks are read for no part of a reference label, and taken out right after the inline patterns, so no later step
+    reads them; *text_marks* notes each link's first.
+    """
+
+    converter = _link_converter()
     converter.reset()
+    if text_marks is not None:
+        converter.references = _Labels(text_marks.pattern)
     try:
         lines = page.split("\n")
         for preprocessor in converter.preprocessors:
             lines = preprocessor.run(lines)
         root = converter.parser.parseDocument(lines).getroot()
+        inline = converter.treeprocessors["inline"]
         for treeprocessor in converter.treeprocessors:
             replaced = treeprocessor.run(root)
             if replaced is not None:
                 root = replaced
+            if treeprocessor is inline and text_marks is not None:
+                _take_text_marks(root, converter.htmlStash, text_marks)
     except Exception as error:
         # As in render_html: a converter that failed midway reads nothing right after.
-        _converter.cache_clear()
+        _link_converter.cache_clear()
         raise SiteReadingError(f"the site's Markdown converter fails on this page: {error}") from error
+    finally:
+        if text_marks is not None:
+            converter.references = {}
     return root
+
+
+def _take_text_marks(root: Element, stash: object, text_marks: _TextMarks) -> None:
+    """Note the text mark each link's text starts with, then take every text mark out of the tree and the raw HTML,
+    so the table of contents, attribute lists and :func:`_shown_anchors` read the page as written."""
+
+    pattern = text_marks.pattern
+    first = pattern.pattern[0]
+
+    def unmarked(value: str | None) -> str | None:
+        if value is None or first not in value:
+            return value
+        return type(value)(pattern.sub("", value)) if isinstance(value, AtomicString) else pattern.sub("", value)
+
+    for element in root.iter():
+        if element.tag == "a" and element.text and (found := pattern.match(element.text)):
+            text_marks.starts[element] = int(found[1])
+        element.text, element.tail = unmarked(element.text), unmarked(element.tail)
+        for name, value in element.items():
+            if first in value:
+                element.set(name, unmarked(value))
+    stash.rawHtmlBlocks = [unmarked(block) if isinstance(block, str) else block for block in stash.rawHtmlBlocks]
 
 
 #: The sections that list an article's dependencies. The site shows them in

@@ -257,7 +257,7 @@ def test_markdown_links_reads_the_links_the_site_shows() -> None:
     unexplained: list[str] = []
     for _ in range(PAGES):
         page = _Page(rng).text()
-        links = markdown_links(page)
+        links = [(line, target, wrapped) for line, _, target, wrapped in markdown_links(page)]
         site = _site(page)
         read = Counter(target for _, target, _ in links)
         for target in sorted(read.keys() | site[1].keys()):
@@ -361,7 +361,7 @@ def test_each_known_difference_has_a_witness() -> None:
 @pytest.mark.parametrize(("page", "target", "kind"), WITNESSES)
 def test_each_known_difference_still_shows(page: str, target: str, kind: str) -> None:
     # A difference markdown.py stops making fails here, so its class goes.
-    links = markdown_links(page)
+    links = [(line, target, wrapped) for line, _, target, wrapped in markdown_links(page)]
     site = _site(page)
 
     assert sum(1 for _, found, _ in links if found == target) != site[1][target]

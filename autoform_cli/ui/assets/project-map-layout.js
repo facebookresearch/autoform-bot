@@ -247,7 +247,8 @@
   // A part's children inside its box, when its file loads. A part that also holds results of its
   // own opens with an "own results" box, keyed by the part id with "#results" appended; beside
   // other children it has a band for the page's title for it, and alone it is the part's whole
-  // content.
+  // content. Beside other children it takes its place in their dependency order, by the links
+  // between its results and theirs, and comes first where that leaves the order open.
   function packPart(partData, box, stage) {
     var items = summaries(partData.children || []), own = (partData.results || []).length;
     var id = partData.part.id, ownId = id + "#results", content = contentOf(box), boxes = {};
@@ -256,14 +257,37 @@
       if (own) boxes[ownId] = Object.assign({depth: box.depth + 1, parent: id, own: true, unit: unit, row: 0, band: 0, pad: 0}, content);
       return boxes;
     }
-    var order = dependencyOrder(items, partData.edges || []), weights = weightsOf(items), titles = titlesOf(items);
-    if (own) { order.unshift(ownId); weights.set(ownId, own); }
+    var order = own ? dependencyOrder([{id: ownId}].concat(items), (partData.edges || []).concat(ownEdges(partData)))
+      : dependencyOrder(items, partData.edges || []);
+    var weights = weightsOf(items), titles = titlesOf(items);
+    if (own) weights.set(ownId, own);
     var packed = packOrdered(order, weights, titles, content, unit);
     for (var child in packed) {
       boxes[child] = Object.assign({depth: box.depth + 1, parent: id}, packed[child]);
       if (child === ownId) boxes[child].own = true;
     }
     return boxes;
+  }
+
+  // The links between a part's own results and its children, as edges [user, used, statement,
+  // proof] between its "#results" box and each child, weighed as the payload weighs its children's
+  // edges. The payload files none: a child's result and one of the part's own share the part as
+  // their common ancestor. Each comes from one of the part's boundary edges, whose other end's
+  // chain of parts (`outside`, outermost first) names the child holding it.
+  function ownEdges(partData) {
+    var id = partData.part.id, ownId = id + "#results", chains = new Map(), pairs = new Map();
+    var mine = new Set((partData.results || []).map(function (row) { return row.id; }));
+    (partData.outside || []).forEach(function (row) { chains.set(row[0], row[2]); });
+    (partData.boundary_edges || []).forEach(function (edge) {
+      var userMine = mine.has(edge[0]);
+      if (userMine === mine.has(edge[1])) return;
+      var chain = chains.get(userMine ? edge[1] : edge[0]) || [], at = chain.indexOf(id);
+      if (at < 0 || at + 1 >= chain.length) return;
+      var ends = userMine ? [ownId, chain[at + 1]] : [chain[at + 1], ownId], key = ends.join("\n");
+      var weights = pairs.get(key) || pairs.set(key, [ends[0], ends[1], 0, 0]).get(key);
+      weights[2] += edge[2] || 0; weights[3] += edge[3] || 0;
+    });
+    return Array.from(pairs.values());
   }
 
   // One route per linked sibling pair, from the used part to its user; a pair linked both ways is
@@ -531,7 +555,8 @@
   // cycle condensed into one layer, links implied by others hidden at rest and kept for selection.
   // Cards keep one size (CARD_W by CARD_H at the zoom where the part is fitted, or smaller when
   // many share the box) and sit in rows of at most `cols`, chosen to fill the box best. Links to
-  // results outside the part become per-card stub counts. Returns {cards, routes, implied, stubs}.
+  // results outside the part become per-card stub counts. Returns {cards, routes, implied,
+  // impliedLinks, stubs, fold}.
   var CARD_W = 200, CARD_H = 64, COL_GAP = 24, ROW_GAP = 40;
   function layoutCommunity(results, resultEdges, boundaryEdges, ownBox) {
     // An own box beside other children keeps its band for its title.
@@ -573,15 +598,28 @@
     var count = components.length, layer = new Array(count).fill(0), next = components.map(function () { return new Set(); });
     for (v = 0; v < n; v++) after[v].forEach(function (u) { if (component[u] !== component[v]) next[component[v]].add(component[u]); });
     for (var c = count - 1; c >= 0; c--) next[c].forEach(function (d) { layer[d] = Math.max(layer[d], layer[c] + 1); });
-    // Transitive reduction between components: keep c -> d unless d is reached another way.
-    var reach = components.map(function () { return new Set(); }), kept = components.map(function () { return new Set(); });
-    for (c = 0; c < count; c++) {
-      var targets = Array.from(next[c]).sort(function (a, b) { return layer[a] - layer[b] || b - a; });
-      targets.forEach(function (d) {
-        if (!reach[c].has(d)) kept[c].add(d);
-        reach[c].add(d); reach[d].forEach(function (e) { reach[c].add(e); });
-      });
+    // Transitive reduction between components: keep c -> d unless d is reached another way. A link
+    // used only in a proof says nothing about what a statement needs, so a statement link is implied
+    // only by a chain of statement links, and a link used only in proofs by any chain.
+    function reduction(next) {
+      var reach = components.map(function () { return new Set(); }), kept = components.map(function () { return new Set(); });
+      for (var c = 0; c < count; c++) {
+        var targets = Array.from(next[c]).sort(function (a, b) { return layer[a] - layer[b] || b - a; });
+        targets.forEach(function (d) {
+          if (!reach[c].has(d)) kept[c].add(d);
+          reach[c].add(d); reach[d].forEach(function (e) { reach[c].add(e); });
+        });
+      }
+      return kept;
     }
+    // Components join every link's ends, so a cycle closed by a link used only in proofs would let a
+    // statement chain run through it; the graph loader refuses dependency cycles, so a blueprint's map has none.
+    var stated = components.map(function () { return new Set(); });
+    links.forEach(function (edge) {
+      var cu = component[at.get(edge[0])], cv = component[at.get(edge[1])];
+      if (edge[2] > 0 && cu !== cv) stated[cv].add(cu);
+    });
+    var kept = reduction(next), keptStated = reduction(stated);
     // Rows: each layer's components in payload order, a cycle's members side by side, wrapped at
     // cols without splitting a cycle that fits one row; then barycentre sweeps.
     var byLayer = [];
@@ -625,11 +663,11 @@
     }
     var rowsOf = best.rows, rowOf = new Array(n), slot = new Array(n);
     rowsOf.forEach(function (row, r) { row.forEach(function (member, k) { rowOf[member] = r; slot[member] = k; }); });
-    // Direct links run inside a cycle or survive the reduction; the others are implied by them.
+    // Direct links run inside a cycle or survive the reduction for their kind; the others are implied by them.
     var direct = [], implied = [];
     links.forEach(function (edge) {
       var cu = component[at.get(edge[0])], cv = component[at.get(edge[1])];
-      (cu === cv || kept[cv].has(cu) ? direct : implied).push(edge);
+      (cu === cv || (edge[2] > 0 ? keptStated : kept)[cv].has(cu) ? direct : implied).push(edge);
     });
     var shown = direct.map(function (edge) { return [at.get(edge[1]), at.get(edge[0])]; });
     for (var sweep = 0; sweep < (best.fold ? 0 : 4); sweep++) {
@@ -666,7 +704,8 @@
       var entry = stubs[inside] || (stubs[inside] = {uses: 0, usedBy: 0});
       if (inside === edge[0]) entry.uses++; else entry.usedBy++;
     });
-    return routeImpliedWhenRead({cards: cards, routes: routes, stubs: stubs, fold: best.fold}, cards, implied, area);
+    // impliedLinks: the implied links themselves, unrouted, for a view that marks what the map leaves out.
+    return routeImpliedWhenRead({cards: cards, routes: routes, stubs: stubs, fold: best.fold, impliedLinks: implied}, cards, implied, area);
   }
 
   // Labels for the boxes on screen at this camera. A box at least MIN_W wide whose band holds a title
@@ -774,9 +813,11 @@
   // The camera for opening a part: its content fitted to the stage, or up to twice as close when
   // most of its children would be too small to label there. Closer in, the view starts at the
   // content's top-left, where reading starts, leaving TITLE_ROOM pixels above it for the page to
-  // pin the part's title, since the band itself has scrolled off.
+  // pin the part's title, since the band itself has scrolled off. Given the cards of the part's own
+  // results, it comes no closer than keeps one of them whole on the stage, wherever their box falls
+  // in the order.
   var TITLE_ROOM = 44;
-  function focusCamera(box, children, stage) {
+  function focusCamera(box, children, stage, cards) {
     var content = contentOf(box), fit = fitCamera(content, stage), needs = [];
     for (var id in children) {
       var child = children[id];
@@ -784,6 +825,13 @@
     }
     needs.sort(function (a, b) { return a - b; });
     var z = Math.min(needs.length ? needs[Math.floor(needs.length / 2)] : 0, 2 * fit.z);
+    if (cards && cards.length) {
+      z = Math.min(z, cards.reduce(function (most, card) {
+        var across = (stage.w - PAD) / (card.x + card.w - content.x);
+        var down = (stage.h - TITLE_ROOM) / (card.y + card.h - content.y);
+        return Math.max(most, Math.min(across, down));
+      }, 0));
+    }
     if (z <= fit.z) return fit;
     return {x: content.x - PAD / z, y: content.y - TITLE_ROOM / z, z: z};
   }

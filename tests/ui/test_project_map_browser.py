@@ -378,6 +378,86 @@ def test_the_book_shows_the_map_beside_the_page_and_opens_what_is_picked_on_it(w
         _assert_the_map_read_its_data_once_through_the_router(page)
 
 
+@pytest.fixture(scope="module")
+def own_results_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Logic holds Fages's theorem and Compactness straight in it, beside its sections Logic programs and Horn formulas.
+    Fages's theorem uses a program and a set, and a Horn formula uses Compactness."""
+    from mkdocs.commands.build import build
+    from mkdocs.config import load_config
+
+    project = tmp_path_factory.mktemp("own-results-map") / "project"
+    scaffold_project(project, title="Own results fixture")
+    roadmap = project / "blueprint/roadmap"
+    (roadmap / "README.md").write_text("# Own results\n\n- [Logic](logic/README.md)\n- [Sets](sets/README.md)\n",
+                                       encoding="utf-8")
+    readmes = {
+        "logic": "# Logic\n\n- [Fages's theorem](fages.md)\n- [Compactness](compact.md)\n"
+                 "- [Logic programs](programs/README.md)\n- [Horn formulas](horn/README.md)\n",
+        "logic/programs": "# Logic programs\n\n- [Program 0](p0.md)\n- [Program 1](p1.md)\n",
+        "logic/horn": "# Horn formulas\n\n- [Horn formula 0](h0.md)\n",
+        "sets": "# Sets\n\n- [Set 0](s0.md)\n",
+    }
+    for folder, text in readmes.items():
+        (roadmap / folder).mkdir(parents=True)
+        (roadmap / folder / "README.md").write_text(text, encoding="utf-8")
+    articles = [
+        ("logic/fages", "Fages's theorem", "- [Program 0](programs/p0.md)\n- [Set 0](../sets/s0.md)"),
+        ("logic/compact", "Compactness", "No prerequisites."),
+        ("logic/programs/p0", "Program 0", "No prerequisites."),
+        ("logic/programs/p1", "Program 1", "- [Program 0](p0.md)"),
+        ("logic/horn/h0", "Horn formula 0", "- [Compactness](../compact.md)"),
+        ("sets/s0", "Set 0", "No prerequisites."),
+    ]
+    for name, title, uses in articles:
+        article = _ARTICLE.format(kind="theorem", lean="Fixture." + name.replace("/", "."), title=title,
+                                  body="This result has the stated prerequisites.", uses=uses)
+        write_annotated(roadmap / f"{name}.md", article)
+    render_site(project / "blueprint", project / "site-src")
+    build(load_config(config_file=str(project / "mkdocs.yml")))
+    with _served(project / "site") as url:
+        yield url
+
+
+def test_in_the_book_a_click_between_the_own_cards_of_the_folder_in_view_keeps_the_reader_where_it_is(
+        webkit_browser: object, own_results_url: str) -> None:
+    """A folder's own results are a part of their own on the map, but their box lies inside the folder's: with the
+    folder in view, a click between their cards picks them and leaves the reader on its page, as a click between the
+    sections does."""
+    with _page(webkit_browser, viewport={"width": 1440, "height": 900}, reduced_motion="reduce") as page:
+        _open_book(page, own_results_url, "roadmap/logic/index.html")
+        book = page.locator(".bp-dag-viewer")
+        playwright.expect(book).to_have_attribute("data-map-start", "logic")
+        # The reader opens Fages's theorem from the map, then closes its local graph: the map is back on Logic.
+        page.locator('.bp-whole-map .pm-result[data-result="logic/fages"]').click()
+        playwright.expect(_reading(page)).to_have_attribute("data-autoform-node-id", "logic/fages")
+        page.locator(".bp-whole-map .pm-stage > svg").focus()
+        page.keyboard.press("Escape")
+        playwright.expect(page.locator(".bp-whole-map .pm-local")).to_be_hidden()
+        playwright.expect(page.locator('.bp-whole-map .pm-part.pm-focus[data-part="logic"]')).to_have_count(1)
+        entries = page.evaluate("""() => {
+            window.mapPicks = [];
+            document.addEventListener('autoform-map-select', event => window.mapPicks.push(event.detail.id), true);
+            return history.length;
+        }""")
+        spot = page.evaluate("""() => {
+            const stage = document.querySelector('.bp-whole-map .pm-stage').getBoundingClientRect();
+            for (let y = stage.top + 20; y < stage.bottom - 20; y += 8) {
+                for (let x = stage.left + 20; x < stage.right - 20; x += 8) {
+                    const hit = document.elementFromPoint(x, y);
+                    const own = hit && hit.closest('.pm-part[data-part="logic#results"]');
+                    if (own && !hit.closest('[data-result], .pm-top')) return [x, y];
+                }
+            }
+            return null;
+        }""")
+        assert spot is not None
+        page.mouse.click(*spot)
+        playwright.expect(page.locator('.bp-whole-map .pm-part.pm-picked[data-part="logic#results"]')).to_have_count(1)
+        playwright.expect(_reading(page)).to_have_attribute("data-autoform-node-id", "logic/fages")
+        playwright.expect(book).to_have_attribute("data-map-start", "logic/fages")
+        assert page.evaluate("() => history.length") == entries and page.evaluate("() => window.mapPicks") == []
+
+
 
 def test_back_in_the_book_from_the_result_a_local_graph_opened_on_returns_to_the_map(webkit_browser: object, map_url: str) -> None:
     with _page(webkit_browser, viewport={"width": 1440, "height": 900}, reduced_motion="reduce") as page:
