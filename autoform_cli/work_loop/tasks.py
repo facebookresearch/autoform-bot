@@ -112,11 +112,18 @@ def load_tasks(
 
     if profile.task_command:
         command = list(profile.task_command)
-        if tasks_override:
-            if not profile.tasks_option:
-                raise TaskError("--tasks needs a profile whose [tasks] tasks_option says how to pass it")
-            command += [profile.tasks_option, tasks_override]
-        result = run_command(command, cwd=checkout, env=env, timeout=timeout)
+        source = tasks_override or profile.task_source
+        snapshot: object = None
+        with tempfile.TemporaryDirectory(prefix="autoform-work-tasks-") as scratch:
+            if source:
+                if not profile.tasks_option:
+                    raise TaskError("--tasks needs a profile whose [tasks] tasks_option says how to pass it")
+                # Read once: the picker and the loop read the same list, which may be republished meanwhile.
+                snapshot = read_task_file(source)
+                copy = Path(scratch) / "tasks.json"
+                copy.write_text(json.dumps(snapshot), encoding="utf-8")
+                command += [profile.tasks_option, str(copy)]
+            result = run_command(command, cwd=checkout, env=env, timeout=timeout)
         if result.returncode != 0:
             raise TaskError(f"the task command failed: {(result.stderr or result.stdout).strip()[-2000:]}")
         try:
@@ -126,15 +133,21 @@ def load_tasks(
         if isinstance(data, dict) and isinstance(data.get("next"), list):
             # A picker that already left out taken tasks, such as atlas-lean's next_task.py --json.
             free = _items(data["next"], "the task command's next list")
-            source = str(data.get("tasks") or tasks_override or "")
-            items = _items(read_task_file(source), source) if source else free
+            if snapshot is None and data.get("tasks"):
+                snapshot = read_task_file(str(data["tasks"]))
+                if not isinstance(snapshot, dict) or snapshot.get("commit") != data.get("commit"):
+                    raise TaskError("the task list changed between the picker's read and the loop's")
+            items = _items(snapshot, str(source or data.get("tasks"))) if snapshot is not None else free
             by_node = {str(item.get("node_id")): task_id(item) for item in items}
+            rows = data.get("taken_by")
+            # Who takes each task, from the same list; unknown (None) when the picker does not say, or names a
+            # task that list does not hold.
             claims = None
-            if isinstance(data.get("taken_by"), list):
-                claims = {by_node.get(str(row.get("node_id")), str(row.get("node_id"))): list(row.get("pull_requests") or [])
-                          for row in data["taken_by"] if isinstance(row, dict)}
+            if isinstance(rows, list) and all(isinstance(row, dict) and str(row.get("node_id")) in by_node
+                                              for row in rows):
+                claims = {by_node[str(row["node_id"])]: list(row.get("pull_requests") or []) for row in rows}
             return TaskList(
-                items=tuple(items), free=tuple(free), source=source or "task command",
+                items=tuple(items), free=tuple(free), source=str(source or data.get("tasks") or "task command"),
                 commit=str(data.get("commit") or "") or None, taken=int(data.get("taken") or 0), claims=claims,
             )
         items = _items(data, "the task command's output")

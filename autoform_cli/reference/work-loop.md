@@ -25,15 +25,15 @@ your `gh` account, and to spend on the agents. It pushes only branches under
 the profile's prefix (`autoform-work/` by default) of your fork, which the
 author job creates when you have none, or of `--fork OWNER/NAME`, with no tags;
 it never pushes the base branch or the push repository's default branch, and a
-repair only adds commits. It never merges or takes an entry out of the merge
-queue, and labels only its own pull requests. Each job writes only what is its
-own: the queue job runs the project's read-only merge check and may comment,
-and the review job comments on and reviews other people's pull requests. A
-finite pattern filter refuses outgoing text that looks like a token or a
-private key; it scans nothing else. `--dry-run` writes nothing to
-GitHub or the claim board: it leaves the loop's pull requests alone, and stops
-each attempt before its first push and each review before its claim, keeping
-the commit or text in `workers/<id>/`.
+repair only adds commits. It never merges, queues or dequeues, and labels only
+its own pull requests. Each job writes only what is its own: the queue job runs
+the project's read-only merge check and may comment, and the review job
+comments on and reviews other people's pull requests. A finite pattern filter
+refuses outgoing text that looks like a token or a private key; it scans
+nothing else. `--dry-run` writes nothing to GitHub or the claim board: it
+leaves the loop's pull requests alone, and stops each attempt before its first
+push and each review before its claim, keeping the commit or text in
+`workers/<id>/`.
 
 ## Rounds
 
@@ -119,17 +119,17 @@ round, so an outage never reads as having nothing to do.
    then it keeps its claim, its task is not attempted again, and the loop does
    not exit; only the operator and fork that pushed it reconcile it. GitHub writes
    are never retried blindly: a reply or notice whose response was lost is
-   found by its marker rather than posted twice. With a draft claim, one fresh
-   run of the picker must show the task ready, and no pull request or claim
-   issue opened before the draft taking it; the verified commit goes on top
-   of the claim commit, leased, then the draft gets its title and body and is
-   marked ready, each only while it is still that draft. A picker that fails
-   leaves the draft and the commit for a later round to check again.
+   found by its marker rather than posted twice. With a draft claim, the
+   verified commit goes onto the claim commit, leased, with the title and body,
+   while it is still that draft and not queued; it is marked ready if one fresh
+   picker run, on one read of the task list, shows the task ready and no older
+   pull request or claim issue taking it, which would close the draft. A
+   picker that cannot say leaves the draft with its proof for a later round.
 
-An attempt that ends without a pushed branch releases its claim, and closes its
-draft giving a fixed reason. A later round closes a draft whose attempt is gone
-only while it is still the unchanged draft at its claim commit; any other is
-left to you (`needs_operator` in its record). A failed release is retried.
+An attempt that ends without a pushed branch releases its claim (retried until
+it succeeds) and closes its draft with a fixed reason. A later round closes a
+draft whose attempt is gone only while it is unchanged at its claim or proof
+commit; any other is left to you (`needs_operator` in its record).
 
 ## Following a pull request
 
@@ -146,18 +146,18 @@ started from, never force-pushed, and only while the pull request is still
 open, at that head and out of the merge queue, read again just before, as a
 person would: GitHub has no condition that makes the push and "not queued" one
 step, so an entry in those seconds still loses its place. A pull request that
-moved or was queued meanwhile waits for a later round, as does a reply or park
-notice. A merge of the base branch commits a merge. A contested finding gets a
-reply.
+moved or was queued meanwhile waits for a later round, as does a reply; a park
+is dropped and decided afresh. A merge of the base branch commits a merge; a
+contested finding gets a reply.
 
 After `--max-repairs` repair rounds (default 3) or 5 merges of the base
 branch, the next repair parks the pull request instead: the loop says so in one
 comment and changes nothing more on it. Answering a person is not a repair: the
 loop answers while the pull request is not parked, and parks it when a comment
 is unclear, asks for more than a change within its scope, or asks for a change
-that does not pass, or when the publication check withholds its reply. A
-parking comment gives a fixed reason, never local output; one that fails to
-post is retried before anything else is done on that pull request.
+that does not pass, or when the publication check or the outgoing-text filter
+withholds its reply. A parking comment gives a fixed reason, never local
+output; the comments it answers count as handled once it is posted.
 
 A pull request is merge-ready when it is not a draft, at least one check that
 counts ran at its head and each passed (a queued re-run counts as running),
@@ -173,16 +173,15 @@ With `[merge] check`, a merge-ready loop pull request goes to that read-only
 command, `{number}` and `{head}` filled in, run with your GitHub token, and
 nothing else of your environment, from a clean checkout of the base branch's
 tip (`base/` in the state directory), like the picker and publication check.
-It must print a complete JSON verdict on that head: a boolean `ready`, the
-`head` it checked and its `checks`, each a `name` and a boolean `ok`; anything
-else is no verdict. The loop never queues. For a fork's head, when every
-failing check is named in `[merge] handoff` or marked `provenance_only`,
-someone other than the author approved the head, and no change request
-stands, read again just before, it says once per head that a maintainer can
-run the check and follow the fork hand-check procedure before queueing. It
-looks again when the head or its reviews change, or after an hour. A head the
-queue job saw in the merge queue and that left it unmerged waits for a new
-head or for you, as the dashboard says.
+It must print a complete JSON verdict on that head: a boolean `ready` that
+agrees with its `checks` (each a `name` and a boolean `ok`) and the `head` it
+checked; anything else is no verdict. The loop never queues. For a fork's head,
+when every failing check is named in `[merge] handoff` or marked
+`provenance_only`, a login other than the author approved the head and no change
+request stands, read again just before, it says once per head that a maintainer
+can run the check and follow the fork hand-check procedure before queueing. It looks again
+when the head or its reviews change, or after an hour; a head it saw leave the
+merge queue unmerged waits for a new head or for you, as the dashboard says.
 
 ## Reviewing
 
@@ -284,7 +283,8 @@ else the defaults. Every key is optional:
 
 - `[tasks]`: `command`, run from the base checkout, printing the tasks as
   `autoform work list --json` does, or a picker's `{"next": [...], "tasks": ...}`
-  of free tasks; `tasks_option`, how `--tasks FILE_OR_URL` is passed to it;
+  of free tasks and `taken_by`; `tasks_option`, how `--tasks FILE_OR_URL`, or
+  `source`, the task list read once per evaluation, is passed to it as a file;
   `taken_module`, a Python file of the checkout whose `taken(items, pulls)`
   says which tasks a pull request takes; `phases`; `claims_repo`;
   `claim_issues`, a title prefix: recent open issues with it take the tasks they name.

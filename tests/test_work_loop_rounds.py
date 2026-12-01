@@ -721,11 +721,14 @@ def test_focused_jobs_create_no_fork_and_publish_nothing_of_the_author_s(world):
     assert pending.exists() and gh_state(world)["prs"] == {}
 
 
-def test_a_park_notice_ends_the_round(world):
+def test_a_park_ends_the_round(world):
     run_loop(world)
+    state = gh_state(world)
+    state["prs"]["100"]["checks"] = [check_run("build", "FAILURE")]
+    set_gh_state(world, state)
     record = world["root"] / "state" / "prs" / "100.json"
     data = json.loads(record.read_text())
-    data.update(pending_park="needs a person", pending_public="it needs a person")
+    data.update(repairs=3)  # every repair round spent: the next repair parks it
     record.write_text(json.dumps(data))
     result = run_loop(world)
     assert '"phase": "park"' in result.stdout and list(gh_state(world)["prs"]) == ["100"]
@@ -1396,6 +1399,12 @@ config["ok"] = config.get("ok", 99) - 1
 json.dump(config, open(os.path.join(root, "picker.json"), "w"))
 tasks = sys.argv[sys.argv.index("--tasks") + 1]
 items = json.load(open(tasks))["items"]
+if config.get("move"):
+    # The task list is republished meanwhile, the article at a new node, as ATLAS's moves keep article ids.
+    moved = json.load(open(config["move"]))
+    for item in moved["items"]:
+        item["node_id"] = "moved/" + item["node_id"]
+    json.dump(moved, open(config["move"], "w"))
 state = json.load(open(os.path.join(root, "gh-state.json")))
 taken = {}
 for item in items:
@@ -1428,6 +1437,18 @@ def test_an_older_claimant_the_picker_finds_past_the_first_thousand_merges_close
     assert gh_state(world)["prs"]["100"]["state"] == "CLOSED" and claim_refs(world) == []
 
 
+def test_the_final_check_reads_one_task_list_even_when_an_article_moves_meanwhile(world):
+    with_draft_claim(world)
+    with_picker(world)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"},
+         "picker": {"extra": {ARTICLE: [42]}, "move": str(world["root"] / "tasks.json")}}]))
+    result = run_loop(world)
+    # The picker names the older claimant by the node of the list it was given; the loop maps it from that list.
+    assert '"outcome": "claimed-by-older"' in result.stdout, result.stdout
+    assert gh_state(world)["prs"]["100"]["state"] == "CLOSED"
+
+
 def test_a_younger_claimant_does_not_close_the_draft(world):
     with_draft_claim(world)
     with_picker(world)
@@ -1441,7 +1462,7 @@ def test_a_younger_claimant_does_not_close_the_draft(world):
     assert [c["author"]["login"] for c in pr.get("comments", [])] == []
 
 
-def test_a_picker_failure_keeps_the_draft_and_its_proof_for_the_next_round(world):
+def test_a_picker_failure_leaves_the_proof_on_the_draft_for_the_next_round(world):
     with_draft_claim(world)
     # Two answers (the pick, and the check right after the draft opens), then a failure at the final check.
     with_picker(world, ok=2)
@@ -1449,17 +1470,44 @@ def test_a_picker_failure_keeps_the_draft_and_its_proof_for_the_next_round(world
         {"edit": {"Proof.md": "the proof\n"},
          "report": {"status": "done", "pr_title": "Prove the great result", "commit_message": "Prove it"}}]))
     result = run_loop(world)
-    assert '"outcome": "deferred"' in result.stdout, result.stdout
+    assert '"outcome": "pushed"' in result.stdout, result.stdout
     pr = gh_state(world)["prs"]["100"]
     assert pr["draft"] is True and pr.get("state", "OPEN") == "OPEN" and len(claim_refs(world)) == 1
-    pending = git(world["checkout"], "rev-parse", "refs/autoform-work/pending/100")
+    assert pr["title"] == "Prove the great result"  # the proof and its text are on the draft already
+    head = git(world["remotes"] / "octo" / "proj.git", "rev-parse", f"refs/heads/{pr['branch']}")
+    assert git(world["remotes"] / "octo" / "proj.git", "log", "-1", "--format=%s", head) == "Prove it"
     (world["root"] / "picker.json").write_text(json.dumps({"ok": 5}))
     result = run_loop(world)
     assert '"outcome": "pr-opened"' in result.stdout, result.stdout
     pr = gh_state(world)["prs"]["100"]
-    assert pr["draft"] is False and pr["title"] == "Prove the great result"
-    head = git(world["remotes"] / "octo" / "proj.git", "rev-parse", f"refs/heads/{pr['branch']}")
-    assert head == pending and len(agent_log(world)) == 1
+    assert pr["draft"] is False and len(agent_log(world)) == 1
+    assert git(world["remotes"] / "octo" / "proj.git", "rev-parse", f"refs/heads/{pr['branch']}") == head
+
+
+@pytest.mark.parametrize("change", ["promoted", "advanced"])
+def test_a_draft_holding_a_proof_that_someone_else_changed_is_left_to_the_operator(world, change):
+    with_draft_claim(world)
+    with_picker(world, ok=2)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"}}]))
+    run_loop(world)
+    pr = gh_state(world)["prs"]["100"]
+    state = gh_state(world)
+    if change == "promoted":
+        state["prs"]["100"]["draft"] = False
+    else:
+        work = world["root"] / "advance"
+        git(world["root"], "clone", "-q", str(world["remotes"] / "octo" / "proj.git"), str(work))
+        git(work, "checkout", "-q", pr["branch"])
+        git(work, "-c", "user.name=X", "-c", "user.email=x@example.invalid", "commit", "-q", "--allow-empty", "-m", "x")
+        git(work, "push", "-q", "origin", f"HEAD:{pr['branch']}")
+    set_gh_state(world, state)
+    (world["root"] / "picker.json").write_text(json.dumps({"ok": 5}))
+    run_loop(world, "--only", "author")
+    pr = gh_state(world)["prs"]["100"]
+    assert pr.get("state", "OPEN") == "OPEN" and pr["draft"] is (change != "promoted")
+    assert [c["author"]["login"] for c in pr.get("comments", [])] == []
+    assert json.loads((world["root"] / "state" / "prs" / "100.json").read_text())["needs_operator"]
 
 
 def test_one_pending_publication_is_recovered_per_round(world):
@@ -1582,7 +1630,7 @@ def test_a_draft_that_changes_between_the_text_and_the_ready_mark_is_left_to_the
     assert json.loads((world["root"] / "state" / "prs" / "100.json").read_text())["needs_operator"]
 
 
-def test_a_park_notice_waits_while_the_pull_request_is_queued(world):
+def test_a_park_that_cannot_land_is_dropped_and_never_lands_on_a_new_head(world):
     run_loop(world)
     state = gh_state(world)
     state["prs"]["100"]["comments"] = [{"databaseId": 71, "author": {"login": "alice", "__typename": "User"},
@@ -1590,13 +1638,43 @@ def test_a_park_notice_waits_while_the_pull_request_is_queued(world):
     set_gh_state(world, state)
     (world["root"] / "plan.json").write_text(json.dumps([
         {"report": {"status": "blocked", "notes": "too big"}, "queue_pr": "100"}]))
-    run_loop(world, "--only", "fix")
+    result = run_loop(world, "--only", "fix")
+    assert '"outcome": "moved"' in result.stdout, result.stdout
     assert [c["author"]["login"] for c in gh_state(world)["prs"]["100"]["comments"]] == ["alice"]
     record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
-    assert record["pending_park"] and not record.get("parked")
+    assert not record.get("parked") and "issue:71" not in record.get("handled", [])
+    # The pull request leaves the queue at a new head, and the comment is gone: nothing parks the new head.
+    work = world["root"] / "advance"
+    branch = gh_state(world)["prs"]["100"]["branch"]
+    git(world["root"], "clone", "-q", str(world["remotes"] / "octo" / "proj.git"), str(work))
+    git(work, "checkout", "-q", branch)
+    git(work, "-c", "user.name=O", "-c", "user.email=o@example.invalid", "commit", "-q", "--allow-empty", "-m", "x")
+    git(work, "push", "-q", "origin", f"HEAD:{branch}")
     state = gh_state(world)
     state["prs"]["100"]["in_queue"] = False
+    state["prs"]["100"]["comments"] = []
     set_gh_state(world, state)
+    run_loop(world, "--only", "fix")
+    assert gh_state(world)["prs"]["100"]["comments"] == []
+    assert not json.loads((world["root"] / "state" / "prs" / "100.json").read_text()).get("parked")
+
+
+def test_a_reply_the_outgoing_text_filter_refuses_parks_once_and_lets_other_jobs_run(world):
+    run_loop(world)
+    state = gh_state(world)
+    state["prs"]["100"]["comments"] = [{"databaseId": 71, "author": {"login": "alice", "__typename": "User"},
+                                        "createdAt": "2026-11-22T13:00:00Z", "body": "Which token?", "url": ""}]
+    set_gh_state(world, state)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"report": {"status": "reply", "reply": "This one: ghp_" + "c" * 36}}]))
     result = run_loop(world, "--only", "fix")
-    assert '"phase": "park"' in result.stdout, result.stdout
-    assert "It needs a person now" in gh_state(world)["prs"]["100"]["comments"][-1]["body"]
+    assert '"outcome": "parked"' in result.stdout and "ghp_" not in result.stdout + result.stderr, result.stdout
+    comments = gh_state(world)["prs"]["100"]["comments"]
+    assert "a reply was withheld by the outgoing-text filter" in comments[-1]["body"]
+    assert "ghp_" not in json.dumps(gh_state(world))
+    assert "ghp_" not in (world["root"] / "state" / "prs" / "100.json").read_text()
+    # The next round does not try again: it goes on to the author job (which finds no other task).
+    result = run_loop(world)
+    assert result.returncode == 0 and '"outcome": "no-free-task"' in result.stdout, result.stdout
+    assert len(agent_log(world)) == 2
+    assert len(gh_state(world)["prs"]["100"]["comments"]) == 2

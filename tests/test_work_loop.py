@@ -1222,7 +1222,7 @@ def test_the_picker_export_ignores_archive_attributes(tmp_path):
 
 
 @posix_only
-def test_a_parking_notice_that_fails_to_post_is_retried_not_forgotten(tmp_path):
+def test_a_parking_notice_that_fails_to_post_is_decided_again_and_a_changed_pull_request_is_not_parked(tmp_path):
     from autoform_cli.work_loop.github import GitHubError
 
     class FlakyGitHub:
@@ -1240,11 +1240,12 @@ def test_a_parking_notice_that_fails_to_post_is_retried_not_forgotten(tmp_path):
     worker.still = lambda pr, head, draft=False: ""
     with pytest.raises(GitHubError):
         worker.park({"number": 4, "head": "h"}, "why", public="a reason")
-    record = worker.state.pr_record(4)
-    assert record.get("pending_park") == "why" and not record.get("parked")
-    worker.park({"number": 4, "head": "h"}, "why", public="a reason")
-    record = worker.state.pr_record(4)
-    assert record.get("parked") == "why" and not record.get("pending_park") and FlakyGitHub.calls == 2
+    assert not worker.state.pr_record(4).get("parked")  # a later round decides afresh
+    assert worker.park({"number": 4, "head": "h"}, "why", public="a reason") is True
+    assert worker.state.pr_record(4).get("parked") == "why" and FlakyGitHub.calls == 2
+    # A pull request queued or changed meanwhile is not parked: the decision is dropped.
+    worker.still = lambda pr, head, draft=False: "it is in the merge queue"
+    assert worker.park({"number": 9, "head": "h"}, "why") is False and not worker.state.pr_record(9).get("parked")
 
 
 @posix_only
@@ -1716,6 +1717,8 @@ def test_a_draft_still_holds_its_task_unless_an_older_claim_takes_it(tmp_path):
     assert ours([], {tid: [100]}, {tid: ["2026-11-22T11:00:00Z"]})
     with pytest.raises(tasks.TaskError):
         ours([], None)  # the picker did not say who takes what
+    with pytest.raises(tasks.TaskError):
+        ours([], {})  # nor listed the task as free
 
 
 def test_base_failures_match_their_producer_and_a_fork_must_be_known(tmp_path):
@@ -1729,3 +1732,27 @@ def test_base_failures_match_their_producer_and_a_fork_must_be_known(tmp_path):
              "reviews": [{"author": "carol", "author_type": "User", "state": "APPROVED", "commit": "h1"}]}
     assert worker.handoff_approver(value, verdict) is None
     assert worker.handoff_approver({**value, "head_repository": "alice/r"}, verdict) == "carol"
+
+
+def test_the_picker_and_the_loop_read_one_task_list(tmp_path):
+    listed = tmp_path / "tasks.json"
+    listed.write_text(json.dumps({"commit": "c1", "items": [TASK]}))
+    script = tmp_path / "pick.py"
+    script.write_text(textwrap.dedent("""\
+        import json, sys
+        args = sys.argv[1:]
+        source = args[args.index("--tasks") + 1] if "--tasks" in args else sys.argv[0].replace("pick.py", "tasks.json")
+        data = json.load(open(source))
+        rows = json.loads(open(sys.argv[0].replace("pick.py", "rows.json")).read())
+        print(json.dumps({"tasks": source, "commit": data["commit"], "next": [], "taken_by": rows}))
+        """))
+    (tmp_path / "rows.json").write_text(json.dumps([{"node_id": TASK["node_id"], "pull_requests": [7]}]))
+
+    def load(**profile):
+        return tasks.load_tasks(Profile(task_command=(sys.executable, str(script)), tasks_option="--tasks", **profile),
+                                tmp_path, tasks_override=None, env=dict(os.environ), open_pulls=lambda: [])
+
+    assert load(task_source=str(listed)).claims == {TASK["article_id"]: [7]}
+    assert load().claims == {TASK["article_id"]: [7]}  # no source: the picker's list, read again, must match it
+    (tmp_path / "rows.json").write_text(json.dumps([{"node_id": "elsewhere", "pull_requests": [7]}]))
+    assert load(task_source=str(listed)).claims is None  # a claimant the list does not hold: unknown

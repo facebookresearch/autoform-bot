@@ -22,7 +22,7 @@ PROJECT_PROFILE = Path(".autoform") / "work.toml"
 _BUILT_IN = Path(__file__).resolve().parent / "profiles"
 _PHASES = ("statement", "proof")
 _SECTIONS: dict[str, frozenset[str]] = {
-    "tasks": frozenset({"command", "tasks_option", "taken_module", "phases", "claims_repo", "claim_issues"}),
+    "tasks": frozenset({"command", "tasks_option", "source", "taken_module", "phases", "claims_repo", "claim_issues"}),
     "verify": frozenset({"commands", "publish_check", "publish_check_public", "statement_fidelity", "forbidden"}),
     "pull_request": frozenset({"branch_prefix", "body_lines", "blueprint", "claim"}),
     "review": frozenset({"bot", "markers", "checks", "guide", "claim", "skip_paths", "skip_trailers", "max_lines"}),
@@ -43,6 +43,8 @@ class Profile:
     source: str = "generic defaults"
     task_command: tuple[str, ...] | None = None
     tasks_option: str | None = None
+    #: The task list the command reads, read once per run and passed to it through ``tasks_option``.
+    task_source: str | None = None
     taken_module: str | None = None
     phases: tuple[str, ...] = _PHASES
     claims_repo: str | None = None
@@ -159,6 +161,7 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
         source=source,
         task_command=None if task_command is None else _command(task_command, f"{source}: [tasks] command"),
         tasks_option=optional_string(tasks, "tasks_option", "[tasks] tasks_option"),
+        task_source=optional_string(tasks, "source", "[tasks] source"),
         taken_module=optional_string(tasks, "taken_module", "[tasks] taken_module"),
         phases=phases,
         claims_repo=optional_string(tasks, "claims_repo", "[tasks] claims_repo"),
