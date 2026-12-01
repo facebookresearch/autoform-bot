@@ -1071,6 +1071,63 @@ def test_the_review_search_pages_past_pull_requests_others_engaged_with(world):
     assert 50 in gh_state(world)["search_pages"]
 
 
+def review_records(world) -> dict[int, dict]:
+    root = world["root"] / "state" / "reviews" / "up__proj" / "octo"
+    return {int(path.stem): json.loads(path.read_text()) for path in root.glob("*.json")}
+
+
+def test_a_worker_slot_holds_one_review_claim_at_a_time_and_names_itself_in_it(world):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    other_pull_request(world, 7)
+    other_pull_request(world, 8)
+    (world["root"] / "plan.json").write_text(json.dumps([approve(), approve()]))
+    result = run_loop(world, "--only", "review")
+    assert '"pr": 7' in result.stdout and '"outcome": "reviewed"' in result.stdout, result.stdout
+    site = (world["root"] / "state" / "site-id").read_text().strip()
+    claim = gh_state(world)["prs"]["7"]["comments"][0]["body"]
+    assert f"Worker: `octo-{site}-w1`." in claim and f'"worker":"octo-{site}-w1"' in claim
+    assert review_records(world)[7]["worker"] == f"octo-{site}-w1"
+    # Nothing is due on #7, and the slot claims nothing else while it holds that claim.
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "idle"' in result.stdout and not gh_state(world)["prs"]["8"].get("comments")
+    # Once #7 closes, the slot is free again: it claims and reviews #8.
+    state = gh_state(world)
+    state["prs"]["7"]["state"] = "CLOSED"
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "review")
+    assert '"pr": 8' in result.stdout and '"outcome": "reviewed"' in result.stdout, result.stdout
+    assert review_records(world)[7]["closed"] == "closed" and len(agent_log(world)) == 2
+
+
+def test_a_claim_is_left_to_its_running_slot_and_taken_over_from_a_stopped_one(world):
+    import fcntl
+
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    head = other_pull_request(world, 8)
+    other_pull_request(world, 7)
+    run_loop(world, "--only", "fix")  # makes the state directory and its site id
+    site = (world["root"] / "state" / "site-id").read_text().strip()
+    root = world["root"] / "state" / "reviews" / "up__proj" / "octo"
+    root.mkdir(parents=True)
+    (root / "8.json").write_text(json.dumps({
+        "number": 8, "claimed_at": "2026-11-21T00:00:00Z", "claim_comment": "issue:1", "reviewed_head": head,
+        "seen": [], "worker": f"octo-{site}-w2"}))
+    (world["root"] / "plan.json").write_text(json.dumps([approve()]))
+    with open(world["root"] / "state" / "locks" / "slot-2.lock", "a+") as slot:
+        fcntl.flock(slot, fcntl.LOCK_EX)  # a worker runs in slot 2
+        result = run_loop(world, "--only", "review")
+    assert '"pr": 7' in result.stdout and '"outcome": "reviewed"' in result.stdout, result.stdout
+    assert review_records(world)[8]["worker"] == f"octo-{site}-w2"
+    state = gh_state(world)
+    state["prs"]["7"]["state"] = "CLOSED"
+    set_gh_state(world, state)
+    run_loop(world, "--only", "review")
+    assert review_records(world)[8]["worker"] == f"octo-{site}-w1"
+    assert [row["pr"] for row in events(world) if row["event"] == "review-adopted"] == [8]
+
+
 def test_a_codex_worker_leaves_the_review_job_out(world):
     seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
     reviewing(world)

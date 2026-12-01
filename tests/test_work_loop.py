@@ -436,7 +436,8 @@ def test_review_records_belong_to_one_repository_and_login(tmp_path):
     other = make_worker(tmp_path, login="you")
     third = make_worker(tmp_path, login="me", repository="o/other")
     first.update_review(7, claimed_at="2026-01-01T00:00:00Z")
-    assert first.claimed() == [7] and other.claimed() == [] and third.claimed() == []
+    assert [record["number"] for record in first.claimed()] == [7]
+    assert other.claimed() == [] and third.claimed() == []
 
 
 def test_codeowners_rules_match_as_github_does_and_the_last_match_wins():

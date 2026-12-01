@@ -179,29 +179,29 @@ reviews change, or after an hour.
 ## Reviewing
 
 With `[review] guide`, the files a review follows, a round with nothing to fix
-or queue reviews one pull request against the base branch: first one this
-login claimed, at a new head or after its author wrote, then the oldest that
-is ready, whose required checks passed, that nobody but its author and bots has
-reviewed or commented on, that changes at most `max_lines` lines and no
-`skip_paths` path, and none of whose commits this login authored, co-authored
-or committed. A paged GitHub search finds them; data GitHub gives in part rules
-a pull request out. The worker claims it with one comment, the profile's
-`claim` text with the loop's marker, and keeps the claim in its state until the
-pull request closes, holding at most `--max-open-prs` at once; anyone who took
-part first, or at once, wins. Each head is checked again before it is reviewed
-and before anything is posted.
+or queue reviews one pull request against the base branch. A worker slot holds
+one review claim at a time, as a reviewer works on nothing else meanwhile: it
+reviews each new head and answers the author (a reply or an updated verdict)
+until the pull request closes or you delete its record under `reviews/`; a free
+slot takes over a claim left by a slot no worker runs. Only then does it claim
+the oldest ready pull request whose required checks passed, that nobody but its
+author and bots has reviewed or commented on, that changes at most `max_lines`
+lines and no `skip_paths` path, and none of whose commits this login authored,
+co-authored or committed (a paged search finds them; partial data rules one
+out). Its claim is one comment: the profile's `claim` text, the worker's id and
+the loop's marker; anyone who took part first, or at once, wins. Each head is
+checked again before it is reviewed and before anything is posted.
 
 The review agent, Claude Code only, runs with web search and fetch as its only
 tools, in an empty directory, without credentials, settings, hooks, skills or
 MCP servers; a run that reports other tools gets nothing posted. Its prompt
-holds the guide and the pins from the base branch, the profile's instructions
-as the base branch has them, then the diff, the changed files and the pull
-request's text and comments as marked data. The loop posts one review pinned to
-the head, saying that an agent wrote it: Approve ending `Verdict: approved`, or
-Request changes ending `Verdict: change requested`; a Comment review where the
-base branch's CODEOWNERS names this account for a changed file, directly or
-through a team (one it cannot read counts). After its author writes, the agent
-replies or updates its verdict. Its marker keeps a text from being posted twice,
+holds the guide, the pins and the profile's instructions from the base branch,
+then the diff, the changed files and the pull request's text and comments as
+marked data. The loop posts one review pinned to the head, saying that an agent
+wrote it: Approve ending `Verdict: approved`, or Request changes ending
+`Verdict: change requested`; a Comment review where the base branch's
+CODEOWNERS names this account for a changed file, directly or through a team
+(one it cannot read counts). Its marker keeps a text from being posted twice,
 and it must pass the publication check. Once this account commits to the pull
 request, the loop says so once and stops reviewing it.
 

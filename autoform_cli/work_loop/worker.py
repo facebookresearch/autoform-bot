@@ -424,13 +424,15 @@ class Worker:
             review["summary"] = "off: a review needs Claude Code, which can run with web tools only; Codex cannot"
         else:
             try:
-                claimed, found = self.claimed(), self.review_candidates(max_age=0)
+                claims, found = self.claimed(), self.review_candidates(max_age=0)
             except (GitHubError, GitError) as error:
                 review["summary"] = f"unknown: {str(error)[:200]}"
             else:
+                claimed = [int(record["number"]) for record in claims]  # type: ignore[call-overload]
                 review.update(claimed=claimed, available=found)
+                held = ", ".join(f"#{record['number']} by {record.get('worker') or 'a stopped worker'}" for record in claims)
                 review["summary"] = (
-                    f"{len(claimed)} claimed (a new head or an author's reply is reviewed first); "
+                    (f"claimed: {held} (one per worker slot, followed until it closes); " if claims else "")
                     + (f"next to claim: #{found[0]}, the oldest ready pull request nobody else engaged with"
                        if found else "nothing new to claim")
                 )
@@ -1156,32 +1158,68 @@ class Worker:
             self.state.write_json(self.review_root / f"{number}.json", record)
             return record
 
-    def claimed(self) -> list[int]:
-        """The pull requests this login claimed the review of and has not seen close, oldest claim first."""
+    def claimed(self) -> list[dict[str, object]]:
+        """The open review claims of this login in this repository, oldest first, each with the worker slot that
+        holds it."""
 
         records = [self.state.read_json(path, {}) for path in self.review_root.glob("*.json")]
         live = [record for record in records if isinstance(record, dict) and isinstance(record.get("number"), int)
                 and record.get("claimed_at") and not record.get("closed") and not record.get("stopped")]
-        return [int(record["number"]) for record in sorted(live, key=lambda record: str(record["claimed_at"]))]
+        return sorted(live, key=lambda record: str(record["claimed_at"]))
+
+    def slot_claim(self) -> int | None:
+        """The pull request whose review this worker slot holds: its own claim, else the oldest claim a slot
+        that no running worker holds left behind; ``None`` when the slot holds none."""
+
+        with self.state.lock("review-slots"):
+            claims = self.claimed()
+            for record in claims:
+                if record.get("worker") == self.s.worker_id:
+                    return int(record["number"])  # type: ignore[call-overload]
+            prefix = f"{self.site}-w"
+            for record in claims:
+                worker = str(record.get("worker") or "")
+                index = worker[len(prefix):] if worker.startswith(prefix) else ""
+                if not index.isdigit() or self.state.slot_free(int(index)):
+                    self.update_review(int(record["number"]), worker=self.s.worker_id)  # type: ignore[call-overload]
+                    self.state.event("review-adopted", pr=record["number"], previous=worker or None)
+                    return int(record["number"])  # type: ignore[call-overload]
+        return None
 
     def review(self) -> dict[str, object] | None:
-        """The review job: first the pull requests this login claimed, when a new head or the author's reply is
-        due, then one nobody but its author and bots has engaged with; ``None`` when there is nothing to do."""
+        """The review job. A worker slot holds one review claim at a time, as a reviewer works on nothing else
+        meanwhile: it follows that pull request, reviewing a new head or answering its author, until it closes
+        (or this login commits to it), and only then claims the oldest pull request nobody but its author and
+        bots has engaged with. ``None`` when there is nothing to do."""
 
-        claimed = self.claimed()
-        # Each claimed review is followed until its pull request closes: at most --max-open-prs at once.
-        fresh = self.review_candidates() if len(claimed) < self.s.max_open_prs else []
-        now = time.time()
-        for mine, numbers in ((True, [n for n in claimed if self._quiet.get(n, 0.0) <= now]), (False, fresh)):
-            for number in numbers:
-                with self.state.try_lock(f"review-{number}") as held:
-                    if not held:
-                        continue
-                    result = self.review_claimed(number) if mine else self.review_new(number)
-                if result is not None:
-                    return result
-                if mine:
+        number = self.slot_claim()
+        if number is not None:
+            if self._quiet.get(number, 0.0) > time.time():
+                return None
+            with self.state.try_lock(f"review-{number}") as held:
+                result = self.review_claimed(number) if held else None
+            if result is not None:
+                return result
+            following = self.slot_claim()
+            if following is not None:
+                if following == number:
                     self._quiet[number] = time.time() + QUIET_SECONDS
+                return None  # still held, or another left behind: the next round follows it
+        for number in self.review_candidates():
+            with self.state.try_lock(f"review-{number}") as held:
+                result = self.review_new(number) if held else None
+            if result is not None:
+                return result
+        return None
+
+    def claim_of(self, pr: Mapping[str, object]) -> Mapping[str, object] | None:
+        """This login's review claim comment on ``pr``, from any of the state directory's worker slots."""
+
+        for comment in pr.get("comments") or []:  # type: ignore[union-attr]
+            found = parse_marker(comment.get("body"))
+            if (comment.get("kind") == "comment" and str(comment.get("author") or "").lower() == self.s.login.lower()
+                    and found.get("review") == "claim" and found.get("site") == self.site):
+                return comment
         return None
 
     def review_candidates(self, limit: int = 5, max_age: float = TASKS_SECONDS) -> list[int]:
@@ -1227,15 +1265,14 @@ class Worker:
         if self.s.dry_run:
             return self.review_head(pr, {}, mode="review", to="")
         out: dict[str, object] = {"phase": "review", "pr": number}
-        # Recorded before the claim goes out: from here this login treats the review as its own.
-        self.update_review(number, claimed_at=utc_now(), claim_head=pr["head"])
-        if not self.posted(pr, review="claim", site=self.site):
-            self.github.comment(self.s.repository, number, self.profile.review_claim.strip() + "\n\n"
-                                + marker({"review": "claim", "site": self.site}))
+        # Recorded before the claim goes out: from here this worker slot treats the review as its own.
+        self.update_review(number, claimed_at=utc_now(), claim_head=pr["head"], worker=self.s.worker_id)
+        if self.claim_of(pr) is None:
+            self.github.comment(self.s.repository, number,
+                                f"{self.profile.review_claim.strip()}\n\nWorker: `{self.s.worker_id}`.\n\n"
+                                + marker({"review": "claim", "site": self.site, "worker": self.s.worker_id}))
         fresh = self.github.pull_request(self.s.repository, number)
-        claim = next((comment for comment in fresh.get("comments") or []  # type: ignore[union-attr]
-                      if comment.get("kind") == "comment" and str(comment.get("author") or "").lower() == self.s.login.lower()
-                      and parse_marker(comment.get("body")) == {"review": "claim", "site": self.site}), None)
+        claim = self.claim_of(fresh)
         if claim is None:
             if fresh.get("conversation_complete"):
                 # The claim never landed: the pull request is free again, for this login as for anyone.
@@ -1286,9 +1323,7 @@ class Worker:
             return None
         if not record.get("claim_comment") and not self.s.dry_run:
             # A claim whose post failed or was never seen: confirmed on GitHub, or the record goes.
-            claim = next((comment for comment in pr.get("comments") or []  # type: ignore[union-attr]
-                          if str(comment.get("author") or "").lower() == self.s.login.lower()
-                          and parse_marker(comment.get("body")) == {"review": "claim", "site": self.site}), None)
+            claim = self.claim_of(pr)
             if claim is None:
                 if pr.get("conversation_complete"):
                     (self.review_root / f"{number}.json").unlink(missing_ok=True)
