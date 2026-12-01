@@ -1,6 +1,6 @@
 - **The work loop checks merge-readiness, reviews and claims with drafts.**
   Each round of `autoform work run` does the first job that applies, of those
-  `--only` and `--skip` leave it, and ends with its first write: fix one of the
+  `--only` and `--skip` leave it, one job per round: fix one of the
   loop's pull requests (never while it is in the merge queue; only required
   checks are repaired or waited for, and an approval's text asks for nothing),
   check one, review someone else's, or author a task. A profile, read from the
@@ -17,4 +17,5 @@
   tasks that recent open claim issues name. Bare `autoform work`
   (`work dashboard`) shows what each job would do now, and `autoform work
   doctor` checks `gh`, Git, the agents, Lean, the profile and the fork, giving
-  each fix. Text that looks like a token or a private key is never sent (#870).
+  each fix. A finite pattern filter refuses outgoing text that looks like a token
+  or a private key (#870).

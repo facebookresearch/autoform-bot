@@ -24,8 +24,8 @@ WAITING = frozenset({"ACTION_REQUIRED"})
 
 @dataclass(frozen=True, slots=True)
 class CheckSummary:
-    """The latest checks of a head by outcome, as labels (``workflow / name``); ``failed_names`` holds the
-    failed checks' own names, which is what the base branch's failures are compared on."""
+    """The latest checks of a head by outcome, as labels (``workflow / name``); ``failed_keys`` holds the failed
+    checks' keys (workflow, name, app), which the base branch's failures are compared on."""
 
     pending: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
@@ -33,7 +33,7 @@ class CheckSummary:
     waiting: tuple[str, ...] = ()
     passed: tuple[str, ...] = ()
     missing_required: tuple[str, ...] = ()
-    failed_names: tuple[str, ...] = ()
+    failed_keys: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +92,7 @@ def summarize_checks(
 
     ignored = set(ignore)
     buckets: dict[str, list[str]] = {"pending": [], "failed": [], "cancelled": [], "waiting": [], "passed": []}
-    failed_names: list[str] = []
+    failed_keys: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     for key, check in sorted(latest_checks(pr).items()):
         if key[1] in ignored or key in ignored:
@@ -109,7 +109,7 @@ def summarize_checks(
             bucket = "waiting"
         else:
             bucket = "failed"
-            failed_names.append(key[1])
+            failed_keys.append(key)
         buckets[bucket].append(check_label(key))
     # A required check is ``name`` or ``(name, app id)``: then only a run by that GitHub App counts.
     producers: dict[str, set[object]] = {}
@@ -120,7 +120,7 @@ def summarize_checks(
         if name not in ignored and (name not in seen or (app is not None and app not in producers.get(name, set())))
     }))
     return CheckSummary(**{name: tuple(values) for name, values in buckets.items()}, missing_required=missing,
-                        failed_names=tuple(failed_names))
+                        failed_keys=tuple(failed_keys))
 
 
 def review_verdict(
@@ -219,7 +219,7 @@ def next_action(
     review_bot: str | None,
     review_markers: Iterable[str] = (),
     review_checks: Iterable[str] = (),
-    base_failures: Iterable[str] = (),
+    base_failures: Iterable[object] = (),
     bots: Iterable[str] = (),
     max_repairs: int = 3,
     max_merges: int = 5,
@@ -259,8 +259,10 @@ def next_action(
     # bot's own checks are never repaired (its verdict stands for them) but must pass to merge.
     advisory = advisory_checks(pr, required, review_checks)
     repairable = summarize_checks(pr, required=required, ignore=[*review_checks, *advisory])
+    # A failure on the base branch is a check name, or (name, app id) for the producer that reported it there.
     red_on_base = set(base_failures)
-    failing = [label for label, name in zip(repairable.failed, repairable.failed_names) if name not in red_on_base]
+    failing = [label for label, key in zip(repairable.failed, repairable.failed_keys)
+               if key[1] not in red_on_base and (key[1], key[2]) not in red_on_base]
     if failing and f"ci:{head}" not in handled:
         if repairs >= max_repairs:
             return Action("park", f"checks still fail after {repairs} repair rounds: {', '.join(failing)}")

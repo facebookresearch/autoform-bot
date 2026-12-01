@@ -88,6 +88,21 @@ def required_green(pr: Mapping[str, object], required: Iterable[str | tuple[str,
     return True
 
 
+def lasting_problem(pr: Mapping[str, object], *, base: str, max_lines: int | None) -> str:
+    """What keeps this head from review for good, unlike a draft, pending checks or a queue entry: it targets
+    another branch, or changes more lines than the limit (or GitHub gives no size); ``""`` otherwise."""
+
+    if str(pr.get("base") or "") != base:
+        return f"it targets {pr.get('base')}, not {base}"
+    if max_lines is not None:
+        if pr.get("additions") is None or pr.get("deletions") is None:
+            return "GitHub gives no size for it"
+        lines = int(pr["additions"]) + int(pr["deletions"])  # type: ignore[arg-type]
+        if lines > max_lines:
+            return f"it changes {lines} lines, over the limit of {max_lines}"
+    return ""
+
+
 def pick_problem(pr: Mapping[str, object], *, login: str, base: str, max_lines: int | None,
                  required: Iterable[str | tuple[str, int | None]] | None, claimed: bool) -> str:
     """Why this account may not review ``pr``'s head now, or ``""``. A pull request it has not claimed must also
@@ -97,18 +112,13 @@ def pick_problem(pr: Mapping[str, object], *, login: str, base: str, max_lines: 
         return "closed"
     if pr.get("draft"):
         return "a draft"
-    if str(pr.get("base") or "") != base:
-        return f"targets {pr.get('base')}, not {base}"
     if _login(pr.get("author")) == login.lower():
         return "this account opened it"
     if pr.get("in_merge_queue"):
         return "in the merge queue"
-    if max_lines is not None:
-        if pr.get("additions") is None or pr.get("deletions") is None:
-            return "GitHub gave no size"
-        lines = int(pr["additions"]) + int(pr["deletions"])  # type: ignore[arg-type]
-        if lines > max_lines:
-            return f"{lines} changed lines, over the limit of {max_lines}"
+    lasting = lasting_problem(pr, base=base, max_lines=max_lines)
+    if lasting:
+        return lasting
     if not claimed:
         taken = engaged(pr)
         if taken:

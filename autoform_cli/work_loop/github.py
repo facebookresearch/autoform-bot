@@ -356,8 +356,9 @@ class GitHub:
             required.update((str(name), None) for name in status.get("contexts") or [])
         return frozenset(required)
 
-    def failed_checks_on(self, repository: str, commit: str) -> frozenset[str]:
-        """Names of the checks that completed with a failure on ``commit``, such as the base branch's tip."""
+    def failed_checks_on(self, repository: str, commit: str) -> frozenset[tuple[str, str]]:
+        """The checks that completed with a failure on ``commit``, such as the base branch's tip, as (name, app
+        id), the producer they compare on."""
 
         try:
             data = self.api(f"repos/{repository}/commits/{commit}/check-runs?per_page=100")
@@ -365,7 +366,7 @@ class GitHub:
             return frozenset()
         runs = data.get("check_runs", []) if isinstance(data, dict) else []
         return frozenset(
-            str(item.get("name"))
+            (str(item.get("name")), str((item.get("app") or {}).get("id") or ""))
             for item in runs
             if isinstance(item, dict) and item.get("status") == "completed"
             and item.get("conclusion") in ("failure", "timed_out", "startup_failure")
@@ -513,18 +514,6 @@ class GitHub:
         except GitHubError:
             return None
         return isinstance(data, dict) and data.get("state") == "active"
-
-    def merged_pull_request_texts(self, repository: str, days: int = 3) -> list[dict[str, object]]:
-        """The pull requests merged in the last ``days`` days, shaped as :meth:`open_pull_request_texts` (a task
-        list published before they merged still lists their tasks)."""
-
-        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
-        return [{"number": node.get("number"), "title": node.get("title") or "", "body": node.get("body") or "",
-                 "body_html": node.get("bodyHTML"), "branch": node.get("headRefName") or "",
-                 "created_at": node.get("createdAt") or ""}
-                for node in self.search(f"repo:{repository} is:pr is:merged merged:>={since}",
-                                        "... on PullRequest{number title body bodyHTML headRefName createdAt}",
-                                        page=100, complete=True)]
 
     def open_pull_request_texts(self, repository: str) -> list[dict[str, object]]:
         """Number, title, body (and as GitHub renders it), and branch of every open pull request (the generic taken

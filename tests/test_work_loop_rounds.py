@@ -196,6 +196,7 @@ if m and method == "PATCH":
     pr.update({key: value for key, value in body.items() if key in ("title", "body")})
     if body.get("state") == "closed":
         pr["state"] = "CLOSED"
+    pr.update(state.pop("after_patch", {}))  # someone changes it meanwhile
     out({"number": int(m.group(1))})
 if path.startswith("repos/up/proj/actions/runs?event=merge_group"):
     out({"workflow_runs": state.get("merge_group_runs", [])})
@@ -250,6 +251,9 @@ if step.get("die"):
     # The worker's process dies mid-attempt, as when its machine stops.
     os.kill(os.getppid(), 9)
     sys.exit(1)
+if step.get("picker"):
+    with open(os.path.join(os.path.dirname(os.environ["FAKE_GH_STATE"]), "picker.json"), "w") as f:
+        json.dump(step["picker"], f)
 if step.get("queue_pr"):
     # Someone queues the pull request while the agent works.
     with open(os.environ["FAKE_GH_STATE"]) as f:
@@ -756,8 +760,8 @@ def test_the_queue_job_hands_off_a_fork_s_approved_head_once_and_never_queues_it
     assert len(comments) == 1
     assert comments[0]["body"].startswith(
         f"This pull request comes from a fork, so its author cannot queue it. Its head `{head}` has an approval from "
-        "carol; a maintainer can check it with `python3 ")
-    assert "and queue it if it passes." in comments[0]["body"]
+        "carol; a maintainer can run `python3 ")
+    assert "and follow the fork hand-check procedure before queueing." in comments[0]["body"]
     # Another approval makes the job look again, but one handoff is enough for a head.
     state = gh_state(world)
     state["prs"]["100"]["reviews"].append(person_review("APPROVED", who="dave", rid=57))
@@ -771,6 +775,8 @@ def test_the_queue_job_hands_off_a_fork_s_approved_head_once_and_never_queues_it
                                     {"ready": "yes", "checks": []},
                                     {"ready": True, "checks": [], "head": "f" * 40},
                                     {"ready": False, "checks": [{"name": "fork"}]},
+                                    {"ready": False, "checks": []},
+                                    {"ready": True, "checks": [{"name": "fork", "ok": False}]},
                                     {**NOT_READY, "only": ["fork"]}])
 def test_a_verdict_that_is_incomplete_or_about_another_head_hands_off_nothing(world, output):
     log = with_queue(world, NOT_READY)
@@ -1379,18 +1385,68 @@ def test_an_expired_claim_issue_claims_nothing(world):
     assert list(gh_state(world)["prs"]) == ["100"]
 
 
-def test_a_task_a_pull_request_merged_before_the_task_list_refreshed_is_not_handed_in(world):
+PICKER = r"""#!/usr/bin/env python3
+import json, os, sys
+root = os.path.dirname(os.path.abspath(__file__))
+config = json.load(open(os.path.join(root, "picker.json")))
+if config.get("ok", 99) <= 0:
+    sys.stderr.write("GitHub search failed\n")
+    sys.exit(1)
+config["ok"] = config.get("ok", 99) - 1
+json.dump(config, open(os.path.join(root, "picker.json"), "w"))
+tasks = sys.argv[sys.argv.index("--tasks") + 1]
+items = json.load(open(tasks))["items"]
+state = json.load(open(os.path.join(root, "gh-state.json")))
+taken = {}
+for item in items:
+    numbers = [int(pr["number"]) for pr in state["prs"].values()
+               if pr.get("state", "OPEN") == "OPEN" and item["article_id"] in pr.get("body", "")]
+    numbers += config.get("extra", {}).get(item["article_id"], [])
+    if numbers:
+        taken[item["node_id"]] = numbers
+print(json.dumps({"tasks": tasks, "next": [item for item in items if item["node_id"] not in taken],
+                  "taken": len(taken), "taken_by": [{"node_id": k, "pull_requests": v} for k, v in taken.items()]}))
+"""
+
+
+def with_picker(world, **config) -> None:
+    (world["root"] / "picker.py").write_text(PICKER)
+    (world["root"] / "picker.json").write_text(json.dumps(config))
+    profile_key(world, "tasks", f'command = ["python3", "{world["root"] / "picker.py"}"]\ntasks_option = "--tasks"')
+
+
+def test_a_claimant_the_picker_finds_past_the_first_thousand_merges_closes_the_draft(world):
     with_draft_claim(world)
-    state = gh_state(world)
-    state["prs"]["60"] = {"number": 60, "title": "Prove it", "body": f"Tasks: {ARTICLE}", "branch": "theirs",
-                          "author": "bob", "url": "", "created_at": "2026-11-01T00:00:00Z", "state": "MERGED",
-                          "merged_at": "2026-12-01T00:00:00Z"}
-    set_gh_state(world, state)
+    # The project's picker enumerates merges past GitHub's 1,000-result search cap, as atlas-lean's does: here a
+    # pull request merged among the first of 2,623, which a capped search would never reach.
+    with_picker(world)
     (world["root"] / "plan.json").write_text(json.dumps([
-        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"}}]))
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"},
+         "picker": {"extra": {ARTICLE: [2623]}}}]))
     result = run_loop(world)
     assert '"outcome": "claimed-by-older"' in result.stdout, result.stdout
-    assert gh_state(world)["prs"]["101"]["state"] == "CLOSED" and claim_refs(world) == []
+    assert gh_state(world)["prs"]["100"]["state"] == "CLOSED" and claim_refs(world) == []
+
+
+def test_a_picker_failure_keeps_the_draft_and_its_proof_for_the_next_round(world):
+    with_draft_claim(world)
+    # Two answers (the pick, and the check right after the draft opens), then a failure at the final check.
+    with_picker(world, ok=2)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"},
+         "report": {"status": "done", "pr_title": "Prove the great result", "commit_message": "Prove it"}}]))
+    result = run_loop(world)
+    assert '"outcome": "deferred"' in result.stdout, result.stdout
+    pr = gh_state(world)["prs"]["100"]
+    assert pr["draft"] is True and pr.get("state", "OPEN") == "OPEN" and len(claim_refs(world)) == 1
+    pending = git(world["checkout"], "rev-parse", "refs/autoform-work/pending/100")
+    (world["root"] / "picker.json").write_text(json.dumps({"ok": 5}))
+    result = run_loop(world)
+    assert '"outcome": "pr-opened"' in result.stdout, result.stdout
+    pr = gh_state(world)["prs"]["100"]
+    assert pr["draft"] is False and pr["title"] == "Prove the great result"
+    head = git(world["remotes"] / "octo" / "proj.git", "rev-parse", f"refs/heads/{pr['branch']}")
+    assert head == pending and len(agent_log(world)) == 1
 
 
 def test_one_pending_publication_is_recovered_per_round(world):
@@ -1421,3 +1477,113 @@ def test_a_pull_request_text_holding_a_secret_never_leaves_the_machine(world):
     assert '"outcome": "withheld"' in result.stdout and "ghp_" not in result.stdout, result.stdout
     assert gh_state(world)["prs"] == {}
     assert not [call for call in gh_state(world)["calls"] if "markdown" in call]
+
+
+def test_a_fix_and_its_reply_go_out_once_and_the_agent_runs_once(world):
+    run_loop(world)
+    state = gh_state(world)
+    state["prs"]["100"]["comments"] = [{"databaseId": 71, "author": {"login": "alice", "__typename": "User"},
+                                        "createdAt": "2026-11-22T13:00:00Z", "body": "Rename it.", "url": ""}]
+    set_gh_state(world, state)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "renamed\n"}, "report": {"status": "done", "commit_message": "Rename",
+                                                         "reply": "Renamed, as you asked."}}]))
+    result = run_loop(world, "--only", "fix")
+    assert '"outcome": "answered"' in result.stdout, result.stdout
+    replies = [c for c in gh_state(world)["prs"]["100"]["comments"] if c["author"]["login"] == "octo"]
+    assert len(replies) == 1 and replies[0]["body"].startswith("Renamed, as you asked.")
+    runs = len(agent_log(world))
+    run_loop(world, "--only", "fix")
+    assert len(agent_log(world)) == runs
+    assert len([c for c in gh_state(world)["prs"]["100"]["comments"] if c["author"]["login"] == "octo"]) == 1
+
+
+def test_a_reply_that_could_not_go_out_is_posted_next_round_without_the_agent(world):
+    run_loop(world)
+    state = gh_state(world)
+    state["prs"]["100"]["comments"] = [{"databaseId": 71, "author": {"login": "alice", "__typename": "User"},
+                                        "createdAt": "2026-11-22T13:00:00Z", "body": "Why?", "url": ""}]
+    set_gh_state(world, state)
+    # The agent answers without a change; the pull request is queued meanwhile, so the reply waits.
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"report": {"status": "reply", "reply": "Because the source says so."}, "queue_pr": "100"}]))
+    result = run_loop(world, "--only", "fix")
+    assert '"outcome": "reply-pending"' in result.stdout, result.stdout
+    assert [c["author"]["login"] for c in gh_state(world)["prs"]["100"]["comments"]] == ["alice"]
+    state = gh_state(world)
+    state["prs"]["100"]["in_queue"] = False
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "fix")
+    assert '"outcome": "answered"' in result.stdout, result.stdout
+    assert len(agent_log(world)) == 2  # the first round's authoring run and the one answer
+    assert gh_state(world)["prs"]["100"]["comments"][-1]["body"].startswith("Because the source says so.")
+
+
+@pytest.mark.parametrize("case", ["binary", "not utf-8"])
+def test_the_review_job_leaves_a_head_with_a_file_it_cannot_read(world, case):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    other_pull_request(world)
+    work = world["root"] / "other-7"
+    (work / "Data.bin").write_bytes(b"\x00\x01\x02" if case == "binary" else "caf\xe9".encode("latin-1"))
+    git(work, "add", "-A")
+    git(work, "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid", "commit", "-q", "-m", "data")
+    git(work, "push", "-q", "origin", "HEAD:refs/pull/7/head")
+    state = gh_state(world)
+    state["prs"]["7"]["files"] = ["Data.bin", "Other.md"]
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "idle"' in result.stdout and agent_log(world) == []
+    assert not gh_state(world)["prs"]["7"].get("comments")
+    reason = [row["reason"] for row in events(world) if row["event"] == "review-skipped"][-1]
+    assert reason.startswith("Data.bin cannot be read as text")
+
+
+def test_a_claimed_pull_request_that_grows_past_the_limit_is_released_and_frees_the_slot(world):
+    seed_main(world, {"REVIEWING.md": "Review adversarially.\n"})
+    reviewing(world)
+    other_pull_request(world)
+    (world["root"] / "plan.json").write_text(json.dumps([approve()]))
+    run_loop(world, "--only", "review")
+    state = gh_state(world)
+    state["prs"]["7"].update(additions=1500, deletions=501)
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "review")
+    assert '"outcome": "released"' in result.stdout, result.stdout
+    assert gh_state(world)["prs"]["7"]["comments"][-1]["body"].startswith(
+        "This worker releases its claim on this review: it changes 2001 lines, over the limit of 500.")
+    assert review_records(world)[7]["stopped"]
+
+
+def test_a_draft_that_changes_between_the_text_and_the_ready_mark_is_left_to_the_operator(world):
+    with_draft_claim(world)
+    state = gh_state(world)
+    state["after_patch"] = {"state": "CLOSED"}  # someone closes it right after the title and body are set
+    set_gh_state(world, state)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"}}]))
+    result = run_loop(world)
+    assert '"outcome": "pushed"' in result.stdout, result.stdout
+    pr = gh_state(world)["prs"]["100"]
+    assert pr["draft"] is True and pr["state"] == "CLOSED"
+    assert json.loads((world["root"] / "state" / "prs" / "100.json").read_text())["needs_operator"]
+
+
+def test_a_park_notice_waits_while_the_pull_request_is_queued(world):
+    run_loop(world)
+    state = gh_state(world)
+    state["prs"]["100"]["comments"] = [{"databaseId": 71, "author": {"login": "alice", "__typename": "User"},
+                                        "createdAt": "2026-11-22T13:00:00Z", "body": "Rewrite everything.", "url": ""}]
+    set_gh_state(world, state)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"report": {"status": "blocked", "notes": "too big"}, "queue_pr": "100"}]))
+    run_loop(world, "--only", "fix")
+    assert [c["author"]["login"] for c in gh_state(world)["prs"]["100"]["comments"]] == ["alice"]
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    assert record["pending_park"] and not record.get("parked")
+    state = gh_state(world)
+    state["prs"]["100"]["in_queue"] = False
+    set_gh_state(world, state)
+    result = run_loop(world, "--only", "fix")
+    assert '"phase": "park"' in result.stdout, result.stdout
+    assert "It needs a person now" in gh_state(world)["prs"]["100"]["comments"][-1]["body"]

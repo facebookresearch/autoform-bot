@@ -577,7 +577,7 @@ def test_a_pull_request_takes_a_task_only_by_naming_its_whole_article_id():
     other = dict(TASK, article_id="af_ffffffffffffffffffffffff", node_id="c/d")
     pulls = [{"title": "Prove b", "body": "Tasks: AF_0123456789ABCDEF01234567", "branch": ""},
              {"title": "x", "body": "af_ffffffffffffffffffffffff0", "branch": ""}]
-    assert tasks.generic_taken([TASK, other], pulls) == {TASK["article_id"]}
+    assert set(tasks.generic_taken([TASK, other], pulls)) == {TASK["article_id"]}
 
 
 def test_candidates_are_random_free_tasks_of_the_allowed_phases():
@@ -900,7 +900,12 @@ def test_a_parked_pull_request_s_comment_never_quotes_local_detail_and_is_posted
         def comment(self, repository, number, body):
             comments.append(body)
 
+        def pull_request(self, repository, number):
+            return {"number": number, "head": "h", "comments": [{"author": "me", "body": c} for c in comments
+                                                                 if number == 6]}
+
     worker = make_worker(tmp_path, github=GitHubStub())
+    worker.still = lambda pr, head, draft=False: ""  # an open loop pull request at that head, not queued
     worker.park({"number": 5, "head": "h"}, "the base does not build: /home/someone/Proj/X.lean:3: error")
     assert len(comments) == 1 and "/home/someone" not in comments[0] and "<!-- autoform-work" in comments[0]
     assert "/home/someone" in worker.state.pr_record(5)["parked"]
@@ -1130,7 +1135,7 @@ def test_the_picker_runs_from_its_whole_directory_at_the_base(tmp_path):
     (tmp_path / "scripts" / "picker.py").write_text("raise SystemExit('edited')\n")
     root = gitops.export_tree(tmp_path, "HEAD", "scripts", tmp_path / "out")
     # It runs in a process of its own, which gets only the environment it is given.
-    assert tasks.run_taken(root, "scripts/picker.py", [], [{"number": 1}], env={"GH_TOKEN": ""}) == {"af_x"}
+    assert set(tasks.run_taken(root, "scripts/picker.py", [], [{"number": 1}], env={"GH_TOKEN": ""})) == {"af_x"}
 
 
 @posix_only
@@ -1228,7 +1233,11 @@ def test_a_parking_notice_that_fails_to_post_is_retried_not_forgotten(tmp_path):
             if FlakyGitHub.calls == 1:
                 raise GitHubError("HTTP 502")
 
+        def pull_request(self, repository, number):
+            return {"number": number, "head": "h", "comments": []}
+
     worker = make_worker(tmp_path, github=FlakyGitHub())
+    worker.still = lambda pr, head, draft=False: ""
     with pytest.raises(GitHubError):
         worker.park({"number": 4, "head": "h"}, "why", public="a reason")
     record = worker.state.pr_record(4)
@@ -1671,6 +1680,7 @@ def test_the_merge_check_s_verdict_must_be_complete_and_about_the_head():
     full = {"ready": False, "head": "h1", "only": None, "checks": [{"name": "fork", "ok": False}]}
     assert _merge_verdict(json.dumps(full), "h1") == full
     for bad in ("READY", "", json.dumps({**full, "head": "h2"}), json.dumps({**full, "ready": "no"}),
+                json.dumps({**full, "checks": []}), json.dumps({**full, "ready": True}),
                 json.dumps({k: v for k, v in full.items() if k != "head"}), json.dumps({**full, "only": ["fork"]}),
                 json.dumps({**full, "checks": [{"name": "fork"}]}), json.dumps([full])):
         assert _merge_verdict(bad, "h1") is None
@@ -1687,29 +1697,34 @@ def test_the_loop_reads_the_marker_it_wrote_last_never_one_an_agent_quoted():
     assert parse_marker('<!-- autoform-work {"a":1} --> text <!-- autoform-work {"b":2} -->') == {"b": 2}
 
 
-def test_only_claims_older_than_the_draft_or_recent_merges_take_its_task(tmp_path):
-    names = f"Tasks: {TASK['article_id']}"
+def test_a_draft_still_holds_its_task_when_the_picker_names_no_other_claimant(tmp_path):
+    other = dict(TASK, article_id="af_" + "1" * 24, node_id="c/d")
+    worker = make_worker(tmp_path)
 
-    class GitHubStub:
-        issues: list = []
-        merged: list = []
+    def ours(free, claims, issues=None, items=(TASK, other)):
+        worker.task_list = lambda max_age=0: tasks.TaskList(items=tuple(items), free=tuple(free), source="t",
+                                                             claims=claims)
+        worker._issue_claims = issues or {}
+        return worker.still_ours(TASK, 100, "2026-11-22T10:00:00Z")
 
-        def open_pull_request_texts(self, repository):
-            return [{"number": 100, "title": "Claim", "body": names, "created_at": "2026-11-22T10:00:00Z"},
-                    {"number": 120, "title": "Later", "body": names, "created_at": "2026-11-23T10:00:00Z"}]
+    tid = TASK["article_id"]
+    assert ours([TASK], {}) and ours([], {tid: [100]})
+    assert not ours([], {tid: [100, 2623]}) and not ours([], {tid: [90]})
+    assert not ours([TASK], {}, items=(other,))  # no longer ready
+    assert not ours([], {tid: [100]}, {tid: ["2026-11-22T09:00:00Z"]})  # a claim issue opened before the draft
+    assert ours([], {tid: [100]}, {tid: ["2026-11-22T11:00:00Z"]})
+    with pytest.raises(tasks.TaskError):
+        ours([], None)  # the picker did not say who takes what
 
-        def merged_pull_request_texts(self, repository):
-            return self.merged
 
-        def claim_issue_texts(self, repository, prefix):
-            return self.issues
-
-    github = GitHubStub()
-    worker = make_worker(tmp_path, github=github, profile=Profile(claim_issues="[Claim]"))
-    assert not worker.claimed_elsewhere(TASK, 100, [TASK], merged=True)  # a younger pull request does not
-    github.issues = [{"number": 40, "title": "[Claim] it", "body": names, "created_at": "2026-11-22T11:00:00Z"}]
-    assert not worker.claimed_elsewhere(TASK, 100, [TASK])  # nor an issue opened after the draft
-    github.issues[0]["created_at"] = "2026-11-22T09:00:00Z"
-    assert worker.claimed_elsewhere(TASK, 100, [TASK])
-    github.issues, github.merged = [], [{"number": 90, "title": "Done", "body": names}]
-    assert not worker.claimed_elsewhere(TASK, 100, [TASK]) and worker.claimed_elsewhere(TASK, 100, [TASK], merged=True)
+def test_base_failures_match_their_producer_and_a_fork_must_be_known(tmp_path):
+    approved = {"reviews": [bot_review("APPROVED")]}
+    failed = dict(check("build", "FAILURE", workflow=""), app=101)
+    assert decide(pr(checks=[failed], **approved), base_failures={("build", "202")}).kind == "fix-ci"
+    assert decide(pr(checks=[failed], **approved), base_failures={("build", "101")}).kind == "wait"
+    worker = make_worker(tmp_path, profile=Profile(merge_check=("check",), merge_handoff=("fork",)), repository="o/r")
+    verdict = {"ready": False, "head": "h1", "checks": [{"name": "fork", "ok": False}]}
+    value = {"head": "h1", "author": "alice", "conversation_complete": True, "head_repository": "",
+             "reviews": [{"author": "carol", "author_type": "User", "state": "APPROVED", "commit": "h1"}]}
+    assert worker.handoff_approver(value, verdict) is None
+    assert worker.handoff_approver({**value, "head_repository": "alice/r"}, verdict) == "carol"

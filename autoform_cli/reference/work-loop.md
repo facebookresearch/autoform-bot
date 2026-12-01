@@ -28,8 +28,9 @@ it never pushes the base branch or the push repository's default branch, and a
 repair only adds commits. It never merges or takes an entry out of the merge
 queue, and labels only its own pull requests. Each job writes only what is its
 own: the queue job runs the project's read-only merge check and may comment,
-and the review job comments on and reviews other people's pull requests. No outgoing text that
-looks like a token or a private key is posted. `--dry-run` writes nothing to
+and the review job comments on and reviews other people's pull requests. A
+finite pattern filter refuses outgoing text that looks like a token or a
+private key; it scans nothing else. `--dry-run` writes nothing to
 GitHub or the claim board: it leaves the loop's pull requests alone, and stops
 each attempt before its first push and each review before its claim, keeping
 the commit or text in `workers/<id>/`.
@@ -38,7 +39,7 @@ the commit or text in `workers/<id>/`.
 
 Without `--loop` a worker does one round; with it, rounds repeat until a stop
 (below). A round does one job, the first that applies, of those that `--only
-KIND[,KIND]` and `--skip KIND[,KIND]` leave it, and ends with its first write:
+KIND[,KIND]` and `--skip KIND[,KIND]` leave it: one job per round.
 
 1. `fix`: maintain one of the loop's open pull requests, oldest first, one
    worker per pull request: answer a person's comment; merge the base branch
@@ -118,16 +119,17 @@ round, so an outage never reads as having nothing to do.
    then it keeps its claim, its task is not attempted again, and the loop does
    not exit; only the operator and fork that pushed it reconcile it. GitHub writes
    are never retried blindly: a reply or notice whose response was lost is
-   found by its marker rather than posted twice. With a draft claim, the task
-   must still be ready and no older claim may take it; the verified commit goes
-   on top of the claim commit, leased, then the draft gets its title and body
-   and is marked ready for review, each only while it is still that draft.
+   found by its marker rather than posted twice. With a draft claim, one fresh
+   run of the picker must show the task ready, and free or taken by the draft
+   alone, with no claim issue opened before it; the verified commit goes on top
+   of the claim commit, leased, then the draft gets its title and body and is
+   marked ready, each only while it is still that draft. A picker that fails
+   leaves the draft and the commit for a later round to check again.
 
 An attempt that ends without a pushed branch releases its claim, and closes its
-draft giving a fixed reason. A later round finishes a draft whose verified
-commit landed, and closes one whose attempt is gone only while it is still the
-unchanged draft at its claim commit; any other is left to you
-(`needs_operator` in its record). A failed release is retried every round.
+draft giving a fixed reason. A later round closes a draft whose attempt is gone
+only while it is still the unchanged draft at its claim commit; any other is
+left to you (`needs_operator` in its record). A failed release is retried.
 
 ## Following a pull request
 
@@ -144,8 +146,9 @@ started from, never force-pushed, and only while the pull request is still
 open, at that head and out of the merge queue, read again just before, as a
 person would: GitHub has no condition that makes the push and "not queued" one
 step, so an entry in those seconds still loses its place. A pull request that
-moved or was queued meanwhile waits for a later round. A merge of the base
-branch commits a merge. A contested finding gets a reply.
+moved or was queued meanwhile waits for a later round, as does a reply or park
+notice. A merge of the base branch commits a merge. A contested finding gets a
+reply.
 
 After `--max-repairs` repair rounds (default 3) or 5 merges of the base
 branch, the next repair parks the pull request instead: the loop says so in one
@@ -176,9 +179,10 @@ else is no verdict. The loop never queues. For a fork's head, when every
 failing check is named in `[merge] handoff` or marked `provenance_only`,
 someone other than the author approved the head, and no change request
 stands, read again just before, it says once per head that a maintainer can
-check and queue it. It looks again when the head or its reviews change, or
-after an hour; a head that left the merge queue unmerged waits for a new head
-or for you, as the dashboard says.
+run the check and follow the fork hand-check procedure before queueing. It
+looks again when the head or its reviews change, or after an hour. A head the
+queue job saw in the merge queue and that left it unmerged waits for a new
+head or for you, as the dashboard says.
 
 ## Reviewing
 
@@ -186,19 +190,22 @@ With `[review] guide`, the files a review follows, a round with nothing to fix
 or queue reviews one pull request against the base branch. A worker slot holds
 one review claim at a time, as a reviewer works on nothing else meanwhile: it
 reviews each new head and answers the author (a reply or an updated verdict)
-until the pull request closes or you delete its record under `reviews/`; the
-next worker in that slot follows it. Only then does it claim the oldest ready
+until the pull request closes; the next worker in that slot follows it. To
+give up a stopped slot's claim, release the review in a comment on the pull
+request and delete its record under `reviews/`. Only then does it claim the oldest ready
 pull request whose required checks passed, that nobody but its author and bots
 has reviewed or commented on, with at most `max_lines` changed lines, no
 `skip_paths` path, no commit carrying a `skip_trailers` trailer, and none this
 login authored, co-authored or committed. A paged search finds them; partial
-data, or a diff and files longer than a prompt holds, rules one out. The claim
+data, a changed file present at the head but not text, or a diff and files
+longer than a prompt holds, rules one out. The claim
 is one comment: the profile's `claim` text, the worker's id and the loop's
 marker. A claim read after anyone but the author and bots took part first, or
 at once, or on an incomplete read, is deleted; one someone deleted is gone.
 Before posting, the loop reads again: the claim standing, the same head, ready,
-required checks passed, out of the merge queue. A head it may no longer review
-releases the claim in one comment, leaving the pull request to people.
+required checks passed, out of the merge queue. A draft, pending checks or a
+queue entry wait; a head it may no longer review (too large, retargeted,
+unreadable, its own commit) releases the claim in one comment.
 
 The review agent, Claude Code only, runs with web search and fetch as its only
 tools, in an empty directory, without credentials, settings, hooks, skills or
