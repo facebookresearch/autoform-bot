@@ -120,16 +120,30 @@ round, so an outage never reads as having nothing to do.
    not exit; only the operator and fork that pushed it reconcile it. GitHub writes
    are never retried blindly: a reply or notice whose response was lost is
    found by its marker rather than posted twice. With a draft claim, the
-   verified commit goes onto the claim commit, leased, with the title and body,
-   while it is still that draft and not queued; it is marked ready if one fresh
-   picker run, on one read of the task list, shows the task ready and no older
-   pull request or claim issue taking it, which would close the draft. A
-   picker that cannot say leaves the draft with its proof for a later round.
+   worker records the claim commit, the verified commit and the checked title
+   and body, then hands the draft in (below).
 
 An attempt that ends without a pushed branch releases its claim (retried until
-it succeeds) and closes its draft with a fixed reason. A later round closes a
-draft whose attempt is gone only while it is unchanged at its claim or proof
-commit; any other is left to you (`needs_operator` in its record).
+it succeeds) and closes its draft with a fixed reason.
+
+### Handing a draft in
+
+One idempotent step, under the pull request's lock, decides from GitHub's state
+alone (read directly, never from a search), right after the attempt and in each
+later round, whatever step an error or a crash stopped:
+
+| Head | Draft | Title and body | Picker | Action |
+| --- | --- | --- | --- | --- |
+| claim commit | yes | | | no record: the attempt failed, close it; else push the proof, leased, and go on |
+| proof | yes | the claim's | | set the recorded ones, and go on |
+| proof | yes | recorded | an older claim | close it; the proof stays on its branch |
+| proof | yes | recorded | cannot say | wait for a later round |
+| proof | yes | recorded | free | mark it ready, on one read showing it unchanged |
+| proof | no | recorded | | record it ready (a ready-mark whose answer was lost) |
+| anything else | | | | leave it to you (`needs_operator`); write nothing |
+
+An error at any step leaves the draft for a later round: only a failed attempt
+at its claim commit or an older claim closes it, saying "Closing this draft".
 
 ## Following a pull request
 

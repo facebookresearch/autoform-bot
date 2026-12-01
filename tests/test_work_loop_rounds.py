@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -1359,7 +1360,12 @@ def test_a_draft_promoted_while_the_loop_writes_its_closing_comment_is_left_to_t
     run_loop(world)
     pr = gh_state(world)["prs"]["100"]
     assert pr.get("state", "OPEN") == "OPEN" and pr["draft"] is False
+    # The next round's hand-in finds it promoted at its claim commit: the operator's, and nothing is written.
+    calls = len(gh_state(world)["calls"])
+    run_loop(world, "--only", "author")
     assert json.loads((world["root"] / "state" / "prs" / "100.json").read_text())["needs_operator"]
+    writes = [c for c in gh_state(world)["calls"][calls:] if "--method" in c and "GET" not in c and "repos/up/proj/pulls/100" in " ".join(c)]
+    assert writes == [] and gh_state(world)["prs"]["100"].get("state", "OPEN") == "OPEN"
 
 
 def test_a_push_a_queue_entry_overtook_waits_for_a_later_round_and_parks_nothing(world):
@@ -1507,7 +1513,12 @@ def test_a_draft_holding_a_proof_that_someone_else_changed_is_left_to_the_operat
     pr = gh_state(world)["prs"]["100"]
     assert pr.get("state", "OPEN") == "OPEN" and pr["draft"] is (change != "promoted")
     assert [c["author"]["login"] for c in pr.get("comments", [])] == []
-    assert json.loads((world["root"] / "state" / "prs" / "100.json").read_text())["needs_operator"]
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    if change == "promoted":
+        # Ready at the proof with the loop's own text: as after a ready-mark whose response was lost.
+        assert record["published"] and not record.get("needs_operator")
+    else:
+        assert record["needs_operator"] and not record.get("published")
 
 
 def test_one_pending_publication_is_recovered_per_round(world):
@@ -1626,8 +1637,8 @@ def test_a_draft_that_changes_between_the_text_and_the_ready_mark_is_left_to_the
     result = run_loop(world)
     assert '"outcome": "pushed"' in result.stdout, result.stdout
     pr = gh_state(world)["prs"]["100"]
-    assert pr["draft"] is True and pr["state"] == "CLOSED"
-    assert json.loads((world["root"] / "state" / "prs" / "100.json").read_text())["needs_operator"]
+    assert pr["draft"] is True and pr["state"] == "CLOSED"  # never marked ready
+    assert not json.loads((world["root"] / "state" / "prs" / "100.json").read_text()).get("published")
 
 
 def test_a_park_that_cannot_land_is_dropped_and_never_lands_on_a_new_head(world):
@@ -1678,3 +1689,22 @@ def test_a_reply_the_outgoing_text_filter_refuses_parks_once_and_lets_other_jobs
     assert result.returncode == 0 and '"outcome": "no-free-task"' in result.stdout, result.stdout
     assert len(agent_log(world)) == 2
     assert len(gh_state(world)["prs"]["100"]["comments"]) == 2
+
+
+def test_a_search_that_still_shows_the_claim_commit_does_not_strand_a_pushed_proof(world):
+    with_draft_claim(world)
+    with_picker(world, ok=2)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"}}]))
+    run_loop(world)
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    # A search snapshot from before the push, fresh enough to be used: it shows the claim commit.
+    cache = world["root"] / "state" / "cache" / "pull-requests-octo.json"
+    rows = [dict(row, head=record["claim_head"]) if row.get("number") == 100 else row
+            for row in json.loads(cache.read_text())["value"]] if cache.exists() else []
+    cache.write_text(json.dumps({"at": time.time(), "value": rows}))
+    (world["root"] / "picker.json").write_text(json.dumps({"ok": 5}))
+    result = run_loop(world, "--only", "author")
+    assert '"outcome": "pr-opened"' in result.stdout, result.stdout
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    assert record["published"] and not record.get("needs_operator") and len(agent_log(world)) == 1

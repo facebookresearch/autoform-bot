@@ -1754,5 +1754,152 @@ def test_the_picker_and_the_loop_read_one_task_list(tmp_path):
 
     assert load(task_source=str(listed)).claims == {TASK["article_id"]: [7]}
     assert load().claims == {TASK["article_id"]: [7]}  # no source: the picker's list, read again, must match it
-    (tmp_path / "rows.json").write_text(json.dumps([{"node_id": "elsewhere", "pull_requests": [7]}]))
-    assert load(task_source=str(listed)).claims is None  # a claimant the list does not hold: unknown
+    for rows in ([{"node_id": "elsewhere", "pull_requests": [7]}],  # a task the list does not hold
+                 [{"node_id": TASK["node_id"], "pull_requests": []}],  # no pull request
+                 [{"node_id": TASK["node_id"], "pull_requests": ["7"]}], [{"node_id": TASK["node_id"]}]):
+        (tmp_path / "rows.json").write_text(json.dumps(rows))
+        assert load(task_source=str(listed)).claims is None  # unknown
+
+
+class HandInGitHub:
+    """A pull request the hand-in reads and writes; ``fail`` names writes that raise before they apply, and
+    ``lost`` writes that apply but whose response is lost."""
+
+    gh = "gh"
+
+    def __init__(self, pr, fail=(), lost=()):
+        self.pr, self.fail, self.lost, self.writes = pr, set(fail), set(lost), []
+
+    def _write(self, kind, apply):
+        from autoform_cli.work_loop.github import GitHubError
+
+        if kind in self.fail:
+            self.fail.discard(kind)
+            raise GitHubError("HTTP 502")
+        apply()
+        self.writes.append(kind)
+        if kind in self.lost:
+            self.lost.discard(kind)
+            raise GitHubError("HTTP 502 after the write")
+
+    def pull_request(self, repository, number):
+        return json.loads(json.dumps(self.pr))
+
+    def repository(self, repository):
+        return {"default_branch": "main"}
+
+    def update_pull_request(self, repository, number, **fields):
+        def apply():
+            self.pr.update({key: fields[key] for key in ("title", "body") if key in fields})
+            if fields.get("state") == "closed":
+                self.pr["state"] = "CLOSED"
+        self._write("close" if fields.get("state") else "text", apply)
+
+    def comment(self, repository, number, body):
+        self._write("comment", lambda: self.pr["comments"].append({"author": "me", "body": body}))
+
+    def mark_ready(self, node_id):
+        self._write("ready", lambda: self.pr.update(draft=False))
+
+
+def hand_in_world(tmp_path, monkeypatch, *, head="claim", draft=True, text="claim", record=True, picker=True,
+                  fail=(), lost=()):
+    from autoform_cli.work_loop import worker as worker_module
+    from autoform_cli.work_loop.worker import marker, text_key
+
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "p")
+    proof, claim = git(tmp_path, "rev-parse", "HEAD"), "c" * 40
+    mark = marker({"task": TASK["article_id"]})
+    texts = {"claim": ("Claim it", f"Claims it.\n\n{mark}"), "final": ("Prove it", f"Graph: {TASK['article_id']}\n\n{mark}"),
+             "other": ("Someone's title", f"Theirs.\n\n{mark}")}
+    title, body = texts[text]
+    github = HandInGitHub({"number": 5, "id": "PR_5", "state": "OPEN", "draft": draft, "author": "me", "base": "main",
+                           "head_repository": "me/r", "branch": "autoform-work/x", "comments": [], "title": title,
+                           "body": body, "head": {"claim": claim, "proof": proof, "other": "d" * 40}[head]},
+                          fail=fail, lost=lost)
+    worker = make_worker(tmp_path, github=github)
+    worker.state.update_pr(5, draft_claim=True, claim_head=claim, claim_text=text_key(*texts["claim"]),
+                           task=TASK["article_id"], opened_at="2026-11-22T10:00:00Z")
+    if record:
+        worker.state.update_pr(5, handin={"claim": claim, "proof": proof, "title": texts["final"][0],
+                                          "body": texts["final"][1]})
+
+    def still_ours(task, number, opened_at):
+        if picker is None:
+            raise tasks.TaskError("the picker failed")
+        return picker
+
+    def safe_push(path, *, commit_sha, old, **options):
+        assert old == claim and github.pr["head"] == claim
+        github.writes.append("push")
+        github.pr["head"] = commit_sha
+
+    worker.still_ours = still_ours
+    monkeypatch.setattr(worker_module.gitops, "safe_push", safe_push)
+    return worker, github
+
+
+# The table in work-loop.md ("Handing a draft in"), one case per row.
+@pytest.mark.parametrize(("case", "expected", "writes"), [
+    (dict(head="claim", record=False), "draft-closed", ["comment", "close"]),
+    (dict(head="claim"), "pr-opened", ["push", "text", "ready"]),
+    (dict(head="proof", text="claim"), "pr-opened", ["text", "ready"]),
+    (dict(head="proof", text="final", picker=False), "claimed-by-older", ["comment", "close"]),
+    (dict(head="proof", text="final", picker=None), "waiting", []),
+    (dict(head="proof", text="final"), "pr-opened", ["ready"]),
+    (dict(head="proof", text="final", draft=False), "pr-opened", []),
+    (dict(head="other", text="final"), "operator", []),
+    (dict(head="proof", text="other"), "operator", []),
+    (dict(head="claim", draft=False), "operator", []),
+])
+def test_the_hand_in_does_what_the_state_table_says(tmp_path, monkeypatch, case, expected, writes):
+    worker, github = hand_in_world(tmp_path, monkeypatch, **case)
+    assert worker.hand_in(5)["outcome"] == expected
+    assert github.writes == writes
+    record = worker.state.pr_record(5)
+    assert bool(record.get("published")) == (expected == "pr-opened")
+    assert bool(record.get("needs_operator")) == (expected == "operator")
+    if expected == "pr-opened":
+        assert (github.pr["title"], github.pr["draft"]) == ("Prove it", False)
+
+
+@pytest.mark.parametrize(("failure", "first", "then"), [
+    (dict(fail=["text"]), ["push"], ["text", "ready"]),            # an error before the text is set
+    (dict(fail=["ready"]), ["push", "text"], ["ready"]),           # an error before the ready-mark
+    (dict(lost=["ready"]), ["push", "text", "ready"], []),         # a ready-mark whose response was lost
+    (dict(fail=["push"]), [], ["push", "text", "ready"]),          # a push that did not land
+])
+def test_an_error_at_any_step_keeps_the_draft_and_the_next_round_finishes_the_hand_in(tmp_path, monkeypatch, failure,
+                                                                                       first, then):
+    worker, github = hand_in_world(tmp_path, monkeypatch, head="claim", **failure)
+    if "push" in failure.get("fail", ()):
+        from autoform_cli.work_loop import worker as worker_module
+        from autoform_cli.work_loop.gitops import GitError
+
+        def refused(path, **options):
+            monkeypatch.setattr(worker_module.gitops, "safe_push", pushed)
+            raise GitError("the remote hung up")
+
+        pushed = worker_module.gitops.safe_push
+        monkeypatch.setattr(worker_module.gitops, "safe_push", refused)
+    assert worker.hand_in(5)["outcome"] in ("pushed", "waiting")
+    assert github.writes == first and github.pr["state"] == "OPEN"  # never closed on an error
+    assert worker.hand_in(5)["outcome"] == "pr-opened"
+    assert github.writes == first + then
+    assert (github.pr["title"], github.pr["draft"]) == ("Prove it", False)
+    assert worker.state.pr_record(5)["published"]
+
+
+def test_a_task_the_picker_calls_both_free_and_taken_is_unknown(tmp_path):
+    listed = tmp_path / "tasks.json"
+    listed.write_text(json.dumps({"commit": "c1", "items": [TASK]}))
+    script = tmp_path / "pick.py"
+    script.write_text("import json, sys\nsource = sys.argv[sys.argv.index('--tasks') + 1]\n"
+                      "items = json.load(open(source))['items']\n"
+                      "print(json.dumps({'commit': 'c1', 'next': items, 'taken_by': "
+                      "[{'node_id': items[0]['node_id'], 'pull_requests': [7]}]}))\n")
+    found = tasks.load_tasks(Profile(task_command=(sys.executable, str(script)), tasks_option="--tasks",
+                                     task_source=str(listed)),
+                             tmp_path, tasks_override=None, env=dict(os.environ), open_pulls=lambda: [])
+    assert found.claims is None

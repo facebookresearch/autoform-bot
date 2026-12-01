@@ -140,12 +140,16 @@ def load_tasks(
             items = _items(snapshot, str(source or data.get("tasks"))) if snapshot is not None else free
             by_node = {str(item.get("node_id")): task_id(item) for item in items}
             rows = data.get("taken_by")
-            # Who takes each task, from the same list; unknown (None) when the picker does not say, or names a
-            # task that list does not hold.
+            # Who takes each task, from the same list; unknown (None) when the picker does not say, names a task
+            # that list does not hold or no pull request, or calls a task both free and taken.
             claims = None
-            if isinstance(rows, list) and all(isinstance(row, dict) and str(row.get("node_id")) in by_node
-                                              for row in rows):
-                claims = {by_node[str(row["node_id"])]: list(row.get("pull_requests") or []) for row in rows}
+            if isinstance(rows, list) and all(
+                    isinstance(row, dict) and str(row.get("node_id")) in by_node
+                    and isinstance(row.get("pull_requests"), list) and row["pull_requests"]
+                    and all(type(number) is int for number in row["pull_requests"]) for row in rows):
+                claims = {by_node[str(row["node_id"])]: list(row["pull_requests"]) for row in rows}
+                if set(claims) & {task_id(item) for item in free}:
+                    claims = None
             return TaskList(
                 items=tuple(items), free=tuple(free), source=str(source or data.get("tasks") or "task command"),
                 commit=str(data.get("commit") or "") or None, taken=int(data.get("taken") or 0), claims=claims,
