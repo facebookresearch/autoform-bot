@@ -1415,17 +1415,30 @@ def with_picker(world, **config) -> None:
     profile_key(world, "tasks", f'command = ["python3", "{world["root"] / "picker.py"}"]\ntasks_option = "--tasks"')
 
 
-def test_a_claimant_the_picker_finds_past_the_first_thousand_merges_closes_the_draft(world):
+def test_an_older_claimant_the_picker_finds_past_the_first_thousand_merges_closes_the_draft(world):
     with_draft_claim(world)
-    # The project's picker enumerates merges past GitHub's 1,000-result search cap, as atlas-lean's does: here a
-    # pull request merged among the first of 2,623, which a capped search would never reach.
+    # The project's picker enumerates merges past GitHub's 1,000-result search cap, as atlas-lean's does: here an
+    # older pull request merged among the first of 2,623, which a capped search would never reach.
     with_picker(world)
     (world["root"] / "plan.json").write_text(json.dumps([
         {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"},
-         "picker": {"extra": {ARTICLE: [2623]}}}]))
+         "picker": {"extra": {ARTICLE: [42]}}}]))
     result = run_loop(world)
     assert '"outcome": "claimed-by-older"' in result.stdout, result.stdout
     assert gh_state(world)["prs"]["100"]["state"] == "CLOSED" and claim_refs(world) == []
+
+
+def test_a_younger_claimant_does_not_close_the_draft(world):
+    with_draft_claim(world)
+    with_picker(world)
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the proof\n"}, "report": {"status": "done", "commit_message": "Prove it"},
+         "picker": {"extra": {ARTICLE: [2623]}}}]))  # opened after the draft: the first claim stands
+    result = run_loop(world)
+    assert '"outcome": "pr-opened"' in result.stdout, result.stdout
+    pr = gh_state(world)["prs"]["100"]
+    assert pr["draft"] is False and pr.get("state", "OPEN") == "OPEN"
+    assert [c["author"]["login"] for c in pr.get("comments", [])] == []
 
 
 def test_a_picker_failure_keeps_the_draft_and_its_proof_for_the_next_round(world):

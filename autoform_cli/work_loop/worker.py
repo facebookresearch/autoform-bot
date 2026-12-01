@@ -1754,9 +1754,10 @@ class Worker:
 
     def still_ours(self, task: Mapping[str, object], number: int, opened_at: str) -> bool:
         """Whether the draft pull request ``number``, opened at ``opened_at``, may still hand ``task`` in, by one
-        fresh run of the project's picker: the task is ready, and free or taken by that draft alone (pull requests
-        merged since the task list was published included), and no claim issue opened before the draft names it.
-        Raises :class:`TaskError` when the picker fails or does not say who takes each task."""
+        fresh run of the project's picker: the task is ready, and no pull request (merged ones included) or claim
+        issue opened before the draft takes it. The first claim stands: a younger claimant does not count. GitHub
+        numbers pull requests in the order they are opened, so a smaller number is an older one. Raises
+        :class:`TaskError` when the picker fails or does not say who takes each task."""
 
         tasks = self.task_list(max_age=0)
         tid = task_id(task)
@@ -1764,7 +1765,7 @@ class Worker:
             raise TaskError("the task picker did not say which pull requests take each task")
         if tid not in {task_id(item) for item in tasks.items}:
             return False
-        if set(tasks.claims.get(tid, [])) - {number}:
+        if any(int(other) < number for other in tasks.claims.get(tid, [])):
             return False
         return not any(created and created < opened_at for created in self._issue_claims.get(tid, []))
 

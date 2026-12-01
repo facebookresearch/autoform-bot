@@ -120,8 +120,8 @@ round, so an outage never reads as having nothing to do.
    not exit; only the operator and fork that pushed it reconcile it. GitHub writes
    are never retried blindly: a reply or notice whose response was lost is
    found by its marker rather than posted twice. With a draft claim, one fresh
-   run of the picker must show the task ready, and free or taken by the draft
-   alone, with no claim issue opened before it; the verified commit goes on top
+   run of the picker must show the task ready, and no pull request or claim
+   issue opened before the draft taking it; the verified commit goes on top
    of the claim commit, leased, then the draft gets its title and body and is
    marked ready, each only while it is still that draft. A picker that fails
    leaves the draft and the commit for a later round to check again.

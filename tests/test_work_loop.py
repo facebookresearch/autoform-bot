@@ -1697,7 +1697,7 @@ def test_the_loop_reads_the_marker_it_wrote_last_never_one_an_agent_quoted():
     assert parse_marker('<!-- autoform-work {"a":1} --> text <!-- autoform-work {"b":2} -->') == {"b": 2}
 
 
-def test_a_draft_still_holds_its_task_when_the_picker_names_no_other_claimant(tmp_path):
+def test_a_draft_still_holds_its_task_unless_an_older_claim_takes_it(tmp_path):
     other = dict(TASK, article_id="af_" + "1" * 24, node_id="c/d")
     worker = make_worker(tmp_path)
 
@@ -1709,7 +1709,8 @@ def test_a_draft_still_holds_its_task_when_the_picker_names_no_other_claimant(tm
 
     tid = TASK["article_id"]
     assert ours([TASK], {}) and ours([], {tid: [100]})
-    assert not ours([], {tid: [100, 2623]}) and not ours([], {tid: [90]})
+    assert not ours([], {tid: [100, 90]}) and not ours([], {tid: [90]})  # an older pull request
+    assert ours([], {tid: [100, 2623]})  # the first claim stands: a younger one does not beat the draft
     assert not ours([TASK], {}, items=(other,))  # no longer ready
     assert not ours([], {tid: [100]}, {tid: ["2026-11-22T09:00:00Z"]})  # a claim issue opened before the draft
     assert ours([], {tid: [100]}, {tid: ["2026-11-22T11:00:00Z"]})
