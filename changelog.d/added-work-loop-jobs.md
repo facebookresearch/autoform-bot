@@ -18,4 +18,4 @@
   (`work dashboard`) shows what each job would do now, and `autoform work
   doctor` checks `gh`, Git, the agents, Lean, the profile and the fork, giving
   each fix. A finite pattern filter refuses outgoing text that looks like a token
-  or a private key (#870).
+  or a private key (#895).
