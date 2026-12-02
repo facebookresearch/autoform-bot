@@ -243,8 +243,8 @@ def trusted_profile(checkout: Path, repository: str, base_branch: str, explicit:
     never the working tree's: its commands run with a GitHub token."""
 
     if explicit is not None:
-        return load_profile(checkout, repository, explicit)
-    return load_profile(checkout, repository, base=gitops.fetch_branch(checkout, repository, base_branch))
+        return load_profile(checkout, explicit)
+    return load_profile(checkout, base=gitops.fetch_branch(checkout, repository, base_branch))
 
 
 def run_command(args: argparse.Namespace) -> int:
@@ -584,7 +584,7 @@ def doctor_command(args: argparse.Namespace) -> int:
         try:
             # The project's profile as its base branch has it; without the repository, only --profile is read.
             profile = (trusted_profile(checkout, repository, base_branch, args.profile) if repository
-                       else load_profile(checkout, repository, args.profile))
+                       else load_profile(checkout, args.profile))
             jobs = ["fix", *(["queue"] if profile.merge_check else []), *(["review"] if profile.review_guide else []),
                     "author" + (" (draft claim)" if profile.pr_claim == "draft" else "")]
             add("profile", "ok", f"{profile.source}: jobs {', '.join(jobs)}")

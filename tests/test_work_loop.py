@@ -91,17 +91,8 @@ def profile_text(**tables: str) -> str:
     return f'schema = "{PROFILE_SCHEMA}"\n' + "\n".join(f"[{name}]\n{body}" for name, body in tables.items())
 
 
-def test_the_built_in_atlas_profile_loads_with_its_instructions(tmp_path):
-    profile = load_profile(tmp_path, "facebookresearch/atlas-lean")
-    assert profile.task_command and "scripts/next_task.py" in profile.task_command
-    assert profile.phases == ("proof",)
-    assert profile.review_bot == "github-actions" and "<!-- codex-automatic-review -->" in profile.review_markers
-    assert "WantedExt" in profile.instructions
-    assert profile.publish_check and profile.publish_check_public == "--public"
-
-
 @posix_only
-def test_the_base_commit_s_profile_wins_over_the_built_in_one_and_an_explicit_one_wins_over_both(tmp_path):
+def test_the_base_commit_s_profile_wins_over_the_defaults_and_an_explicit_one_wins_over_both(tmp_path):
     git(tmp_path, "init", "-q", "-b", "main")
     (tmp_path / ".autoform").mkdir()
     (tmp_path / ".autoform" / "work.toml").write_text(profile_text(tasks='phases = ["statement"]',
@@ -112,13 +103,12 @@ def test_the_base_commit_s_profile_wins_over_the_built_in_one_and_an_explicit_on
     # The working tree is not the base: what an agent or a pull request changed there is never read.
     (tmp_path / ".autoform" / "work.toml").write_text(profile_text(tasks='command = ["evil"]'))
     (tmp_path / ".autoform" / "worker.md").write_text("Edited.\n")
-    profile = load_profile(tmp_path, "facebookresearch/atlas-lean", base="HEAD")
+    profile = load_profile(tmp_path, base="HEAD")
     assert profile.phases == ("statement",) and profile.task_command is None and profile.instructions == "Committed.\n"
-    assert load_profile(tmp_path, "facebookresearch/atlas-lean").source.startswith("built-in")
+    assert load_profile(tmp_path) == Profile()  # no base commit and no --profile: the defaults
     explicit = tmp_path / "mine.toml"
     explicit.write_text(profile_text(pull_request='branch_prefix = "mine/"'))
-    assert load_profile(tmp_path, "facebookresearch/atlas-lean", explicit, base="HEAD").branch_prefix == "mine/"
-    assert load_profile(tmp_path, "someone/else") == Profile()
+    assert load_profile(tmp_path, explicit, base="HEAD").branch_prefix == "mine/"
 
 
 @pytest.mark.parametrize(

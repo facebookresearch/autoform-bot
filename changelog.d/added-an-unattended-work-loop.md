@@ -10,5 +10,5 @@
   `--workers`, `--budget`, `--max-attempts`, `--max-open-prs`, `--max-hours`
   and a `STOP` file bound it, and `autoform work status` reports it. A profile
   (`.autoform/work.toml`) gives a project's task source, checks and review bot;
-  facebookresearch/atlas-lean's ships with AutoformBot. The README shows how to
+  facebookresearch/atlas-lean keeps its own. The README shows how to
   launch the loop from a plugin installed from `main` or an AutoformBot checkout.

@@ -19,7 +19,6 @@ from .gitops import GitError, export_tree
 
 PROFILE_SCHEMA = "autoform-work-profile/v1"
 PROJECT_PROFILE = Path(".autoform") / "work.toml"
-_BUILT_IN = Path(__file__).resolve().parent / "profiles"
 _PHASES = ("statement", "proof")
 _SECTIONS: dict[str, frozenset[str]] = {
     "tasks": frozenset({"command", "tasks_option", "source", "taken_module", "phases", "claims_repo", "claim_issues"}),
@@ -191,17 +190,9 @@ def parse_profile(text: str, *, source: str, base_dir: Path | None = None) -> Pr
     )
 
 
-def built_in_profile_path(repository: str) -> Path | None:
-    """The profile Autoform ships for ``owner/name``, if any."""
-
-    candidate = _BUILT_IN / (repository.lower().replace("/", "__") + ".toml")
-    return candidate if candidate.is_file() else None
-
-
-def load_profile(checkout: Path, repository: str, explicit: Path | None = None, base: str | None = None) -> Profile:
+def load_profile(checkout: Path, explicit: Path | None = None, base: str | None = None) -> Profile:
     """The first profile found: ``explicit`` (the operator's), the project's as the base commit ``base`` has it
-    (never the checkout's working tree, which a pull request or an agent may have changed), AutoformBot's for
-    ``repository``, else the defaults."""
+    (never the checkout's working tree, which a pull request or an agent may have changed), else the defaults."""
 
     if explicit is not None:
         try:
@@ -219,8 +210,4 @@ def load_profile(checkout: Path, repository: str, explicit: Path | None = None, 
             if path.is_file():
                 return parse_profile(path.read_text(encoding="utf-8"), source=f"{PROJECT_PROFILE} at {base[:12]}",
                                      base_dir=path.parent)
-    built_in = built_in_profile_path(repository)
-    if built_in is not None:
-        return parse_profile(built_in.read_text(encoding="utf-8"), source="built-in profile for " + repository,
-                             base_dir=built_in.parent)
     return Profile()
