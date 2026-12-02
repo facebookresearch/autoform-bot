@@ -9,17 +9,17 @@ article id.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import random
 import re
 import sys
+import tempfile
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .gitops import run_command
+from .gitops import GitError, run_command
 from .profile import Profile
 
 ARTICLE_ID = re.compile(r"(?<![0-9A-Za-z])af_[0-9a-f]{24}(?![0-9A-Za-z])", re.IGNORECASE)
@@ -38,6 +38,9 @@ class TaskList:
     source: str
     commit: str | None = None
     taken: int = 0
+    #: The numbers of the pull requests (or issues) that take each taken task, by task id; ``None`` when the
+    #: picker did not say.
+    claims: dict[str, list[int]] | None = None
 
 
 def task_id(task: Mapping[str, object]) -> str:
@@ -81,17 +84,19 @@ def names_article_id(texts: Iterable[str], article_id: str) -> bool:
     return any(match.group(0).lower() == wanted for text in texts for match in ARTICLE_ID.finditer(text))
 
 
-def generic_taken(items: Sequence[Mapping[str, object]], pulls: Sequence[Mapping[str, object]]) -> set[str]:
-    """Task ids an open pull request takes by naming the article id in its title, body or branch."""
+def generic_taken(items: Sequence[Mapping[str, object]], pulls: Sequence[Mapping[str, object]]) -> dict[str, list[int]]:
+    """The numbers of the pull requests that take each task by naming its article id in their title, body or
+    branch, by task id."""
 
-    named = {
-        match.group(0).lower()
-        for pull in pulls
-        for text in (pull.get("title"), pull.get("body"), pull.get("branch"))
-        if isinstance(text, str)
-        for match in ARTICLE_ID.finditer(text)
-    }
-    return {task_id(item) for item in items if str(item.get("article_id") or "").lower() in named}
+    by_article = {str(item.get("article_id") or "").lower(): task_id(item) for item in items if item.get("article_id")}
+    held: dict[str, list[int]] = {}
+    for pull in pulls:
+        for text in (pull.get("title"), pull.get("body"), pull.get("branch")):
+            for match in ARTICLE_ID.finditer(text if isinstance(text, str) else ""):
+                task = by_article.get(match.group(0).lower())
+                if task is not None and pull.get("number") not in held.setdefault(task, []):
+                    held[task].append(pull.get("number"))  # type: ignore[arg-type]
+    return held
 
 
 def load_tasks(
@@ -107,11 +112,18 @@ def load_tasks(
 
     if profile.task_command:
         command = list(profile.task_command)
-        if tasks_override:
-            if not profile.tasks_option:
-                raise TaskError("--tasks needs a profile whose [tasks] tasks_option says how to pass it")
-            command += [profile.tasks_option, tasks_override]
-        result = run_command(command, cwd=checkout, env=env, timeout=timeout)
+        source = tasks_override or profile.task_source
+        snapshot: object = None
+        with tempfile.TemporaryDirectory(prefix="autoform-work-tasks-") as scratch:
+            if source:
+                if not profile.tasks_option:
+                    raise TaskError("--tasks needs a profile whose [tasks] tasks_option says how to pass it")
+                # Read once: the picker and the loop read the same list, which may be republished meanwhile.
+                snapshot = read_task_file(source)
+                copy = Path(scratch) / "tasks.json"
+                copy.write_text(json.dumps(snapshot), encoding="utf-8")
+                command += [profile.tasks_option, str(copy)]
+            result = run_command(command, cwd=checkout, env=env, timeout=timeout)
         if result.returncode != 0:
             raise TaskError(f"the task command failed: {(result.stderr or result.stdout).strip()[-2000:]}")
         try:
@@ -121,11 +133,27 @@ def load_tasks(
         if isinstance(data, dict) and isinstance(data.get("next"), list):
             # A picker that already left out taken tasks, such as atlas-lean's next_task.py --json.
             free = _items(data["next"], "the task command's next list")
-            source = str(data.get("tasks") or tasks_override or "")
-            items = _items(read_task_file(source), source) if source else free
+            if snapshot is None and data.get("tasks"):
+                snapshot = read_task_file(str(data["tasks"]))
+                if not isinstance(snapshot, dict) or snapshot.get("commit") != data.get("commit"):
+                    raise TaskError("the task list changed between the picker's read and the loop's")
+            items = _items(snapshot, str(source or data.get("tasks"))) if snapshot is not None else free
+            by_node = {str(item.get("node_id")): task_id(item) for item in items}
+            rows = data.get("taken_by")
+            # Who takes each task, from the same list; unknown (None) when the picker does not say, names a task
+            # that list does not hold, twice, or with no positive pull request numbers, or calls one free and taken.
+            claims = None
+            if isinstance(rows, list) and all(
+                    isinstance(row, dict) and str(row.get("node_id")) in by_node
+                    and isinstance(row.get("pull_requests"), list) and row["pull_requests"]
+                    and all(type(number) is int and number > 0 for number in row["pull_requests"]) for row in rows
+            ) and len({str(row["node_id"]) for row in rows}) == len(rows):
+                claims = {by_node[str(row["node_id"])]: list(row["pull_requests"]) for row in rows}
+                if set(claims) & {task_id(item) for item in free}:
+                    claims = None
             return TaskList(
-                items=tuple(items), free=tuple(free), source=source or "task command",
-                commit=str(data.get("commit") or "") or None, taken=int(data.get("taken") or 0),
+                items=tuple(items), free=tuple(free), source=str(source or data.get("tasks") or "task command"),
+                commit=str(data.get("commit") or "") or None, taken=int(data.get("taken") or 0), claims=claims,
             )
         items = _items(data, "the task command's output")
         commit = str(data.get("source_revision") or data.get("commit") or "") if isinstance(data, dict) else ""
@@ -148,9 +176,10 @@ def load_tasks(
             source = "autoform work list"
         items = _items(data, source)
         commit = str(data.get("source_revision") or data.get("commit") or "") if isinstance(data, dict) else ""
-    taken = generic_taken(items, open_pulls())
-    free = [item for item in items if task_id(item) not in taken]
-    return TaskList(items=tuple(items), free=tuple(free), source=source, commit=commit or None, taken=len(taken))
+    claims = generic_taken(items, open_pulls())
+    free = [item for item in items if task_id(item) not in claims]
+    return TaskList(items=tuple(items), free=tuple(free), source=source, commit=commit or None, taken=len(claims),
+                    claims=claims)
 
 
 def candidates(
@@ -177,39 +206,61 @@ def candidates(
     return pool if limit is None else pool[:limit]
 
 
-def load_taken_function(checkout: Path, module_path: str) -> Callable[..., Mapping[str, Sequence[int]]]:
-    """``taken(items, pulls)`` from a Python file of the checkout, such as atlas-lean's ``scripts/next_task.py``."""
+_TAKEN = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("autoform_work_taken", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+with open(sys.argv[2], encoding="utf-8") as handle:
+    data = json.load(handle)
+held = module.taken(data["items"], data["pulls"])
+json.dump({str(node): list(held[node]) if isinstance(held, dict) else [] for node in held}, sys.stdout)
+"""
 
-    path = (checkout / module_path).resolve()
-    if not path.is_relative_to(checkout.resolve()) or not path.is_file():
-        raise TaskError(f"[tasks] taken_module {module_path} is not a file of the checkout")
-    spec = importlib.util.spec_from_file_location("autoform_work_taken", path)
-    if spec is None or spec.loader is None:
-        raise TaskError(f"cannot load {module_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    function = getattr(module, "taken", None)
-    if not callable(function):
-        raise TaskError(f"{module_path} has no taken(items, pulls) function")
-    return function
+
+def run_taken(root: Path, module_path: str, items: Sequence[Mapping[str, object]],
+              pulls: Sequence[Mapping[str, object]], *, env: Mapping[str, str]) -> dict[str, list[int]]:
+    """The numbers of the pulls that take each task, by task id, by the project's ``taken(items, pulls)``, such as atlas-lean's
+    ``scripts/next_task.py``, run from ``root`` (a copy of the base commit) in a separate Python process that
+    gets ``env`` (no credentials) and nothing else: one call for every pull request."""
+
+    path = (root / module_path).resolve()
+    if not path.is_relative_to(root.resolve()) or not path.is_file():
+        raise TaskError(f"[tasks] taken_module {module_path} is not a file of the base commit")
+    if not pulls:
+        return {}
+    with tempfile.TemporaryDirectory(prefix="autoform-work-taken-") as scratch:
+        data = Path(scratch) / "input.json"
+        data.write_text(json.dumps({"items": [dict(item) for item in items], "pulls": [dict(pull) for pull in pulls]}),
+                        encoding="utf-8")
+        try:
+            done = run_command([sys.executable, "-I", "-c", _TAKEN, path, data], cwd=root, env=env, timeout=600)
+        except GitError as error:
+            raise TaskError(f"{module_path}: taken() did not run: {error}") from None
+    try:
+        held = json.loads(done.stdout) if done.returncode == 0 else None
+    except ValueError:
+        held = None
+    if not isinstance(held, dict):
+        raise TaskError(f"{module_path}: taken() failed: {(done.stderr or done.stdout)[-500:]}")
+    by_node = {str(item.get("node_id")): task_id(item) for item in items}
+    return {by_node.get(node, node): numbers for node, numbers in held.items()}
 
 
 def tasks_named_by(
     profile: Profile,
-    checkout: Path,
+    root: Path,
     items: Sequence[Mapping[str, object]],
     *,
     title: str,
     body: str,
     branch: str,
     body_html: Callable[[], str],
+    env: Mapping[str, str],
 ) -> set[str]:
     """Ids of the tasks a pull request with this title, body and branch would take."""
 
     if profile.taken_module:
-        taken = load_taken_function(checkout, profile.taken_module)
         pull = {"number": 0, "title": title, "body": body, "body_html": body_html(), "head": {"ref": branch}}
-        held = taken([dict(item) for item in items], [pull])
-        by_node = {str(item.get("node_id")): task_id(item) for item in items}
-        return {by_node.get(str(node), str(node)) for node in held}
-    return generic_taken(items, [{"title": title, "body": body, "branch": branch}])
+        return set(run_taken(root, profile.taken_module, items, [pull], env=env))
+    return set(generic_taken(items, [{"number": 0, "title": title, "body": body, "branch": branch}]))

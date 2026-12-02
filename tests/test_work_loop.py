@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import random
@@ -40,6 +41,15 @@ def git(cwd: Path, *args: str) -> str:
 
 
 # ---------------------------------------------------------------- command line
+
+
+@pytest.mark.parametrize("command", ["dashboard", "doctor"])
+def test_the_dashboard_and_doctor_commands_parse(command):
+    from autoform_cli.__main__ import main
+
+    with pytest.raises(SystemExit) as raised:
+        main(["work", command, "--help"])
+    assert raised.value.code == 0
 
 
 def test_work_shorthand_runs_the_loop_and_leaves_other_work_commands_alone():
@@ -90,14 +100,25 @@ def test_the_built_in_atlas_profile_loads_with_its_instructions(tmp_path):
     assert profile.publish_check and profile.publish_check_public == "--public"
 
 
-def test_a_checkout_profile_wins_over_the_built_in_one_and_an_explicit_one_wins_over_both(tmp_path):
+@posix_only
+def test_the_base_commit_s_profile_wins_over_the_built_in_one_and_an_explicit_one_wins_over_both(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
     (tmp_path / ".autoform").mkdir()
-    (tmp_path / ".autoform" / "work.toml").write_text(profile_text(tasks='phases = ["statement"]'))
-    assert load_profile(tmp_path, "facebookresearch/atlas-lean").phases == ("statement",)
+    (tmp_path / ".autoform" / "work.toml").write_text(profile_text(tasks='phases = ["statement"]',
+                                                                   agent='instructions = "worker.md"'))
+    (tmp_path / ".autoform" / "worker.md").write_text("Committed.\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
+    # The working tree is not the base: what an agent or a pull request changed there is never read.
+    (tmp_path / ".autoform" / "work.toml").write_text(profile_text(tasks='command = ["evil"]'))
+    (tmp_path / ".autoform" / "worker.md").write_text("Edited.\n")
+    profile = load_profile(tmp_path, "facebookresearch/atlas-lean", base="HEAD")
+    assert profile.phases == ("statement",) and profile.task_command is None and profile.instructions == "Committed.\n"
+    assert load_profile(tmp_path, "facebookresearch/atlas-lean").source.startswith("built-in")
     explicit = tmp_path / "mine.toml"
     explicit.write_text(profile_text(pull_request='branch_prefix = "mine/"'))
-    assert load_profile(tmp_path, "facebookresearch/atlas-lean", explicit).branch_prefix == "mine/"
-    assert load_profile(tmp_path / ".autoform", "someone/else") == Profile()
+    assert load_profile(tmp_path, "facebookresearch/atlas-lean", explicit, base="HEAD").branch_prefix == "mine/"
+    assert load_profile(tmp_path, "someone/else") == Profile()
 
 
 @pytest.mark.parametrize(
@@ -112,11 +133,48 @@ def test_a_checkout_profile_wins_over_the_built_in_one_and_an_explicit_one_wins_
         profile_text(verify="statement_fidelity = 'yes'"),
         profile_text(agent="instructions = '../outside.md'"),
         profile_text(mystery="x = 1"),
+        profile_text(pull_request="claim = 'issue'"),
+        profile_text(review="max_lines = 0"),
+        profile_text(review="guide = '../REVIEWING.md'"),
+        profile_text(merge="check = []"),
+        profile_text(merge="command = ['x']"),
+        profile_text(merge="cmd = ['x']"),
     ],
 )
 def test_a_profile_with_a_wrong_key_or_value_is_refused(tmp_path, text):
     with pytest.raises(ProfileError):
         parse_profile(text, source="test", base_dir=tmp_path)
+
+
+def test_the_jobs_opt_in_through_the_profile_and_default_off(tmp_path):
+    assert Profile().merge_check is None and Profile().review_guide == () and Profile().pr_claim is None
+    profile = parse_profile(profile_text(
+        tasks='claim_issues = "[Claim]"',
+        pull_request='claim = "draft"',
+        review='guide = ["REVIEWING.md", "CONTRIBUTING.md"]\nclaim = "Mine."\nskip_paths = [".github/"]\nmax_lines = 400\n'
+               'skip_trailers = ["Graph-sync-base"]',
+        merge='check = ["preflight", "{number}", "--json"]\nhandoff = ["fork", "codex"]',
+    ), source="test", base_dir=tmp_path)
+    assert profile.pr_claim == "draft" and profile.review_guide == ("REVIEWING.md", "CONTRIBUTING.md")
+    assert profile.review_claim == "Mine." and profile.review_skip_paths == (".github/",)
+    assert profile.review_max_lines == 400 and profile.claim_issues == "[Claim]"
+    assert profile.review_skip_trailers == ("Graph-sync-base",)
+    assert profile.merge_check == ("preflight", "{number}", "--json") and profile.merge_handoff == ("fork", "codex")
+    assert parse_profile(profile_text(review='guide = "REVIEWING.md"'), source="t").review_guide == ("REVIEWING.md",)
+
+
+def test_only_and_skip_leave_the_kinds_of_job_named():
+    from autoform_cli.work_loop.cli import jobs_of
+    from autoform_cli.work_loop.worker import WorkerError
+
+    def jobs(only=None, skip=None):
+        return set(jobs_of(argparse.Namespace(only=only, skip=skip)))
+
+    assert jobs() == {"fix", "queue", "review", "author"}
+    assert jobs(only=[("review",), ("fix", "queue")]) == {"review", "fix", "queue"}
+    assert jobs(skip=[("author",)]) == {"fix", "queue", "review"}
+    with pytest.raises(WorkerError):
+        jobs(only=[("author",)], skip=[("author",)])
 
 
 # ---------------------------------------------------------------- agents
@@ -297,6 +355,133 @@ def test_a_round_takes_a_person_first_then_a_conflict_then_a_change_request_then
     assert decide(pr(reviews=[bot_review("APPROVED")], checks=[check("build"), check("codex-verdict")])).kind == "ready"
 
 
+def test_a_queued_pull_request_is_left_alone():
+    person = {"id": "issue:1", "kind": "comment", "author": "alice", "bot": False, "body": "?"}
+    assert decide(pr(in_merge_queue=True, comments=[person], mergeable="CONFLICTING")).kind == "wait"
+
+
+def test_only_required_checks_are_repaired_or_waited_for_and_an_approval_asks_for_nothing():
+    green = [check("build"), check("codex-verdict")]
+    advisory = pr(checks=[*green, check("Blueprint Pages", "FAILURE")], reviews=[bot_review("APPROVED")])
+    action = decide(advisory)
+    assert action.kind == "ready" and "advisory checks failed: CI / Blueprint Pages" in action.reason
+    # The review bot's own checks still must pass, and with nothing required every check counts, as before.
+    assert decide(pr(checks=[check("build"), check("codex-verdict", "FAILURE")], reviews=[bot_review("APPROVED")])).kind == "wait"
+    assert decide(advisory, required=set()).kind == "fix-ci"
+    approval = {"id": "review:7", "kind": "review", "author": "carol", "bot": False, "state": "APPROVED",
+                "body": "Looks good"}
+    asks = dict(approval, id="review:8", state="COMMENTED", body="Why this bound?")
+    assert decide(pr(checks=green, reviews=[bot_review("APPROVED")], comments=[approval])).kind == "ready"
+    assert decide(pr(checks=green, reviews=[bot_review("APPROVED")], comments=[asks])).kind == "human"
+
+
+def test_another_worker_s_change_request_asks_for_changes_and_its_other_notes_do_not():
+    asks = {"id": "review:9", "kind": "review", "author": "carol", "bot": False, "state": "CHANGES_REQUESTED",
+            "body": 'Fix it.\n<!-- autoform-work {"head":"h1","review":"change requested","site":"carol-1"} -->'}
+    approves = dict(asks, id="review:10", body='Fine.\n<!-- autoform-work {"head":"h1","review":"approved"} -->')
+    claim = {"id": "issue:11", "kind": "comment", "author": "carol", "bot": False,
+             "body": 'Mine.\n<!-- autoform-work {"review":"claim","site":"carol-1"} -->'}
+    people = prstate.human_comments(pr(comments=[asks, approves, claim]))
+    assert [comment["id"] for comment in people] == ["review:9"]
+
+
+def test_review_picking_takes_only_what_nobody_but_its_author_and_bots_engaged_with():
+    from autoform_cli.work_loop import review
+
+    base = pr(base="main", author="alice", additions=10, deletions=2, conversation_complete=True)
+
+    def problem(value, claimed=False, max_lines=100):
+        return review.pick_problem(value, login="me", base="main", max_lines=max_lines, required={"build"},
+                                   claimed=claimed)
+
+    bot = {"id": "issue:1", "kind": "comment", "author": "meta-cla", "bot": True, "body": "CLA"}
+    own = {"id": "issue:2", "kind": "comment", "author": "alice", "bot": False, "body": "Ready."}
+    other = {"id": "issue:3", "kind": "comment", "author": "bob", "bot": False, "body": "Mine."}
+    assert problem({**base, "comments": [bot, own]}) == ""
+    assert "@bob" in problem({**base, "comments": [other]})
+    assert "@bob" in problem({**base, "reviews": [{"author": "bob", "author_type": "User", "state": "COMMENTED"}]})
+    assert problem({**base, "reviews": [{"author": "github-actions", "author_type": "Bot", "state": "COMMENTED"}]}) == ""
+    assert "longer than one read" in problem({**base, "conversation_complete": False})
+    # A pull request this login claimed is its own: others' engagement since does not matter.
+    assert problem({**base, "comments": [other]}, claimed=True) == ""
+    assert "opened it" in problem({**base, "author": "Me"})
+    assert "over the limit" in problem(base, max_lines=11) and problem(base, max_lines=12) == ""
+    assert "no size" in problem({**base, "additions": None})
+    assert "draft" in problem({**base, "draft": True})
+    assert "required checks" in problem({**base, "checks": [check("build", "FAILURE")]})
+    assert "required checks" in problem({**base, "checks": [check("lint")]})
+    search = {"isDraft": False, "author": {"login": "alice"}, "additions": 1, "deletions": 1,
+              "comments": {"totalCount": 1, "nodes": [{"author": {"login": "meta-cla", "__typename": "Bot"}}]},
+              "reviews": {"totalCount": 0}, "reviewThreads": {"totalCount": 0}}
+    assert review.search_problem(search, login="me", max_lines=10) == ""
+    assert review.search_problem({**search, "comments": {"totalCount": 11, "nodes": []}}, login="me", max_lines=10)
+    assert review.search_problem({**search, "reviews": {"totalCount": 1}}, login="me", max_lines=10) == "reviewed"
+
+
+def test_reserved_paths_secrets_reports_and_restricted_agents():
+    from autoform_cli.work_loop import review
+    from autoform_cli.work_loop.agents import AgentError, agent_command
+    from autoform_cli.work_loop.github import GitHubError, refuse_secrets
+
+    patterns = [".github/", "scripts/", "CONTRIBUTING.md", "lean-toolchain"]
+    assert review.reserved(["MathlibExt/A.lean", "scripts/x.py"], patterns) == "scripts/x.py"
+    assert review.reserved(["docs/CONTRIBUTING.md"], patterns) == "docs/CONTRIBUTING.md"
+    assert review.reserved(["MathlibExt/scripts.lean", "blueprint/a.md"], patterns) == ""
+    for secret in ("ghp_" + "a" * 36, "github_pat_" + "b" * 30, "-----BEGIN OPENSSH PRIVATE KEY-----",
+                   "AKIA" + "C" * 16):
+        with pytest.raises(GitHubError):
+            refuse_secrets("fine", f"see {secret} here")
+    refuse_secrets("ghp is a word; AKIA too short", None)
+    assert review.parse_report('Done.\n```json\n{"action": "review", "verdict": "approved"}\n```') == {
+        "action": "review", "verdict": "approved"}
+    assert review.parse_report("no json") == {}
+    command = agent_command(AgentSpec("claude", "opus"), cwd=Path("."), extra_args=["--tools", "Bash"], restricted=True)
+    assert command[command.index("--tools") + 1] == "WebSearch,WebFetch" and "Bash" not in command
+    assert "--restricted" in command and "--dangerously-skip-permissions" not in command
+    with pytest.raises(AgentError):
+        agent_command(AgentSpec("codex"), cwd=Path("."), restricted=True)
+
+
+@posix_only
+def test_review_records_belong_to_one_repository_and_login(tmp_path):
+    first = make_worker(tmp_path, login="me")
+    other = make_worker(tmp_path, login="you")
+    third = make_worker(tmp_path, login="me", repository="o/other")
+    first.update_review(7, claimed_at="2026-01-01T00:00:00Z")
+    assert [record["number"] for record in first.claimed()] == [7]
+    assert other.claimed() == [] and third.claimed() == []
+
+
+def test_codeowners_rules_match_as_github_does_and_the_last_match_wins():
+    from autoform_cli.work_loop import review
+
+    rules = review.parse_codeowners(
+        "# owners\n*.md @docs\n/blueprint/ @org/editors # the wiki\nscripts/taxonomy.json @me\nWantedExt @wanted\n"
+        "**/Test/** @tests\n/README.md\n"
+    )
+    assert review.owners_of("docs/guide.md", rules) == ("@docs",)
+    assert review.owners_of("blueprint/roadmap/a/README.md", rules) == ("@org/editors",)
+    assert review.owners_of("x/blueprint/a.md", rules) == ("@docs",)
+    assert review.owners_of("scripts/taxonomy.json", rules) == ("@me",)
+    assert review.owners_of("WantedExt/A/B.lean", rules) == ("@wanted",)
+    assert review.owners_of("MathlibExt/Test/A.lean", rules) == ("@tests",)
+    assert review.owners_of("README.md", rules) == ()
+    assert review.owners_of("Main.lean", rules) == ()
+
+
+def test_a_posted_review_ends_with_its_verdict_and_says_an_agent_wrote_it():
+    from autoform_cli.work_loop import review
+
+    body = review.review_body("1. `A.lean` line 3: wrong bound.\nVerdict: approved", verdict="change requested",
+                              login="me", agent="Claude Code", guide="REVIEWING.md", base="main", head="abc",
+                              site="me-a", to="", code_owner=True)
+    assert body.rstrip().splitlines()[-1] == "Verdict: change requested" and body.count("Verdict:") == 1
+    assert "written by an AI agent (Claude Code)" in body and "code owner" in body
+    assert parse_marker(body) == {"head": "abc", "review": "change requested", "site": "me-a", "to": ""}
+    reply = review.reply_body("It does.", login="me", agent="Claude Code", head="abc", site="me-a", to="issue:9")
+    assert parse_marker(reply) == {"head": "abc", "review": "reply", "site": "me-a", "to": "issue:9"}
+
+
 def test_a_handled_or_stale_change_request_is_not_fixed_again():
     asks = [bot_review("CHANGES_REQUESTED")]
     assert decide(pr(reviews=asks), {"handled": ["review:1"]}).kind == "wait"
@@ -325,7 +510,7 @@ def test_a_spent_repair_budget_parks_the_pull_request_but_a_person_is_still_answ
         ({"draft": True}, "draft"),
         ({"checks": [check("build", "", status="QUEUED")]}, "waiting for checks"),
         ({"checks": []}, "waiting for checks"),
-        ({"checks": [check("build"), check("x", "ACTION_REQUIRED")]}, "maintainer"),
+        ({"checks": [check("build", "ACTION_REQUIRED")]}, "maintainer"),
         ({"checks": [check("build", "CANCELLED")]}, "re-run"),
         ({"reviews": []}, "review of the head"),
         ({"reviews": [bot_review("APPROVED", commit="older")]}, "review of the head"),
@@ -370,8 +555,8 @@ def test_a_reviewer_with_a_user_account_is_never_taken_for_a_person():
 
 def test_a_check_red_on_the_base_is_matched_by_its_own_name_not_by_its_label():
     value = pr(checks=[check("ci / build", "FAILURE", workflow="CI")], reviews=[bot_review("APPROVED")])
-    assert decide(value, base_failures={"ci / build"}).kind == "wait"
-    assert decide(value, base_failures={"build"}).kind == "fix-ci"
+    assert decide(value, required={"ci / build"}, base_failures={"ci / build"}).kind == "wait"
+    assert decide(value, required={"ci / build"}, base_failures={"build"}).kind == "fix-ci"
 
 
 def test_merge_ready_waits_for_a_first_check_and_for_a_queued_rerun():
@@ -392,7 +577,7 @@ def test_a_pull_request_takes_a_task_only_by_naming_its_whole_article_id():
     other = dict(TASK, article_id="af_ffffffffffffffffffffffff", node_id="c/d")
     pulls = [{"title": "Prove b", "body": "Tasks: AF_0123456789ABCDEF01234567", "branch": ""},
              {"title": "x", "body": "af_ffffffffffffffffffffffff0", "branch": ""}]
-    assert tasks.generic_taken([TASK, other], pulls) == {TASK["article_id"]}
+    assert set(tasks.generic_taken([TASK, other], pulls)) == {TASK["article_id"]}
 
 
 def test_candidates_are_random_free_tasks_of_the_allowed_phases():
@@ -441,10 +626,10 @@ def test_the_self_check_uses_the_project_s_taken_function(tmp_path):
     other = dict(TASK, article_id="af_" + "1" * 24, node_id="c/d", lean_targets=[{"declaration": "C.d"}])
     profile = Profile(taken_module="taken.py")
     named = tasks.tasks_named_by(profile, tmp_path, [TASK, other], title="Prove A.b", body="uses C.d", branch="x",
-                                 body_html=lambda: "<p>uses C.d</p>")
+                                 body_html=lambda: "<p>uses C.d</p>", env={})
     assert named == {TASK["article_id"], other["article_id"]}
     with pytest.raises(tasks.TaskError):
-        tasks.load_taken_function(tmp_path, "../outside.py")
+        tasks.run_taken(tmp_path, "../outside.py", [], [{}], env={})
 
 
 # ---------------------------------------------------------------- verification
@@ -715,7 +900,12 @@ def test_a_parked_pull_request_s_comment_never_quotes_local_detail_and_is_posted
         def comment(self, repository, number, body):
             comments.append(body)
 
+        def pull_request(self, repository, number):
+            return {"number": number, "head": "h", "comments": [{"author": "me", "body": c} for c in comments
+                                                                 if number == 6]}
+
     worker = make_worker(tmp_path, github=GitHubStub())
+    worker.still = lambda pr, head, draft=False: ""  # an open loop pull request at that head, not queued
     worker.park({"number": 5, "head": "h"}, "the base does not build: /home/someone/Proj/X.lean:3: error")
     assert len(comments) == 1 and "/home/someone" not in comments[0] and "<!-- autoform-work" in comments[0]
     assert "/home/someone" in worker.state.pr_record(5)["parked"]
@@ -863,7 +1053,9 @@ def test_a_dry_run_records_no_closed_pull_request(tmp_path):
         worker = make_worker(tmp_path / str(dry_run), github=GitHubStub(), dry_run=dry_run)
         worker.board = type("Board", (), {"release": lambda self, key: True})()
         worker.state.update_pr(9, claim=ARTICLE_ID, worker="w1")
-        assert worker.loop_pull_requests() == []
+        assert worker.loop_pull_requests() == [] and worker.state.pr_record(9).get("closed") is None
+        # A round records closures only when it writes: never in a dry run.
+        assert worker.loop_pull_requests(record=not dry_run) == []
         assert worker.state.pr_record(9).get("closed") == closed
 
 
@@ -897,18 +1089,38 @@ def test_an_unknown_cost_stops_every_worker_of_the_run_for_good(tmp_path):
 def test_a_withheld_reply_is_not_an_answer_and_a_delivered_one_is_not_posted_twice(tmp_path):
     comments = []
 
+    owned = {"number": 1, "head": "h", "state": "OPEN", "draft": False, "author": "me", "base": "main",
+             "head_repository": "me/r", "branch": "autoform-work/x", "conversation_complete": True,
+             "body": '<!-- autoform-work {"task":"af_x"} -->'}
+
     class GitHubStub:
+        visible: list = []
+
         def comment(self, repository, number, body):
             comments.append(body)
 
+        def pull_request(self, repository, number):
+            return {**owned, "comments": [{"author": "me", "body": text} for text in self.visible]}
+
     refusing = make_worker(tmp_path / "a", github=GitHubStub(),
                            profile=Profile(publish_check=(sys.executable, "-c", "raise SystemExit(1)")))
+    refusing.base_checkout = lambda: tmp_path  # the check runs from the base branch's checkout
     assert refusing.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is False
     assert comments == []
-    worker = make_worker(tmp_path / "b", github=GitHubStub())
+    github = GitHubStub()
+    worker = make_worker(tmp_path / "b", github=github)
+    # A pull request that changed while the reply was checked gets it in a later round.
+    owned["head"] = "h2"
+    assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is None and comments == []
+    owned["head"] = "h"
     assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is True
     delivered = {"number": 1, "head": "h", "comments": [{"author": "me", "body": comments[0]}]}
     assert worker.reply(delivered, "Done.", to=["c1"]) is True and len(comments) == 1
+    # A reply only the last read shows (its answer was lost) is not posted again; an incomplete read waits.
+    github.visible = [comments[0]]
+    assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c1"]) is True and len(comments) == 1
+    github.visible, owned["conversation_complete"] = [], False
+    assert worker.reply({"number": 1, "head": "h", "comments": []}, "Done.", to=["c2"]) is None and len(comments) == 1
 
 
 @posix_only
@@ -937,8 +1149,8 @@ def test_the_picker_runs_from_its_whole_directory_at_the_base(tmp_path):
     git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
     (tmp_path / "scripts" / "picker.py").write_text("raise SystemExit('edited')\n")
     root = gitops.export_tree(tmp_path, "HEAD", "scripts", tmp_path / "out")
-    taken = tasks.load_taken_function(root, "scripts/picker.py")
-    assert taken([], []) == {"af_x"}
+    # It runs in a process of its own, which gets only the environment it is given.
+    assert set(tasks.run_taken(root, "scripts/picker.py", [], [{"number": 1}], env={"GH_TOKEN": ""})) == {"af_x"}
 
 
 @posix_only
@@ -1025,7 +1237,7 @@ def test_the_picker_export_ignores_archive_attributes(tmp_path):
 
 
 @posix_only
-def test_a_parking_notice_that_fails_to_post_is_retried_not_forgotten(tmp_path):
+def test_a_parking_notice_that_fails_to_post_is_decided_again_and_a_changed_pull_request_is_not_parked(tmp_path):
     from autoform_cli.work_loop.github import GitHubError
 
     class FlakyGitHub:
@@ -1036,14 +1248,19 @@ def test_a_parking_notice_that_fails_to_post_is_retried_not_forgotten(tmp_path):
             if FlakyGitHub.calls == 1:
                 raise GitHubError("HTTP 502")
 
+        def pull_request(self, repository, number):
+            return {"number": number, "head": "h", "comments": []}
+
     worker = make_worker(tmp_path, github=FlakyGitHub())
+    worker.still = lambda pr, head, draft=False: ""
     with pytest.raises(GitHubError):
         worker.park({"number": 4, "head": "h"}, "why", public="a reason")
-    record = worker.state.pr_record(4)
-    assert record.get("pending_park") == "why" and not record.get("parked")
-    worker.park({"number": 4, "head": "h"}, "why", public="a reason")
-    record = worker.state.pr_record(4)
-    assert record.get("parked") == "why" and not record.get("pending_park") and FlakyGitHub.calls == 2
+    assert not worker.state.pr_record(4).get("parked")  # a later round decides afresh
+    assert worker.park({"number": 4, "head": "h"}, "why", public="a reason") is True
+    assert worker.state.pr_record(4).get("parked") == "why" and FlakyGitHub.calls == 2
+    # A pull request queued or changed meanwhile is not parked: the decision is dropped.
+    worker.still = lambda pr, head, draft=False: "it is in the merge queue"
+    assert worker.park({"number": 9, "head": "h"}, "why") is False and not worker.state.pr_record(9).get("parked")
 
 
 @posix_only
@@ -1087,11 +1304,12 @@ def test_no_agent_is_dispatched_once_the_run_must_stop_and_a_codex_cost_is_never
     assert Runner.runs == 1
 
 
-def test_checks_of_two_producers_both_count_and_stale_checks_spend_no_repair():
+def test_a_required_check_counts_only_from_the_app_its_rule_names_and_stale_checks_spend_no_repair():
     approved = {"reviews": [bot_review("APPROVED")]}
     failed = dict(check("build", "FAILURE", workflow=""), app=202)
     passed = dict(check("build", started="2026-01-01T05:00:00Z", workflow=""), app=101)
-    assert decide(pr(checks=[failed, passed], **approved), required={("build", 101)}).kind == "fix-ci"
+    assert decide(pr(checks=[failed, passed], **approved), required={("build", 101)}).kind == "ready"
+    assert decide(pr(checks=[failed, passed], **approved), required={"build"}).kind == "fix-ci"
     stale = pr(checks=[check("build", "FAILURE")], checks_commit="h0", **approved)
     assert decide(stale).kind == "wait"
 
@@ -1395,3 +1613,433 @@ def test_an_alias_of_the_repository_root_counts_every_path_beneath_it(tmp_path):
     (tmp_path / "Lib").symlink_to("docs")
     check = verify.run_steps(tmp_path, base=base, profile=Profile(), env=dict(os.environ), targets=None, phase=None)
     assert "Lib: a changed symbolic link to Lean sources" in check.failures()[0]["detail"]
+
+
+def test_a_restricted_run_counts_only_when_every_init_lists_exactly_the_web_tools_and_it_finished():
+    from autoform_cli.work_loop.agents import Usage, confined
+
+    good = (["WebFetch", "WebSearch"], [])
+
+    def usage(*inits, **fields):
+        return Usage(backend="claude", **{"exit_status": 0, "succeeded": True, "inits": list(inits), **fields})
+
+    assert confined(usage(good)) and confined(usage(good, good))
+    assert not confined(usage())  # no init at all
+    assert not confined(usage((["WebFetch", "WebSearch", "Bash"], []), good))  # an earlier init had a shell
+    assert not confined(usage((None, None)))  # an init missing both fields
+    assert not confined(usage((["WebFetch", "WebSearch"], None)))
+    assert not confined(usage((["WebFetch", "WebFetch"], [])))
+    assert not confined(usage((["WebFetch", "WebSearch"], [{"name": "x"}])))
+    assert not confined(usage(good, succeeded=False)) and not confined(usage(good, exit_status=1))
+    assert not confined(usage(good, timed_out=True))
+
+
+# Verdicts of ATLAS's real scripts/queue/preflight.py `evaluate` on its test fixture `ready_facts` (atlas-lean
+# 0f0a5ac0), cut to the failing checks; the review of round 2 named these cases.
+PREFLIGHT = {
+    "fork, green": [{"name": "fork", "ok": False, "provenance_only": False, "hand_check": True}],
+    "fork, no Codex verdict": [{"name": "codex", "ok": False, "provenance_only": False, "hand_check": False},
+                               {"name": "fork", "ok": False, "provenance_only": False, "hand_check": True}],
+    "fork, unattested Codex approval": [{"name": "codex", "ok": False, "provenance_only": False, "hand_check": False},
+                                        {"name": "fork", "ok": False, "provenance_only": False, "hand_check": True}],
+    "fork, CI too old": [{"name": "freshness", "ok": False, "provenance_only": False, "hand_check": False},
+                         {"name": "fork", "ok": False, "provenance_only": False, "hand_check": True}],
+    "same repository, a run of unknown provenance": [
+        {"name": "required checks", "ok": False, "provenance_only": True, "hand_check": False}],
+}
+
+
+@pytest.mark.parametrize(("case", "fork", "expected"), [
+    ("fork, green", True, "carol"),
+    ("fork, no Codex verdict", True, "carol"),
+    ("fork, unattested Codex approval", True, "carol"),  # the comment asserts no eligibility: a maintainer checks
+    ("fork, CI too old", True, None),
+    ("same repository, a run of unknown provenance", False, None),
+    ("same repository, a run of unknown provenance", True, "carol"),  # the fork exception
+])
+def test_a_handoff_needs_a_fork_an_approval_of_the_head_and_only_failures_a_maintainer_clears(tmp_path, case, fork,
+                                                                                              expected):
+    worker = make_worker(tmp_path, profile=Profile(merge_check=("check",), merge_handoff=("fork", "codex")),
+                         repository="o/r")
+    verdict = {"ready": False, "head": "h1", "checks": [{"name": "state", "ok": True}, *PREFLIGHT[case]]}
+    value = {"head": "h1", "author": "alice", "conversation_complete": True,
+             "head_repository": "alice/r" if fork else "o/r",
+             "reviews": [{"author": "carol", "author_type": "User", "state": "APPROVED", "commit": "h1",
+                          "submitted_at": "2026-11-23T17:00:00Z"}]}
+    assert worker.handoff_approver(value, verdict) == expected
+
+
+def test_a_handoff_needs_a_standing_approval_by_someone_other_than_the_author_or_a_bot(tmp_path):
+    worker = make_worker(tmp_path, profile=Profile(merge_check=("check",), merge_handoff=("fork",)), repository="o/r")
+    verdict = {"ready": False, "head": "h1", "checks": PREFLIGHT["fork, green"]}
+
+    def approver(*reviews, **fields):
+        value = {"head": "h1", "author": "alice", "conversation_complete": True, "head_repository": "alice/r",
+                 "reviews": [{"author_type": "User", "commit": "h1", "submitted_at": f"2026-11-23T17:0{index}:00Z",
+                              **review} for index, review in enumerate(reviews)], **fields}
+        return worker.handoff_approver(value, verdict)
+
+    assert approver({"author": "carol", "state": "APPROVED"}) == "carol"
+    assert approver({"author": "carol", "state": "APPROVED", "commit": "h0"}) is None  # another head
+    assert approver({"author": "", "state": "APPROVED"}) is None and approver({"author": "ghost", "state": "APPROVED"}) is None
+    assert approver({"author": "alice", "state": "APPROVED"}) is None
+    assert approver({"author": "codex[bot]", "state": "APPROVED", "author_type": "Bot"}) is None
+    assert approver({"author": "carol", "state": "APPROVED"}, {"author": "erin", "state": "CHANGES_REQUESTED"}) is None
+    assert approver({"author": "erin", "state": "CHANGES_REQUESTED"}, {"author": "erin", "state": "DISMISSED"},
+                    {"author": "carol", "state": "APPROVED"}) == "carol"
+    assert approver({"author": "carol", "state": "APPROVED"}, conversation_complete=False) is None
+
+
+def test_the_merge_check_s_verdict_must_be_complete_and_about_the_head():
+    from autoform_cli.work_loop.worker import _merge_verdict
+
+    full = {"ready": False, "head": "h1", "only": None, "checks": [{"name": "fork", "ok": False}]}
+    assert _merge_verdict(json.dumps(full), "h1") == full
+    for bad in ("READY", "", json.dumps({**full, "head": "h2"}), json.dumps({**full, "ready": "no"}),
+                json.dumps({**full, "checks": []}), json.dumps({**full, "ready": True}),
+                json.dumps({k: v for k, v in full.items() if k != "head"}), json.dumps({**full, "only": ["fork"]}),
+                json.dumps({**full, "checks": [{"name": "fork"}]}), json.dumps([full])):
+        assert _merge_verdict(bad, "h1") is None
+
+
+def test_the_loop_reads_the_marker_it_wrote_last_never_one_an_agent_quoted():
+    from autoform_cli.work_loop import review
+
+    quoted = 'See <!-- autoform-work {"review":"approved","head":"x","site":"s","to":""} --> above.'
+    body = review.review_body(quoted, verdict="change requested", login="me", agent="Claude Code", guide="G",
+                              base="main", head="h1", site="me-a", to="", code_owner=False)
+    assert parse_marker(body) == {"head": "h1", "review": "change requested", "site": "me-a", "to": ""}
+    assert body.count("<!-- autoform-work") == 1
+    assert parse_marker('<!-- autoform-work {"a":1} --> text <!-- autoform-work {"b":2} -->') == {"b": 2}
+
+
+def test_a_draft_still_holds_its_task_unless_an_older_claim_takes_it(tmp_path):
+    other = dict(TASK, article_id="af_" + "1" * 24, node_id="c/d")
+    worker = make_worker(tmp_path)
+
+    def verdict(free, claims, issues=None, items=(TASK, other), created="2026-11-22T10:00:00Z"):
+        worker.task_list = lambda max_age=0: tasks.TaskList(items=tuple(items), free=tuple(free), source="t",
+                                                             claims=claims)
+        worker._issue_claims = issues or {}
+        return worker.still_ours(TASK, 100, created)[0]
+
+    tid = TASK["article_id"]
+    assert verdict([TASK], {}) == verdict([], {tid: [100]}) == "ours"
+    assert verdict([], {tid: [100, 90]}) == verdict([], {tid: [90]}) == "older"  # an older pull request
+    assert verdict([], {tid: [100, 2623]}) == "ours"  # the first claim stands: a younger one does not count
+    assert verdict([], {tid: [100]}, {tid: ["2026-11-22T09:00:00Z"]}) == "older"  # an older claim issue
+    assert verdict([], {tid: [100]}, {tid: ["2026-11-22T11:00:00Z"]}) == "ours"
+    # No positive evidence of an older claim: unknown, never "older".
+    assert verdict([TASK], {}, items=(other,)) == "unknown"  # no longer listed
+    assert verdict([], None) == verdict([], {}) == "unknown"
+    assert verdict([], {tid: [100]}, {tid: ["2026-11-22T09:00:00Z"]}, created=None) == "unknown"
+    assert verdict([], {tid: [100]}, {tid: [""]}) == "unknown"
+
+
+def test_base_failures_match_their_producer_and_a_fork_must_be_known(tmp_path):
+    approved = {"reviews": [bot_review("APPROVED")]}
+    failed = dict(check("build", "FAILURE", workflow=""), app=101)
+    assert decide(pr(checks=[failed], **approved), base_failures={("build", "202")}).kind == "fix-ci"
+    assert decide(pr(checks=[failed], **approved), base_failures={("build", "101")}).kind == "wait"
+    worker = make_worker(tmp_path, profile=Profile(merge_check=("check",), merge_handoff=("fork",)), repository="o/r")
+    verdict = {"ready": False, "head": "h1", "checks": [{"name": "fork", "ok": False}]}
+    value = {"head": "h1", "author": "alice", "conversation_complete": True, "head_repository": "",
+             "reviews": [{"author": "carol", "author_type": "User", "state": "APPROVED", "commit": "h1"}]}
+    assert worker.handoff_approver(value, verdict) is None
+    assert worker.handoff_approver({**value, "head_repository": "alice/r"}, verdict) == "carol"
+
+
+def test_the_picker_and_the_loop_read_one_task_list(tmp_path):
+    listed = tmp_path / "tasks.json"
+    listed.write_text(json.dumps({"commit": "c1", "items": [TASK]}))
+    script = tmp_path / "pick.py"
+    script.write_text(textwrap.dedent("""\
+        import json, sys
+        args = sys.argv[1:]
+        source = args[args.index("--tasks") + 1] if "--tasks" in args else sys.argv[0].replace("pick.py", "tasks.json")
+        data = json.load(open(source))
+        rows = json.loads(open(sys.argv[0].replace("pick.py", "rows.json")).read())
+        print(json.dumps({"tasks": source, "commit": data["commit"], "next": [], "taken_by": rows}))
+        """))
+    (tmp_path / "rows.json").write_text(json.dumps([{"node_id": TASK["node_id"], "pull_requests": [7]}]))
+
+    def load(**profile):
+        return tasks.load_tasks(Profile(task_command=(sys.executable, str(script)), tasks_option="--tasks", **profile),
+                                tmp_path, tasks_override=None, env=dict(os.environ), open_pulls=lambda: [])
+
+    assert load(task_source=str(listed)).claims == {TASK["article_id"]: [7]}
+    assert load().claims == {TASK["article_id"]: [7]}  # no source: the picker's list, read again, must match it
+    for rows in ([{"node_id": "elsewhere", "pull_requests": [7]}],  # a task the list does not hold
+                 [{"node_id": TASK["node_id"], "pull_requests": []}],  # no pull request
+                 [{"node_id": TASK["node_id"], "pull_requests": ["7"]}], [{"node_id": TASK["node_id"]}],
+                 [{"node_id": TASK["node_id"], "pull_requests": [0]}],  # not a pull request number
+                 [{"node_id": TASK["node_id"], "pull_requests": [7]}] * 2):  # the same task twice
+        (tmp_path / "rows.json").write_text(json.dumps(rows))
+        assert load(task_source=str(listed)).claims is None  # unknown
+
+
+class HandInGitHub:
+    """A draft pull request and its fork branch, which the hand-in reads and writes. ``fail`` names writes that
+    raise before they apply, ``lost`` writes that apply but whose answer is lost, and ``after`` changes the pull
+    request right after a write of that kind (someone else's edit); ``lag`` reads show the head before a push."""
+
+    gh = "gh"
+
+    def __init__(self, pr, branch, fail=(), lost=(), after=None, lag=0):
+        self.pr, self.branch, self.writes = pr, branch, []
+        self.fail, self.lost, self.after, self.lag = set(fail), set(lost), dict(after or {}), lag
+        self.seen_head = pr["head"]
+
+    def _write(self, kind, apply):
+        from autoform_cli.work_loop.github import GitHubError
+
+        if kind in self.fail:
+            self.fail.discard(kind)
+            raise GitHubError("HTTP 502")
+        apply()
+        self.writes.append(kind)
+        changes = dict(self.after.pop(kind, {}))
+        self.branch = changes.pop("_branch", self.branch)
+        self.pr.update(changes)
+        if kind in self.lost:
+            self.lost.discard(kind)
+            raise GitHubError("HTTP 502 after the write")
+
+    def pull_request(self, repository, number):
+        pr = json.loads(json.dumps(self.pr))
+        if self.lag:
+            self.lag -= 1
+            pr["head"] = self.seen_head  # GitHub has not caught up with the push yet
+        else:
+            self.seen_head = self.pr["head"]
+        return pr
+
+    def repository(self, repository):
+        return {"default_branch": "main"}
+
+    def update_pull_request(self, repository, number, **fields):
+        def apply():
+            self.pr.update({key: fields[key] for key in ("title", "body") if key in fields})
+            if fields.get("state") == "closed":
+                self.pr["state"] = "CLOSED"
+        self._write("close" if fields.get("state") else "text", apply)
+
+    def comment(self, repository, number, body):
+        self._write("comment", lambda: self.pr["comments"].append({"author": "me", "body": body}))
+
+    def mark_ready(self, node_id):
+        self._write("ready", lambda: self.pr.update(draft=False))
+
+    def push(self, sha):
+        def apply():
+            self.branch = sha
+            self.pr["head"] = sha
+        self._write("push", apply)
+
+
+TEXTS = {}
+
+
+def hand_in_world(tmp_path, monkeypatch, *, head="claim", branch=None, draft=True, text="claim", record=True,
+                  picker=True, proof_here=True, **github_options):
+    from autoform_cli.work_loop import worker as worker_module
+    from autoform_cli.work_loop.worker import marker, text_key
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "p")
+    proof = git(tmp_path, "rev-parse", "HEAD") if proof_here else "e" * 40
+    claim = "c" * 40
+    mark = marker({"task": TASK["article_id"]})
+    final = f"Graph: {TASK['article_id']}\n\nProves it.\n\n{mark}"
+    texts = {"claim": ("Claim it", f"Claims it.\n\n{mark}"), "final": ("Prove it", final),
+             "other": ("Someone's title", f"Theirs.\n\n{mark}"), "indented": ("Prove it", "    " + final),
+             "crlf": ("Prove it", final.replace("\n", "\r\n") + "\n")}
+    heads = {"claim": claim, "proof": proof, "other": "d" * 40}
+    github = HandInGitHub({"number": 5, "id": "PR_5", "state": "OPEN", "draft": draft, "author": "me", "base": "main",
+                           "head_repository": "me/r", "branch": "autoform-work/x", "comments": [],
+                           "title": texts[text][0], "body": texts[text][1], "head": heads[head]},
+                          heads[branch or head], **github_options)
+    worker = make_worker(tmp_path, github=github)
+    worker.state.update_pr(5, draft_claim=True, claim_head=claim, claim_text=text_key(*texts["claim"]),
+                           task=TASK["article_id"], opened_at="2026-11-22T10:00:00Z")
+    if record:
+        worker.state.update_pr(5, handin={"claim": claim, "proof": proof, "title": texts["final"][0],
+                                          "body": texts["final"][1]})
+
+    def still_ours(task, number, created_at):
+        answer = picker(github) if callable(picker) else picker
+        return {True: ("ours", ""), False: ("older", "#3 is older"), None: ("unknown", "the picker failed")}[answer]
+
+    def safe_push(path, *, commit_sha, old, **options):
+        assert old == claim and github.branch == claim  # leased on the claim commit
+        github.push(commit_sha)
+
+    worker.still_ours = still_ours
+    monkeypatch.setattr(worker_module.gitops, "safe_push", safe_push)
+    monkeypatch.setattr(worker_module.gitops, "remote_branch", lambda url, branch, **options: github.branch)
+    return worker, github
+
+
+# The table in work-loop.md ("Handing a draft in"), one case per row.
+@pytest.mark.parametrize(("case", "expected", "writes"), [
+    (dict(head="claim", record=False), "draft-closed", ["comment", "close"]),
+    (dict(head="claim"), "pr-opened", ["push", "text", "ready"]),
+    (dict(head="claim", branch="proof"), "waiting", []),
+    (dict(head="claim", proof_here=False), "waiting", []),
+    (dict(head="proof", text="claim"), "pr-opened", ["text", "ready"]),
+    (dict(head="proof", text="final", picker=False), "claimed-by-older", ["comment", "close"]),
+    (dict(head="proof", text="final", picker=None), "waiting", []),  # unknown, the task unlisted among them
+    (dict(head="proof", text="final"), "pr-opened", ["ready"]),
+    (dict(head="proof", text="final", draft=False), "pr-opened", []),
+    (dict(head="other", text="final"), "operator", []),
+    (dict(head="proof", text="other"), "operator", []),
+    (dict(head="claim", draft=False), "operator", []),
+])
+def test_the_hand_in_does_what_the_state_table_says(tmp_path, monkeypatch, case, expected, writes):
+    worker, github = hand_in_world(tmp_path, monkeypatch, **case)
+    assert worker.hand_in(5)["outcome"] == expected
+    assert github.writes == writes
+    record = worker.state.pr_record(5)
+    assert bool(record.get("published")) == (expected == "pr-opened")
+    assert bool(record.get("needs_operator")) == (expected == "operator")
+    if expected == "pr-opened":
+        assert (github.pr["title"], github.pr["draft"]) == ("Prove it", False)
+    if expected not in ("draft-closed", "claimed-by-older"):
+        assert github.pr["state"] == "OPEN"  # a draft with a hand-in record closes only for an older claim
+
+
+@pytest.mark.parametrize(("failure", "first", "then"), [
+    (dict(fail=["text"]), ["push"], ["text", "ready"]),            # an error before the text is set
+    (dict(fail=["ready"]), ["push", "text"], ["ready"]),           # an error before the ready-mark
+    (dict(lost=["ready"]), ["push", "text", "ready"], []),         # a ready-mark whose answer was lost
+    (dict(fail=["push"]), [], ["push", "text", "ready"]),          # a push that did not land
+    (dict(lost=["push"]), ["push"], ["text", "ready"]),            # a push whose answer was lost
+])
+def test_an_error_at_any_step_keeps_the_draft_and_the_next_round_finishes_the_hand_in(tmp_path, monkeypatch, failure,
+                                                                                       first, then):
+    worker, github = hand_in_world(tmp_path, monkeypatch, head="claim", **failure)
+    result = worker.hand_in(5)
+    assert result["outcome"] == "unknown" and result["step"] in ("push", "text", "ready")
+    assert github.writes == first and github.pr["state"] == "OPEN"  # never closed on an error
+    assert worker.hand_in(5)["outcome"] == "pr-opened"
+    assert github.writes == first + then
+    assert (github.pr["title"], github.pr["draft"]) == ("Prove it", False)
+    assert worker.state.pr_record(5)["published"]
+
+
+def test_an_edited_claim_draft_is_neither_pushed_to_nor_closed(tmp_path, monkeypatch):
+    for record in (True, False):
+        worker, github = hand_in_world(tmp_path / str(record), monkeypatch, head="claim", text="other", record=record)
+        assert worker.hand_in(5)["outcome"] == "operator" and github.writes == []
+        assert github.pr["state"] == "OPEN"
+
+
+def test_a_draft_retargeted_right_after_the_push_gets_no_text(tmp_path, monkeypatch):
+    worker, github = hand_in_world(tmp_path, monkeypatch, head="claim", after={"push": {"base": "other"}})
+    assert worker.hand_in(5)["outcome"] == "pushed" and github.writes == ["push"]
+    assert worker.hand_in(5)["outcome"] == "operator" and github.writes == ["push"]
+
+
+def test_a_draft_edited_while_the_picker_runs_is_neither_closed_nor_marked_ready(tmp_path, monkeypatch):
+    for answer in (False, True):
+        def picker(github, answer=answer):
+            github.pr["body"] += "\nEdited."
+            return answer
+
+        worker, github = hand_in_world(tmp_path / str(answer), monkeypatch, head="proof", text="final", picker=picker)
+        assert worker.hand_in(5)["outcome"] == "waiting" and github.writes == []
+        assert worker.hand_in(5)["outcome"] == "operator" and github.pr["state"] == "OPEN"
+
+
+def test_a_read_that_lags_behind_the_loop_s_push_waits_and_is_never_the_operator_s(tmp_path, monkeypatch):
+    worker, github = hand_in_world(tmp_path, monkeypatch, head="claim", lag=0)
+    github.lag = 0
+
+    def lagging_push(sha):
+        github.branch, github.pr["head"] = sha, sha
+        github.writes.append("push")
+        github.lag = 2  # the next two reads still show the claim commit
+
+    github.push = lagging_push
+    assert worker.hand_in(5)["outcome"] == "pushed"
+    assert worker.hand_in(5)["outcome"] == "waiting"  # its branch holds the proof: no second push, no close
+    assert github.writes == ["push"] and not worker.state.pr_record(5).get("needs_operator")
+    assert worker.hand_in(5)["outcome"] == "pr-opened" and github.writes == ["push", "text", "ready"]
+
+
+def test_a_proof_that_cannot_be_read_here_waits_with_its_draft_open(tmp_path, monkeypatch):
+    for branch in ("claim", "proof"):  # the fork at the claim commit, or holding the proof already
+        worker, github = hand_in_world(tmp_path / branch, monkeypatch, head="claim", branch=branch, proof_here=False)
+        for _ in range(2):
+            assert worker.hand_in(5)["outcome"] == "waiting"
+        assert github.writes == [] and github.pr["state"] == "OPEN"
+        assert not worker.state.pr_record(5).get("needs_operator")
+
+
+def test_the_text_must_match_exactly_but_for_line_endings(tmp_path, monkeypatch):
+    for draft in (True, False):
+        worker, github = hand_in_world(tmp_path / f"i{draft}", monkeypatch, head="proof", text="indented", draft=draft)
+        assert worker.hand_in(5)["outcome"] == "operator" and github.writes == []
+        assert not worker.state.pr_record(5).get("published")
+    worker, github = hand_in_world(tmp_path / "crlf", monkeypatch, head="proof", text="crlf", draft=False)
+    assert worker.hand_in(5)["outcome"] == "pr-opened" and github.writes == []
+
+
+def test_a_task_the_picker_calls_both_free_and_taken_is_unknown(tmp_path):
+    listed = tmp_path / "tasks.json"
+    listed.write_text(json.dumps({"commit": "c1", "items": [TASK]}))
+    script = tmp_path / "pick.py"
+    script.write_text("import json, sys\nsource = sys.argv[sys.argv.index('--tasks') + 1]\n"
+                      "items = json.load(open(source))['items']\n"
+                      "print(json.dumps({'commit': 'c1', 'next': items, 'taken_by': "
+                      "[{'node_id': items[0]['node_id'], 'pull_requests': [7]}]}))\n")
+    found = tasks.load_tasks(Profile(task_command=(sys.executable, str(script)), tasks_option="--tasks",
+                                     task_source=str(listed)),
+                             tmp_path, tasks_override=None, env=dict(os.environ), open_pulls=lambda: [])
+    assert found.claims is None
+
+
+def test_a_release_reads_the_pull_request_again_and_says_nothing_once_it_closed_or_lost_its_claim(tmp_path):
+    comments = []
+    base = {"number": 7, "head": "h", "state": "OPEN", "conversation_complete": True, "comments": []}
+
+    class GitHubStub:
+        now = dict(base)
+
+        def comment(self, repository, number, body):
+            comments.append(body)
+
+        def pull_request(self, repository, number):
+            return dict(self.now)
+
+    github = GitHubStub()
+    worker = make_worker(tmp_path, github=github)
+    worker.update_review(7, claimed_at="2026-01-01T00:00:00Z", worker="w1")
+    github.now = {**base, "state": "CLOSED"}
+    assert worker.release_review(base, "it changes 2001 lines") is None and comments == []
+    assert worker.review_record(7)["closed"] == "closed"
+    worker.update_review(7, closed=None)
+    github.now = dict(base)  # open, but its claim comment is gone on a complete read
+    assert worker.release_review(base, "it changes 2001 lines") is None and comments == []
+    assert worker.review_record(7)["closed"] == "withdrawn"
+    worker.update_review(7, closed=None)
+    github.now = {**base, "head": "h2"}  # the reason was about another head
+    assert worker.release_review(base, "it changes 2001 lines") is None and comments == []
+
+
+@pytest.mark.parametrize("stage", ["claim", "text", "free", "older"])
+def test_a_pull_request_read_that_disagrees_with_the_fork_branch_means_wait(tmp_path, monkeypatch, stage):
+    case = {"claim": dict(head="claim", record=False), "text": dict(head="proof", text="claim"),
+            "free": dict(head="proof", text="final"), "older": dict(head="proof", text="final", picker=False)}[stage]
+    worker, github = hand_in_world(tmp_path, monkeypatch, branch="other", **case)
+    assert worker.hand_in(5)["outcome"] == "waiting"
+    assert github.writes == [] and github.pr["state"] == "OPEN" and not worker.state.pr_record(5).get("needs_operator")
+
+
+def test_a_branch_moved_after_the_closing_comment_keeps_the_draft_open(tmp_path, monkeypatch):
+    for case in (dict(head="claim", record=False), dict(head="proof", text="final", picker=False)):
+        worker, github = hand_in_world(tmp_path / case["head"], monkeypatch, after={"comment": {"_branch": "d" * 40}},
+                                       **case)
+        assert worker.hand_in(5)["outcome"] == "waiting"
+        assert github.writes == ["comment"] and github.pr["state"] == "OPEN"

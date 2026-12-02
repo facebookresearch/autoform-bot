@@ -869,7 +869,8 @@ def _add_work_parser(subparsers: argparse._SubParsersAction) -> None:
     work = subparsers.add_parser(
         "work", help="inspect the Markdown-derived formalization frontier, or work it unattended"
     )
-    work_subparsers = work.add_subparsers(dest="work_command", required=True)
+    # Bare `autoform work` is `autoform work dashboard`.
+    work_subparsers = work.add_subparsers(dest="work_command", required=False)
     work_run = work_subparsers.add_parser(
         "run",
         help="claim ready tasks, have a coding agent formalize them, and follow their pull requests "
@@ -878,6 +879,14 @@ def _add_work_parser(subparsers: argparse._SubParsersAction) -> None:
     work_loop_cli.add_run_arguments(work_run)
     work_status = work_subparsers.add_parser("status", help="show the work loop's pull requests, attempts and spend")
     work_loop_cli.add_status_arguments(work_status)
+    work_dashboard = work_subparsers.add_parser(
+        "dashboard", help="show what each job of the work loop would do now, then its status (bare `autoform work`)"
+    )
+    work_loop_cli.add_dashboard_arguments(work_dashboard)
+    work_doctor = work_subparsers.add_parser(
+        "doctor", help="check gh, git, the agents, Lean, the profile and the fork a work-loop worker needs"
+    )
+    work_loop_cli.add_doctor_arguments(work_doctor)
     work_list = work_subparsers.add_parser("list", help="list ready formalization leaves")
     work_list.add_argument(
         "target", nargs="?", default=".", help="project root or blueprint directory"
@@ -960,6 +969,10 @@ def _work(args: argparse.Namespace) -> int:
         return work_loop_cli.run_command(args)
     if args.work_command == "status":
         return work_loop_cli.status_command(args)
+    if args.work_command in (None, "dashboard"):
+        return work_loop_cli.dashboard_command(args)
+    if args.work_command == "doctor":
+        return work_loop_cli.doctor_command(args)
     if args.work_command == "assumptions":
         return _work_assumptions(args)
     if args.work_command in {"impact", "import-impact"}:
