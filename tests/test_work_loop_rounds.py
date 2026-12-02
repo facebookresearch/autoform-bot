@@ -254,7 +254,7 @@ sys.stderr.write("HTTP 404: unsupported " + path); sys.exit(1)
 '''
 
 FAKE_AGENT = r'''#!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, shutil, sys
 prompt = sys.stdin.read()
 plan_path = os.environ["FAKE_AGENT_PLAN"]
 with open(plan_path) as f:
@@ -266,6 +266,7 @@ with open(os.environ["FAKE_AGENT_LOG"], "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "prompt": prompt, "gh_config": os.environ.get("GH_CONFIG_DIR"),
                         "gh_token": os.environ.get("GH_TOKEN"), "ssh": os.environ.get("SSH_AUTH_SOCK"),
                         "git_global": os.environ.get("GIT_CONFIG_GLOBAL"), "cwd": os.getcwd(),
+                        "autoform": shutil.which("autoform"),
                         "files": sorted(os.listdir("."))}) + "\n")
 if step.get("die"):
     # The worker's process dies mid-attempt, as when its machine stops.
@@ -362,7 +363,8 @@ def world(tmp_path: Path) -> dict[str, Path]:
 
 
 def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str = "claude",
-             extra_env: dict[str, str] | None = None, profile: bool = True) -> subprocess.CompletedProcess[str]:
+             extra_env: dict[str, str] | None = None, profile: bool = True, cwd: Path | None = None,
+             python: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
     root = world["root"]
     env = dict(os.environ, **(extra_env or {}))
     env.update(
@@ -378,16 +380,26 @@ def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str
         XDG_CACHE_HOME=str(root / "xdg-cache"),
     )
     command = [
-        sys.executable, "-m", "autoform_cli", "work", "run", "--repo", "up/proj", "--checkout", str(world["checkout"]),
+        sys.executable, *python, "-m", "autoform_cli", "work", "run", "--repo", "up/proj", "--checkout", str(world["checkout"]),
         *(["--profile", str(root / "profile.toml"), "--tasks", str(root / "tasks.json")] if profile else []),
         "--agent", agent,
         "--claims-repo", "file://" + str(world["remotes"] / "octo" / "claims.git"),
         "--state-dir", str(root / "state"), *extra,
     ]
-    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300, cwd=cwd)
     if check and result.returncode != 0:
         raise AssertionError(f"exit {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result
+
+
+def decoy_engine(directory: Path) -> Path:
+    """An ``autoform_cli`` package in *directory* that, imported, leaves a mark and stops; the mark's path."""
+
+    mark = directory.parent / f"{directory.name}-imported"
+    (directory / "autoform_cli").mkdir(parents=True)
+    (directory / "autoform_cli" / "__init__.py").write_text(f"open({str(mark)!r}, 'w').close()\nraise SystemExit(0)\n")
+    (directory / "autoform_cli" / "__main__.py").write_text("")
+    return mark
 
 
 def gh_state(world: dict[str, Path]) -> dict:
@@ -1874,3 +1886,30 @@ def test_a_proof_whose_push_was_refused_survives_garbage_collection_and_is_pushe
     assert git(fork, "rev-parse", f"refs/heads/{branch}") == proof
     assert subprocess.run(["git", "-C", str(world["checkout"]), "rev-parse", "--verify", "-q",
                            "refs/autoform-work/proof/100"], capture_output=True).returncode != 0
+
+
+def test_the_supervisor_s_workers_run_the_installed_engine_whatever_their_directory_and_pythonpath(world):
+    # Started as an isolated launcher starts it, from a directory holding another autoform_cli and with another on
+    # PYTHONPATH: each worker it starts must import the engine it was installed as, not either copy.
+    marks = [decoy_engine(world["root"] / "started-here"), decoy_engine(world["root"] / "on-pythonpath")]
+    run_loop(world, "--workers", "2", cwd=world["root"] / "started-here", python=("-I",),
+             extra_env={"PYTHONPATH": str(world["root"] / "on-pythonpath")})
+    assert not any(mark.exists() for mark in marks)
+    stop = [row for row in events(world) if row["event"] == "supervisor-stop"]
+    assert stop and stop[-1]["statuses"] == {"1": 0, "2": 0}, stop
+    # The agent a worker ran was told this engine's skills, and has this environment's autoform on its PATH.
+    root = Path(__file__).resolve().parents[1]
+    assert agent_log(world) and all(f"{root}/skills/" in entry["prompt"] for entry in agent_log(world))
+    assert all(Path(entry["autoform"]).parent == Path(sys.executable).parent for entry in agent_log(world))
+
+
+def test_the_task_list_child_runs_the_installed_engine_not_one_in_the_project_checkout(world):
+    # Without a task command or list, the loop runs `autoform work list` in a checkout of the project's base branch,
+    # here one that holds another autoform_cli.
+    mark = decoy_engine(world["checkout"])
+    git(world["checkout"], "add", "-A")
+    git(world["checkout"], "commit", "-q", "-m", "a package of the project's own")
+    git(world["checkout"], "push", "-q", "origin", "HEAD:main")
+    run_loop(world, profile=False, check=False)
+    assert not mark.exists()
+    assert "roadmap directory does not exist" in str([row.get("error") for row in events(world)])

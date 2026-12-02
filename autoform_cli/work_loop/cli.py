@@ -194,7 +194,9 @@ def supervise(argv: Sequence[str], workers: int, run_id: str, state: State) -> i
     def spawn(index: int) -> None:
         if stopping:
             return
-        command = [sys.executable, "-m", "autoform_cli", *_child_argv(argv, run_id)]
+        # Isolated (-I): a worker imports the engine it was installed as, never a copy in the directory it starts in
+        # or on PYTHONPATH.
+        command = [sys.executable, "-I", "-m", "autoform_cli", *_child_argv(argv, run_id)]
         children[index] = lean_probe.start_session(command)
 
     def pause(seconds: float) -> None:
