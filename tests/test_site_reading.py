@@ -543,6 +543,27 @@ def test_a_heading_only_the_site_reads_warns_once_for_the_links_below_it(
     ]
 
 
+@pytest.mark.parametrize(
+    ("above", "heading", "written"),
+    [
+        ("[Lemma](lemma.md) &amp; more", "Remarks &amp; more\n---", "'Remarks &amp; more' over '---'"),
+        ("[Lemma](lemma.md) <b>x</b>", "Remarks <i>y</i> more\n---", "'Remarks <i>y</i> more' over '---'"),
+        ("[Lemma](lemma.md)", "Contact <a@b.org>\n---", "'Contact <a@b.org>' over '---'"),
+    ],
+    ids=["entity", "inline-html", "mail-autolink"],
+)
+def test_a_heading_holding_an_entity_html_or_a_mail_address_is_named_whatever_comes_before_it(
+    tmp_path: Path, above: str, heading: str, written: str
+) -> None:
+    # The converter numbers an entity or inline HTML across the page; the heading's name is the same read alone.
+    top = f"## Depends on\n\n{above}\n\n{heading}\n\n[Base](base.md)\n"
+
+    assert _warnings(_vault(tmp_path, top)) == [
+        f"top: line 9: the site reads {written} as a heading and autoform does not; from 0.9.0 sections follow the "
+        "site's headings, so the links below it leave '## Depends on'"
+    ]
+
+
 def test_an_indented_heading_only_autoform_reads_warns_once_for_the_links_below_it(tmp_path: Path) -> None:
     blueprint = _vault(tmp_path, "Text.\n\n   ## Depends on\n\n[Base](base.md) and [Lemma](lemma.md)\n")
 

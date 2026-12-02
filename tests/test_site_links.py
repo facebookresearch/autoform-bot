@@ -138,6 +138,37 @@ def test_destination_forms(text: str, expected: list[tuple[str, str | None, int 
     assert _read(text) == expected
 
 
+#: Pages on which a mark could change how the site reads them: a comment written as a destination, a destination on
+#: the next line where a block starts, a title the site cannot close, an autolink in an inline link's opening, and
+#: an empty text, ``[]``. Each with the site's links, each placed at its ``[``, or an autolink's ``<``.
+CHANGING_MARKS = [
+    pytest.param("See [Base](<!-- c -->base.md)\n", [("base.md", 1, 4)], id="comment-in-angle-brackets"),
+    pytest.param("See [Base]( <!-- c --> base.md)\n", [("base.md", 1, 4)], id="comment-before-destination"),
+    pytest.param("See [r].\n\n[r]: <!-- c -->base.md\n", [("base.md", 1, 4)], id="comment-in-definition"),
+    pytest.param("See [a](\n>)\n", [], id="next-line-quote-marker"),
+    pytest.param("[x]:\n## \n\n[b]: base.md\n[x]: lemma.md\n", [("lemma.md", 1, 0)], id="next-line-heading"),
+    pytest.param("[b]:\n- \n\n[b]: base.md\n[x]: lemma.md\n", [("base.md", 1, 0)], id="next-line-list-item"),
+    pytest.param("[](  \n<div>|[b]: \n\n[b]: base.md\n", [], id="next-line-html-block"),
+    pytest.param("See [a](x 't'[]()\n", [("x 't'[]", 1, 4)], id="title-cut"),
+    pytest.param("See [the paper](<https://arxiv.org/abs/1>.\n", [("https://arxiv.org/abs/1", 1, 16)], id="autolink"),
+    pytest.param("See [](\r\nbase.md)\r\n", [("base.md", 1, 4)], id="empty-text-crlf"),
+    pytest.param("See [](\u2028base.md)\n", [("base.md", 1, 4)], id="empty-text-line-separator"),
+    pytest.param("See []<!-- c -->(base.md)\n", [("base.md", 1, 4)], id="empty-text-comment"),
+    pytest.param("See [](\xa0base.md)\n", [("base.md", 1, 4)], id="empty-text-no-break-space"),
+    pytest.param("See `[](`[](base.md)\n", [("base.md", 1, 9)], id="empty-text-after-code"),
+    pytest.param("See [](<base.md)\n", [("<base.md", 1, 4)], id="empty-text-unclosed-angle"),
+]
+
+
+@pytest.mark.parametrize(("text", "expected"), CHANGING_MARKS)
+def test_a_mark_that_could_change_the_page_shows_the_site_s_links_placed(
+    text: str, expected: list[tuple[str, int, int]]
+) -> None:
+    links = site_links(text)
+    assert Counter((link.href, link.title) for link in links) == _site_anchors(text)
+    assert [(link.href, link.line, link.column) for link in links] == expected
+
+
 def test_lines_are_the_page_s_own_past_frontmatter_comments_and_crlf() -> None:
     text = "---\ntitle: x\n---\n<!-- a comment\n[hidden](no.md)\nover lines -->\n# T\r\n\r\n[a](a.md)\r\n[b][r]\r\n\r\n[r]:\r\n  r.md\r\n"
 
