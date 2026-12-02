@@ -349,8 +349,10 @@ jobs:
           timeout --signal=TERM --kill-after=30s 10m bash -c \
             'for attempt in 1 2 3; do elan toolchain install "$1" && break; [ "$attempt" = 3 ] && exit 1; sleep 30; done' \
             _ "$(tr -d '\r\n' < tests/fixtures/library-project/lean-toolchain)"
-      - name: Run the open-statement audit and contract against real Lean
-        run: timeout --signal=TERM --kill-after=30s 10m uv run pytest -q tests/test_lake_artifact_audit.py tests/test_contract.py
+      - name: Run the open-statement audit, build reuse and contract against real Lean
+        run: >-
+          timeout --signal=TERM --kill-after=30s 10m uv run pytest -q tests/test_lake_artifact_audit.py
+          tests/test_verify_build_reuse.py tests/test_contract.py
         env:
           AUTOFORM_REQUIRE_REAL_LEAN_TESTS: "1"
 

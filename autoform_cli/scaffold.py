@@ -101,6 +101,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   compile:

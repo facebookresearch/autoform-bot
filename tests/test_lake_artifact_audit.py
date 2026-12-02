@@ -1157,7 +1157,8 @@ def test_the_audit_job_takes_only_the_archive_from_the_compile_job() -> None:
     }
     # The audit job's dependency build is capped as the compile job's build is.
     fetch = step(audit, "Fetch the dependencies' builds")
-    assert fetch["env"] == step(compile_job, "Build Lean")["env"] == {"LEAN_NUM_THREADS": "2"}
+    assert fetch["env"] == {"LEAN_NUM_THREADS": "2"}
+    assert step(compile_job, "Build Lean")["env"]["LEAN_NUM_THREADS"] == "2"
     # The Lake state the commit tracks and the root package's Lean files are
     # gone before Lake first runs; Lake then builds only the modules the helper
     # names, and nothing compiles or packs the root package on the audit runner.
@@ -2054,10 +2055,13 @@ def test_helper_cli_forms(repo_root: Path, tmp_path: Path) -> None:
         ("--open-statements", "contract", "Fixture", "archive", "probe", "extra"),
         ("--targets", "contract", "Fixture", "archive"),
         ("--targets", "contract", "--targets", "archive", "probe"),
+        ("--restore-build", "archive"),
+        ("--prune-build",),
+        ("--prune-build", "build", "extra"),
     ):
         usage = run(*arguments)
         assert usage.returncode == 2, arguments
-        assert usage.stderr.count("autoform_audit.py") == 9
+        assert usage.stderr.count("autoform_audit.py") == 11
         assert "--open-statements CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
         assert "--targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE" in usage.stderr
 
