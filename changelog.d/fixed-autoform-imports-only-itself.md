@@ -5,5 +5,5 @@
   started from, or a project whose base branch held an `autoform_cli` package,
   ran that code instead of Autoform's. They now start Python in isolated mode
   (`-I`), which still reads the installed package's `.pth` files, editable
-  installs included (#870). The Lean runtime daemon already starts from its
+  installs included (#896). The Lean runtime daemon already starts from its
   own package's directory.
