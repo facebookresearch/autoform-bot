@@ -1,10 +1,10 @@
 """What the work loop knows about one project: its profile.
 
 A profile names the task source, the checks the harness runs before it pushes,
-the pull-request conventions and the review bot to follow. It is read, in
-order, from ``--profile FILE``, from ``.autoform/work.toml`` in the checkout,
-from the profile Autoform ships for the repository, and otherwise the generic
-defaults apply. ``reference/work-loop.md`` documents every key.
+the pull-request conventions and the review bot to follow. It is read from
+``--profile FILE``, else from ``.autoform/work.toml`` as the base branch's tip
+has it (never the checkout's working tree), and otherwise the generic defaults
+apply. ``reference/work-loop.md`` documents every key.
 """
 
 from __future__ import annotations
