@@ -164,7 +164,8 @@ def load_tasks(
             source = tasks_override
         else:
             result = run_command(
-                [sys.executable, "-m", "autoform_cli", "work", "list", str(checkout), "--json"],
+                # Isolated (-I): the project checkout it runs in must not supply the engine.
+                [sys.executable, "-I", "-m", "autoform_cli", "work", "list", str(checkout), "--json"],
                 cwd=checkout, env=env, timeout=timeout,
             )
             if result.returncode != 0:
