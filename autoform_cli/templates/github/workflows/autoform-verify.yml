@@ -678,7 +678,7 @@ jobs:
           # success line, after every line that carries project text.
           event="${GITHUB_EVENT_NAME:-}"
           if { [ "$event" = push ] || [ "$event" = schedule ]; } && [ ! -e lakefile.lean ] \
-            && line="$(tail -n 2 "$output" | head -n 1)" && [ "${line#replay record: }" != "$line" ]; then
+            && line="$(tail -n 2 "$output" | sed -n 1p)" && [ "${line#replay record: }" != "$line" ]; then
             mkdir -p "$RUNNER_TEMP/autoform-replay-record-out"
             printf '%s\n' "${line#replay record: }" > "$RUNNER_TEMP/autoform-replay-record-out/record.json"
           fi

@@ -3652,6 +3652,18 @@ def test_audit_step_keeps_the_probe_s_record_only_on_main(
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+def test_audit_step_keeps_a_record_larger_than_a_pipe_buffer(tmp_path: Path) -> None:
+    # Over Linux's 64 KiB pipe buffer, and under its 128 KiB limit on the one variable that carries the stub's output.
+    record = json.dumps({"format": 1, "dependencies": "d" * (96 * 1024), "modules": []}, separators=(",", ":"))
+    probe_output = f"replay record: {record}\n{_CLEAN}"
+    result, runner_temp, _ = _run_audit_step(tmp_path, "new", "forbidden", probe_output, event="push")
+
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    kept = runner_temp / "autoform-replay-record-out" / "record.json"
+    assert kept.read_text(encoding="utf-8") == record + "\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
 @pytest.mark.parametrize(
     ("event", "received", "lakefile", "read"),
     [
