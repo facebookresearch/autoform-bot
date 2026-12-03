@@ -169,6 +169,24 @@ def test_a_mark_that_could_change_the_page_shows_the_site_s_links_placed(
     assert [(link.href, link.line, link.column) for link in links] == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](<base.md>)\n\n[x]: lemma.md\n", id="angle-brackets"),
+        pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](\n  base.md)\n\n[x]: lemma.md\n", id="next-line"),
+        pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](<https://x.org/a>)\n\n[x]: lemma.md\n", id="autolink"),
+        pytest.param("[x][](base.md)\n[](\nbase.md)\n", id="collapsed-reference"),
+        pytest.param("[[b][](base.md)]\n\n[b]: base.md\n", id="inside-link-text"),
+        pytest.param("[b] [](base.md)\n\n[b]: lemma.md\n", id="after-a-blank"),
+    ],
+)
+def test_a_page_read_again_keeps_each_mark_that_changes_nothing(text: str) -> None:
+    # The page's first link is read otherwise with all its marks; a mark that changes nothing still places its link.
+    assert [(link.href, link.line, link.column) for link in site_links(text)] == [
+        (href, line, column) for line, column, href, *_ in markdown_links(text)
+    ]
+
+
 def test_lines_are_the_page_s_own_past_frontmatter_comments_and_crlf() -> None:
     text = "---\ntitle: x\n---\n<!-- a comment\n[hidden](no.md)\nover lines -->\n# T\r\n\r\n[a](a.md)\r\n[b][r]\r\n\r\n[r]:\r\n  r.md\r\n"
 

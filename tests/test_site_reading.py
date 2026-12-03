@@ -549,8 +549,9 @@ def test_a_heading_only_the_site_reads_warns_once_for_the_links_below_it(
         ("[Lemma](lemma.md) &amp; more", "Remarks &amp; more\n---", "'Remarks &amp; more' over '---'"),
         ("[Lemma](lemma.md) <b>x</b>", "Remarks <i>y</i> more\n---", "'Remarks <i>y</i> more' over '---'"),
         ("[Lemma](lemma.md)", "Contact <a@b.org>\n---", "'Contact <a@b.org>' over '---'"),
+        ("[Lemma](lemma.md)", "Contact <a[b@c.org>\n---", "'Contact <a[b@c.org>' over '---'"),
     ],
-    ids=["entity", "inline-html", "mail-autolink"],
+    ids=["entity", "inline-html", "mail-autolink", "mail-autolink-with-a-bracket"],
 )
 def test_a_heading_holding_an_entity_html_or_a_mail_address_is_named_whatever_comes_before_it(
     tmp_path: Path, above: str, heading: str, written: str
