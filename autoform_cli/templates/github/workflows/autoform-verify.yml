@@ -254,8 +254,12 @@ jobs:
           tar xzf elan.tar.gz
           ./elan-init -y --default-toolchain none --no-modify-path
 
+      # The token, which reads Actions here, stays off the disk the dependencies'
+      # Lake code can read.
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The commit's symbolic links are refused before Lake or elan runs.
       - name: Refuse symbolic links the commit tracks
@@ -441,6 +445,8 @@ jobs:
       - name: Audit every root-package declaration
         run: |
           set -euo pipefail
+          # Only the record this step's probe prints goes up.
+          rm -rf "$RUNNER_TEMP/autoform-replay-record-out"
           archive="$RUNNER_TEMP/autoform-build/autoform-root-build.tgz"
           unpacked="$(mktemp -d "${RUNNER_TEMP:-/tmp}/autoform-root-build-XXXXXX")"
           probe="$(mktemp "${RUNNER_TEMP:-/tmp}/autoform-axiom-probe.XXXXXX.lean")"

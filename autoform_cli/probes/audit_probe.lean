@@ -404,6 +404,8 @@ structure AutoformAuditReplayInput where
   dependencies : String
   digests : Std.HashMap Name String
   record : Option (String × Std.HashMap Name AutoformAuditReplayEntry)
+  /-- Why a record the helper passed could not be read; the replay is then full. -/
+  unreadable : Option String := none
 
 def autoformAuditReadReplayEntry (json : Json) : Except String AutoformAuditReplayEntry := do
   let digest ← (← json.getObjVal? "digest").getStr?
@@ -423,11 +425,15 @@ def autoformAuditReadReplay (text : String) : Except String AutoformAuditReplayI
   let recordJson ← json.getObjVal? "record"
   if recordJson matches .null then
     return { dependencies, digests, record := none }
-  let mut modules : Std.HashMap Name AutoformAuditReplayEntry := {}
-  for entry in (← (← recordJson.getObjVal? "modules").getArr?) do
-    modules := modules.insert (← autoformAuditNameOf (← entry.getArrVal? 0))
-      (← autoformAuditReadReplayEntry (← entry.getArrVal? 1))
-  return { dependencies, digests, record := some ((← (← recordJson.getObjVal? "dependencies").getStr?), modules) }
+  let record : Except String (String × Std.HashMap Name AutoformAuditReplayEntry) := do
+    let mut modules : Std.HashMap Name AutoformAuditReplayEntry := {}
+    for entry in (← (← recordJson.getObjVal? "modules").getArr?) do
+      modules := modules.insert (← autoformAuditNameOf (← entry.getArrVal? 0))
+        (← autoformAuditReadReplayEntry (← entry.getArrVal? 1))
+    return ((← (← recordJson.getObjVal? "dependencies").getStr?), modules)
+  match record with
+  | .ok record => return { dependencies, digests, record := some record }
+  | .error message => return { dependencies, digests, record := none, unreadable := some message }
 
 /-- A name as the helper spells it: its components, strings and numbers. -/
 def autoformAuditNameJson (name : Name) : Json :=
@@ -455,15 +461,32 @@ def autoformAuditKeptCopies (env : Environment) (copies : Std.HashMap Name (Arra
     moduleIdx := moduleIdx + 1
   return kept
 
+/-- The root modules that declare each name, read from each module's own list of
+the constants it declares. Lean's map from a name to its module also holds names
+a module declares only for the compiler, so it does not answer this. -/
+def autoformAuditRootDeclarers (env : Environment) (targetModules : List Name) :
+    Std.HashMap Name (Array Name) := Id.run do
+  let moduleNames := env.header.moduleNames
+  let mut declarers : Std.HashMap Name (Array Name) := {}
+  let mut moduleIdx := 0
+  for data in env.header.moduleData do
+    let moduleName := moduleNames[moduleIdx]!
+    moduleIdx := moduleIdx + 1
+    if targetModules.contains moduleName then
+      for declName in data.constNames do
+        declarers := declarers.insert declName ((declarers.getD declName #[]).push moduleName)
+  return declarers
+
 /-- Each root module's entry, read from the build. Its imports are those its
 `.olean` header lists, which are the modules `importModules` loads for it, kept
 when they belong to the root package; whatever else it imports, the dependency
 digest covers. Its uses are the other root modules that declare a name its
-declarations refer to, since crafted `.olean` bytes can refer to a name outside
-the module's imports. A module that refers to a name no module of the build
-declares gets no digest, so no record covers it. -/
+declarations refer to, every one of them for a name several declare, since
+crafted `.olean` bytes can refer to a name outside the module's imports. A module
+that refers to a name the build does not hold gets no digest, so no record covers
+it. -/
 def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (Array ConstantInfo))
-    (targetModules : List Name) (digests : Std.HashMap Name String) :
+    (targetModules : List Name) (declarers : Std.HashMap Name (Array Name)) (digests : Std.HashMap Name String) :
     Array (Name × AutoformAuditReplayEntry) := Id.run do
   let moduleNames := env.header.moduleNames
   let kept := autoformAuditKeptCopies env copies
@@ -483,14 +506,13 @@ def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (A
     let mut dangling := false
     for info in data.constants do
       for used in info.type.getUsedConstants ++ ((info.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[] do
+        unless env.contains used do
+          dangling := true
         if copies.contains used then
           shared := shared.insert used
-        else match env.getModuleIdxFor? used with
-          | some idx =>
-            let holder := moduleNames[idx.toNat]!
-            if holder != moduleName && targetModules.contains holder then
-              uses := uses.insert holder
-          | none => dangling := true
+        for holder in declarers.getD used #[] do
+          if holder != moduleName then
+            uses := uses.insert holder
     let pins := (autoformAuditSortNames shared).filterMap fun declName => (kept.get? declName).map (declName, ·)
     entries := entries.push (moduleName,
       { digest := if dangling then "" else digests.getD moduleName "", imports := autoformAuditSortNames imports,
@@ -582,33 +604,34 @@ def autoformAuditKernelReplay (env : Environment) (targetModules : List Name) (i
     (copies : Std.HashMap Name (Array ConstantInfo)) (replay : AutoformAuditReplayInput)
     (failure : MessageData) : CommandElabM Unit := do
   let moduleNames := env.header.moduleNames
-  let entries := autoformAuditReplayEntries env copies targetModules replay.digests
+  let declarers := autoformAuditRootDeclarers env targetModules
+  let entries := autoformAuditReplayEntries env copies targetModules declarers replay.digests
   let covered := autoformAuditCovered replay entries (autoformAuditSharedGroups env copies targetModules)
   -- A module a record covers loads with the others, unchecked; it imports only
   -- modules outside the root package and other covered modules.
   let baseImports := moduleNames.filterMap fun moduleName =>
     if targetModules.contains moduleName && !covered.contains moduleName then none
     else some ({ module := moduleName } : Import)
-  let heldByCovered (held : Environment) (declName : Name) : Bool :=
-    (held.getModuleIdxFor? declName).any fun idx => (held.header.moduleNames[idx.toNat]?).any covered.contains
+  -- What a covered module declares is in `base` already. A theorem an uncovered
+  -- module states too goes in with the covered copy: Lean accepted the two copies
+  -- as one statement, and a full replay on main checked the covered copy; the
+  -- other copy's proof goes unchecked. Anything else two modules declare is
+  -- covered in all of them or in none.
+  let heldByCovered (declName : Name) : Bool := (declarers.getD declName #[]).any covered.contains
   let mut rootConstants : Std.HashMap Name ConstantInfo := {}
   for (declName, info) in env.constants do
-    if isRoot declName && !heldByCovered env declName then
+    if isRoot declName && !heldByCovered declName then
       rootConstants := rootConstants.insert declName info
   let replayed ← (do
       let base ← importModules baseImports {} (loadExts := false)
-      -- A theorem that a covered module states too is in `base` already, as the
-      -- copy of the first module that declares it. Lean accepted the two copies as
-      -- one statement, and a full replay on main checked the covered copy; the
-      -- other copy's proof goes unchecked.
-      let fresh := if covered.isEmpty then rootConstants else rootConstants.filter fun declName _ =>
-        !heldByCovered base declName
-      discard <| Lean.Environment.replay fresh base : IO Unit).toBaseIO
+      discard <| Lean.Environment.replay rootConstants base : IO Unit).toBaseIO
   if let .error error := replayed then
     logError m!"kernel replay of the root package failed: {error}"
     throwError failure
   let rootModules := entries.size
-  if replay.record.isNone then
+  if let some problem := replay.unreadable then
+    logInfo m!"kernel replay: all {rootModules} root module(s) replayed, since main's record cannot be read: {problem}"
+  else if replay.record.isNone then
     logInfo m!"kernel replay: all {rootModules} root module(s) replayed"
   else
     logInfo m!"kernel replay: {rootModules - covered.size} root module(s) replayed, {covered.size} covered by main's record of a full replay"
