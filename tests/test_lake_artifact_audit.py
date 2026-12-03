@@ -3947,7 +3947,9 @@ def test_coverage_keeps_the_declarers_of_a_shared_definition_together(repo_root:
     without = {key: value for key, value in os.environ.items() if key not in {"LEAN_PATH", "AUTOFORM_AUDIT_LEAN_PATH"}}
     run = subprocess.run(["lean", "check.lean"], cwd=tmp_path, env=without, capture_output=True, text=True, timeout=300)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.splitlines() == ["apart [P]", "together []"]
+    # Lean prints each #eval's output after the file position.
+    printed = [line.rpartition(": ")[2] for line in run.stdout.splitlines() if ": " in line]
+    assert printed == ["apart [P]", "together []"], run.stdout
 
 
 # Fixture.H's definition takes a UInt32, so Lean's compiler declares `Fixture.h._boxed` for it, a name that
