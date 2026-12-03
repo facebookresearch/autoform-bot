@@ -13,4 +13,4 @@
   archive can't be reused as it is. A push still builds from scratch, and
   keeps its archive for pull requests 7 days in a public repository and 1 day
   in a private one. Finding main's run needs `actions: read`, which
-  `blueprint-pages.yml` already has (#854).
+  `blueprint-pages.yml` already has (#899).
