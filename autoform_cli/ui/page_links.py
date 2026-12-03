@@ -34,6 +34,7 @@ from ..markdown import _LINK_DEFINITION as _SITE_LINK_DEFINITION
 from ..markdown import content_lines as _content_lines
 from ..markdown import outside_fences as _outside_fences
 from ..markdown import text_blocks as _text_blocks
+from . import graph_pages
 from .capture import _is_hidden
 from .markdown_html import _as_published, _body_converter
 from .site_files import _PUBLISHED_SOURCE_SUFFIXES
@@ -304,6 +305,7 @@ def _rewrite_links(
     dropped: list[str] | None = None,
     links: Mapping[str, str] | None = None,
     resolved: dict[str, Path] | None = None,
+    moved: Mapping[str, Path] | None = None,
 ) -> str:
     """Resolve a page's relative links against where it is being published.
 
@@ -322,6 +324,11 @@ def _rewrite_links(
     A caller rewriting several texts from one capture may share work between
     them: *links*, which must be :func:`_anchored_links` for this *page*, and
     *resolved*, each path written so far with what it resolved to.
+
+    A page under roadmap/ is published under wiki/. A link to one of *moved*,
+    the old pages render writes as stubs, by their paths in the blueprint,
+    goes to the book page the stub sends readers to, since MkDocs would find
+    no Markdown page there.
     """
     # A coverage page can name most of the graph, so one mapping serves the
     # whole text and links each target page it reaches once.
@@ -409,13 +416,15 @@ def _rewrite_links(
                     dropped.append(_RepositoryImage(raw))
                 return ""
             return f"{_source_href(sources_base, relative.parts[1:])}{asked}{query}{separator}{fragment}"
+        if moved is not None and (book := moved.get(relative.as_posix())) is not None:
+            return f"{unquote(relative_link(book, page, book.suffix))}{asked}{query}{separator}{fragment}"
         if candidate in left_out:
             # Nor is a file the site leaves out; its image or definition goes too.
             return ""
         # atlas.json stays off the site, so a link to it keeps only its text, and its definition goes too.
         if relative.as_posix().casefold() == "atlas.json":
             return ""
-        published = destination / relative
+        published = destination / graph_pages.published_path(relative)
         # relative_link percent-encodes for raw HTML and explorer payloads.
         # This is Markdown: keep its decoded spelling so an
         # unchanged link stays byte-for-byte unchanged, and ``bracketed`` can
