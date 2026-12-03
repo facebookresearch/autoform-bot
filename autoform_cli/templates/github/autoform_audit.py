@@ -960,7 +960,8 @@ def _dependency_digest(unpack: Path, search_path: str, toolchain: str) -> str:
 
     Each file counts with its entry's place on the path and its path inside that
     entry, so the digest does not depend on where the runner checks out the
-    repository.
+    repository. A symbolic link inside an entry makes the digest one no record
+    holds, since Lean would load what it points to.
     """
 
     digest = hashlib.sha256()
@@ -974,6 +975,8 @@ def _dependency_digest(unpack: Path, search_path: str, toolchain: str) -> str:
         digest.update(f"entry {index}\0".encode())
         for directory, subdirectories, files in os.walk(entry):
             subdirectories.sort()
+            if any(os.path.islink(os.path.join(directory, name)) for name in (*subdirectories, *files)):
+                digest.update(os.urandom(32))
             for name in sorted(files):
                 path = Path(directory, name)
                 if name.endswith(_OLEAN_PARTS) and path.is_file() and not path.is_symlink():
@@ -1550,12 +1553,13 @@ def autoformAuditAxiomsOf (env : Environment) (copies : Std.HashMap Name (Array 
   return found
 
 /-- What a replay record holds for one root module: the digest of its `.olean`
-files, the root modules its `.olean` imports, and, for each name its declarations
-refer to that more than one module declares, the module whose copy the build
-keeps. -/
+files, the root modules its `.olean` imports, the other root modules that declare
+a name its declarations refer to, and, for each such name that more than one
+module declares, the module whose copy the build keeps. -/
 structure AutoformAuditReplayEntry where
   digest : String
   imports : Array Name
+  uses : Array Name
   pins : Array (Name × Name)
   deriving BEq
 
@@ -1570,9 +1574,10 @@ structure AutoformAuditReplayInput where
 def autoformAuditReadReplayEntry (json : Json) : Except String AutoformAuditReplayEntry := do
   let digest ← (← json.getObjVal? "digest").getStr?
   let imports ← (← (← json.getObjVal? "imports").getArr?).mapM autoformAuditNameOf
+  let uses ← (← (← json.getObjVal? "uses").getArr?).mapM autoformAuditNameOf
   let pins ← (← (← json.getObjVal? "pins").getArr?).mapM fun pin => do
     return (← autoformAuditNameOf (← pin.getArrVal? 0), ← autoformAuditNameOf (← pin.getArrVal? 1))
-  return { digest, imports, pins }
+  return { digest, imports, uses, pins }
 
 /-- The replay input, as the helper writes it. -/
 def autoformAuditReadReplay (text : String) : Except String AutoformAuditReplayInput := do
@@ -1601,14 +1606,33 @@ def autoformAuditNameJson (name : Name) : Json :=
 def autoformAuditSortNames (names : Std.HashSet Name) : Array Name :=
   names.toArray.insertionSort fun a b => Name.cmp a b == .lt
 
+/-- The module whose copy of each shared name the build keeps: the last module
+that declares it, since Lean keeps the later of two theorems stated the same way
+(and the build refuses a theorem in place of an axiom before this runs). -/
+def autoformAuditKeptCopies (env : Environment) (copies : Std.HashMap Name (Array ConstantInfo)) :
+    Std.HashMap Name Name := Id.run do
+  let moduleNames := env.header.moduleNames
+  let mut kept : Std.HashMap Name Name := {}
+  let mut moduleIdx := 0
+  for data in env.header.moduleData do
+    for declName in data.constNames do
+      if copies.contains declName then
+        kept := kept.insert declName moduleNames[moduleIdx]!
+    moduleIdx := moduleIdx + 1
+  return kept
+
 /-- Each root module's entry, read from the build. Its imports are those its
 `.olean` header lists, which are the modules `importModules` loads for it, kept
 when they belong to the root package; whatever else it imports, the dependency
-digest covers. -/
+digest covers. Its uses are the other root modules that declare a name its
+declarations refer to, since crafted `.olean` bytes can refer to a name outside
+the module's imports. A module that refers to a name no module of the build
+declares gets no digest, so no record covers it. -/
 def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (Array ConstantInfo))
     (targetModules : List Name) (digests : Std.HashMap Name String) :
     Array (Name × AutoformAuditReplayEntry) := Id.run do
   let moduleNames := env.header.moduleNames
+  let kept := autoformAuditKeptCopies env copies
   let mut entries : Array (Name × AutoformAuditReplayEntry) := #[]
   let mut moduleIdx := 0
   for data in env.header.moduleData do
@@ -1620,22 +1644,30 @@ def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (A
     for imported in data.imports do
       if targetModules.contains imported.module then
         imports := imports.insert imported.module
+    let mut uses : Std.HashSet Name := {}
     let mut shared : Std.HashSet Name := {}
+    let mut dangling := false
     for info in data.constants do
       for used in info.type.getUsedConstants ++ ((info.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[] do
         if copies.contains used then
           shared := shared.insert used
-    let pins := (autoformAuditSortNames shared).filterMap fun declName =>
-      (env.getModuleIdxFor? declName).bind fun idx => moduleNames[idx.toNat]?.map (declName, ·)
+        else match env.getModuleIdxFor? used with
+          | some idx =>
+            let holder := moduleNames[idx.toNat]!
+            if holder != moduleName && targetModules.contains holder then
+              uses := uses.insert holder
+          | none => dangling := true
+    let pins := (autoformAuditSortNames shared).filterMap fun declName => (kept.get? declName).map (declName, ·)
     entries := entries.push (moduleName,
-      { digest := digests.getD moduleName "", imports := autoformAuditSortNames imports, pins })
+      { digest := if dangling then "" else digests.getD moduleName "", imports := autoformAuditSortNames imports,
+        uses := autoformAuditSortNames uses, pins })
   return entries
 
 /-- The root modules a record from main covers: a module whose digest, root
-imports and pins are the record's, whose pinned root modules' digests are the
-record's too, and whose root imports it covers. `entries` lists each module after
-the modules it imports, so one pass decides each module after its imports; were
-it otherwise, a module would only miss being covered. -/
+imports, uses and pins are the record's, whose pinned root modules' digests are
+the record's too, and whose root imports and uses it covers. Uses can point
+either way in the import order, so modules leave the set until every one left
+has its imports and uses in it. -/
 def autoformAuditCovered (input : AutoformAuditReplayInput) (entries : Array (Name × AutoformAuditReplayEntry)) :
     Std.HashSet Name := Id.run do
   let some (recordDependencies, record) := input.record | return {}
@@ -1648,8 +1680,16 @@ def autoformAuditCovered (input : AutoformAuditReplayInput) (entries : Array (Na
       match input.digests.get? kept with
       | some digest => (record.get? kept).any (·.digest == digest)
       | none => true
-    if !entry.digest.isEmpty && recorded == entry && pinsHold && entry.imports.all covered.contains then
+    if !entry.digest.isEmpty && recorded == entry && pinsHold then
       covered := covered.insert moduleName
+  for _ in [0:entries.size] do
+    let mut changed := false
+    for (moduleName, entry) in entries do
+      if covered.contains moduleName && !(entry.imports.all covered.contains && entry.uses.all covered.contains) then
+        covered := covered.erase moduleName
+        changed := true
+    unless changed do
+      break
   return covered
 
 /-- The record of this run, one line of JSON: what a later pull request reads
@@ -1663,6 +1703,7 @@ def autoformAuditRecordJson (input : AutoformAuditReplayInput) (entries : Array 
       Json.mkObj [
         ("digest", toJson entry.digest),
         ("imports", Json.arr (entry.imports.map autoformAuditNameJson)),
+        ("uses", Json.arr (entry.uses.map autoformAuditNameJson)),
         ("pins", Json.arr <| entry.pins.map fun (declName, kept) =>
           Json.arr #[autoformAuditNameJson declName, autoformAuditNameJson kept])]])]
 
@@ -1694,8 +1735,10 @@ def autoformAuditKernelReplay (env : Environment) (targetModules : List Name) (i
       rootConstants := rootConstants.insert declName info
   let replayed ← (do
       let base ← importModules baseImports {} (loadExts := false)
-      -- A theorem that a covered module states too is in `base` already: Lean
-      -- accepted the two copies as one statement, and the record covers that one.
+      -- A theorem that a covered module states too is in `base` already, as the
+      -- copy of the first module that declares it. Lean accepted the two copies as
+      -- one statement, and a full replay on main checked the covered copy; the
+      -- other copy's proof goes unchecked.
       let fresh := if covered.isEmpty then rootConstants else rootConstants.filter fun declName _ =>
         !heldByCovered base declName
       discard <| Lean.Environment.replay fresh base : IO Unit).toBaseIO

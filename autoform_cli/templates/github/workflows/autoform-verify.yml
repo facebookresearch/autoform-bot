@@ -402,6 +402,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
+          # Nothing an earlier step left there stands in for main's record.
+          rm -rf "$RUNNER_TEMP/autoform-replay-record"
           if [ -e lakefile.lean ]; then
             echo "the project's lakefile.lean runs here, so every root module is replayed"
             exit 0
@@ -426,6 +428,7 @@ jobs:
           echo "no replay record from main, so every root module is replayed"
 
       - name: Receive main's replay record
+        id: received
         if: steps.record.outputs.run-id != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -469,7 +472,8 @@ jobs:
           # on this runner.
           lean_path="$unpacked:$(lake env printenv LEAN_PATH)"
           record="$RUNNER_TEMP/autoform-replay-record/record.json"
-          if [ "${GITHUB_EVENT_NAME:-}" != pull_request ] || [ ! -f "$record" ]; then
+          if [ "${GITHUB_EVENT_NAME:-}" != pull_request ] || [ "${RECORD_RECEIVED:-}" != success ] \
+            || [ -e lakefile.lean ] || [ ! -f "$record" ]; then
             record=""
           fi
           # The helper checks the archive and writes only the root package's
@@ -525,6 +529,8 @@ jobs:
             mkdir -p "$RUNNER_TEMP/autoform-replay-record-out"
             printf '%s\n' "${line#replay record: }" > "$RUNNER_TEMP/autoform-replay-record-out/record.json"
           fi
+        env:
+          RECORD_RECEIVED: ${{ steps.received.outcome }}
 
       # Thirty days: every push to main and the weekly run upload a new one.
       - name: Keep the replay record for pull requests
