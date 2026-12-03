@@ -117,8 +117,7 @@ The audits' errors, each naming what to change:
   definition itself`, for a `lean:` name that is a `NAME._unsafe_rec` copy.
 - `kernel replay of the root package failed: ...`, naming the first
   declaration the kernel rejects.
-- `environment already contains 'propext'`: the build declares a core name
-  itself, differently from the toolchain.
+- `environment already contains 'propext'`: the build redeclares a core name.
 - `M declares a theorem N in place of the axiom K declares; rename one of them
   so the audit can run`.
 - `root module M shares its first component R with the toolchain's library;
@@ -133,9 +132,10 @@ symbolic links and deletes tracked files under `.lake` and the manifest's
 packages directory, then its Lean files but the top-level `lakefile.lean` and a
 required path dependency's. Of `compile`'s archive it takes only the root
 `.olean` files, whose structure Lean does not check; statement reviews stay in
-`compile`. It trusts the dependencies, Mathlib's cache, the workflow, Lake's
-configuration and manifest (a `lakefile.lean` and in-repository dependencies run
-there), GitHub, and the release `lean-toolchain` names, a fork's included.
+`compile`. It trusts the dependencies, Mathlib's cache, the workflow, the main
+build a pull request reuses and Lake's traces of it, Lake's configuration and
+manifest (a `lakefile.lean` and in-repository dependencies run there), GitHub,
+and the release `lean-toolchain` names, a fork's included.
 On pull requests, a root module whose bytes, root imports, used root modules
 and dependencies match main's last full replay (each push and weekly; artifact
 `autoform-replay-record`) is not replayed; a `lakefile.lean` project replays in
