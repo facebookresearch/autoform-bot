@@ -10,7 +10,10 @@ from __future__ import annotations
 import html
 import random
 import re
+import subprocess
+import sys
 from collections import Counter
+from pathlib import Path
 
 import html5lib
 import pytest
@@ -173,6 +176,9 @@ def test_a_mark_that_could_change_the_page_shows_the_site_s_links_placed(
     "text",
     [
         pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](<base.md>)\n\n[x]: lemma.md\n", id="angle-brackets"),
+        pytest.param(
+            "- [](<base.md>)\n\nSee [x]<!-- c -->[](lemma.md)\n\n- [](<a.md>)\n\n[x]: lemma.md\n", id="each-kept-mark"
+        ),
         pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](\n  base.md)\n\n[x]: lemma.md\n", id="next-line"),
         pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](<https://x.org/a>)\n\n[x]: lemma.md\n", id="autolink"),
         pytest.param("[x][](base.md)\n[](\nbase.md)\n", id="collapsed-reference"),
@@ -185,6 +191,31 @@ def test_a_page_read_again_keeps_each_mark_that_changes_nothing(text: str) -> No
     assert [(link.href, link.line, link.column) for link in site_links(text)] == [
         (href, line, column) for line, column, href, *_ in markdown_links(text)
     ]
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        pytest.param('Video: <iframe src="https://x.org/v">[Base](<base.md>)</iframe>', id="iframe"),
+        pytest.param("x <textarea>[Base](<base.md>)</textarea>", id="textarea"),
+        pytest.param('x <textarea>[Base](base.md)</textarea> <a href="base.md">raw</a>', id="raw-html-link"),
+    ],
+)
+def test_a_link_a_raw_text_element_hides_leaves_the_link_to_its_address_after_it_shown(hidden: str) -> None:
+    # A browser shows the first link to base.md as text, so the page shows the one under Depends on.
+    text = f"# T\n\n{hidden}\n\n## Depends on\n\n[Lemma](lemma.md) and [Base](<base.md>)\n"
+
+    assert [(link.href, link.section, link.line, link.column) for link in site_links(text)] == [
+        ("lemma.md", "Depends on", 7, 0),
+        ("base.md", "Depends on", 7, 22),
+    ]
+
+
+def test_an_empty_text_before_many_comments_is_read_in_time_linear_in_the_page() -> None:
+    # Each comment after the empty text matches one way, so a page of many cannot stall check.
+    text = "## Depends on\n\nThe empty list []<!-- see below --> is fine.\n\n" + "<!-- a --><!-- b -->\n" * 40
+    code = f"from autoform_cli.markdown import site_links\nassert site_links({text!r}) == []\n"
+    subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1], check=True, timeout=60)
 
 
 def test_lines_are_the_page_s_own_past_frontmatter_comments_and_crlf() -> None:

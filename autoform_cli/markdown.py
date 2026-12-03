@@ -2209,7 +2209,7 @@ _LINK_TEXT = re.compile(r"(?=[\\\[])(?<!\\)(?:\\\\)*(?:\\!|(?<!!))\[(?!\])")
 #: places a link written ``[](...)`` at its ``[``, but it can still change the parse, as in ``[x]<!-- c -->[](a.md)``:
 #: :func:`site_links` checks a page holding one.
 _EMPTY_LINK_TEXT = re.compile(
-    r"(?=[\\\[])(?<!\\)(?<!\])(?<!\]\s)(?:\\\\)*(?:\\!|(?<!!))\[(?=\](?:<!--[\s\S]*?-->)*\()"
+    r"(?=[\\\[])(?<!\\)(?<!\])(?<!\]\s)(?:\\\\)*(?:\\!|(?<!!))\[(?=\](?:<!--(?:(?!-->)[\s\S])*-->)*\()"
 )
 
 
@@ -2241,17 +2241,26 @@ def site_links(text: str) -> list[SiteLink]:
     shown = _shown(_marked_links(text, {}, []))
     if _shown(links) == shown:
         return links
-    # Some of those marks change the page. Read it with none of them, then put each back, in order, where the page
-    # still shows what it shows without marks, so a mark that changes nothing still places its link.
+    # Some of those marks change the page. Read it with none of them, then put them back, in order, where the page
+    # still shows what it shows without marks, so a mark that changes nothing still places its link. A run of marks
+    # that changes the page is split in two, so a page with few such marks among many pays few readings.
     kept, kept_texts = _link_candidates(text, risky=False)[0], list(texts)
     links = _marked_links(text, kept, kept_texts)
     if _shown(links) != shown:
         return links
-    for at, is_text in sorted([(at, False) for at in risky] + [(at, True) for at in empty]):
-        tried, tried_texts = (kept, sorted([*kept_texts, at])) if is_text else ({**kept, at: places[at]}, kept_texts)
+    marks = sorted([(at, False) for at in risky] + [(at, True) for at in empty])
+    runs = [marks[: len(marks) // 2], marks[len(marks) // 2 :]]
+    while runs:
+        run = runs.pop(0)
+        if not run:
+            continue
+        tried = {**kept, **{at: places[at] for at, is_text in run if not is_text}}
+        tried_texts = sorted([*kept_texts, *(at for at, is_text in run if is_text)])
         trial = _marked_links(text, dict(sorted(tried.items())), tried_texts)
         if _shown(trial) == shown:
             links, kept, kept_texts = trial, tried, tried_texts
+        elif len(run) > 1:
+            runs[:0] = [run[: len(run) // 2], run[len(run) // 2 :]]
     return links
 
 
@@ -2282,7 +2291,7 @@ def _marked_links(text: str, places: dict[int, str], texts: list[int]) -> list[S
     text_marks = _TextMarks(re.compile(f"{text_opening}(\\d+){text_closing}"))
     root = _site_tree(page, text_marks)
     mark = re.compile(f"{opening}(\\d+){closing}")
-    shown = _shown_anchors(root, mark) if _RAW_TEXT_ELEMENT.search(page) else None
+    shown = _shown_anchors(root, f"{opening}{{}}{closing}") if _RAW_TEXT_ELEMENT.search(page) else None
     starts = _line_starts(text)
     at_places = list(places)
     links: list[SiteLink] = []
@@ -2299,14 +2308,9 @@ def _marked_links(text: str, places: dict[int, str], texts: list[int]) -> list[S
             continue
         # A mail autolink's address is written as references, which the converter's tree held as they are.
         href = text_marks.pattern.sub("", _AMP_REFERENCE.sub(lambda reference: chr(int(reference[1])), href))
-        if shown is not None:
+        if shown is not None and element.get(_ANCHOR_NUMBER) not in shown:
             # A browser reads what follows a <textarea> or <xmp> as text, up to its end tag, and builds no link there.
-            key = _anchor_key(href, mark)
-            if not shown or shown[0] != key:
-                if key not in shown:
-                    continue
-                del shown[: shown.index(key)]
-            del shown[0]
+            continue
         title = element.get("title")
         marks = list(mark.finditer(href))
         address = mark.sub("", href)
@@ -2354,19 +2358,21 @@ def _may_link(text: str) -> bool:
     return "](" in text or "]:" in text or "<!--" in text or _AUTOLINK.search(text) is not None
 
 
-def _anchor_key(href: str, mark: re.Pattern[str]) -> tuple[str, ...]:
-    """What tells one link from another in *href*: its marks, or for a link no mark placed, its address."""
-
-    return tuple(mark.findall(href)) or ("", html.unescape(href.replace(AMP_SUBSTITUTE, "&")))
+#: The attribute :func:`_shown_anchors` numbers each of the converter's links by.
+_ANCHOR_NUMBER = "data-autoform-anchor"
 
 
-def _shown_anchors(root: Element, mark: re.Pattern[str]) -> list[tuple[str, ...]]:
-    """The key of each link a browser builds from the page the converter wrote from *root*, in order.
+def _shown_anchors(root: Element, number: str) -> set[str]:
+    """The number of each of *root*'s links a browser builds from the page the converter wrote from *root*.
 
     The converter writes the links inside a raw-text element, such as ``<textarea>``, but a browser shows them as
-    text: html5lib builds the page as a browser does.
+    text: html5lib builds the page as a browser does. Each link of *root* takes an attribute holding *number* filled
+    with its index, so two links to one address stay apart, and a link the author wrote as raw HTML, whose number
+    holds no character of the page, is none of them.
     """
 
+    for index, anchor in enumerate(root.iter("a")):
+        anchor.set(_ANCHOR_NUMBER, number.format(index))
     converter = _link_converter()
     written, tag = converter.serializer(root), converter.doc_tag
     # As Markdown.convert: the page without the element the tree has for its root.
@@ -2375,7 +2381,7 @@ def _shown_anchors(root: Element, mark: re.Pattern[str]) -> list[tuple[str, ...]
     for postprocessor in converter.postprocessors:
         written = postprocessor.run(written)
     tree = html5lib.parse(written, treebuilder="etree", namespaceHTMLElements=False)
-    return [_anchor_key(anchor.get("href"), mark) for anchor in tree.iter("a") if anchor.get("href") is not None]
+    return {anchor.get(_ANCHOR_NUMBER) for anchor in tree.iter("a") if anchor.get("href") is not None}
 
 
 def _heading_text(heading: Element) -> str:
@@ -2423,7 +2429,8 @@ def _link_candidates(text: str, *, risky: bool = True) -> tuple[dict[int, str], 
     in ``()``, which a title the site cannot close cuts. With *risky* false, those places take no mark, and an
     autolink one of them stood in takes its own.
 
-    A destination the page writes as a comment, ``<!--``, takes none: the site drops it, and a mark would keep it."""
+    A destination the page writes as a comment, ``<!--``, takes none: the site drops it, and a mark would keep it,
+    so the page would be read again for nothing."""
 
     # The scan reads a line break as published_lines writes it; each replacement keeps every offset.
     scanned = text.replace("\r\n", " \n").translate(dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n"))
