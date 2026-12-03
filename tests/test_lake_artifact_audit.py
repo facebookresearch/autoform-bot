@@ -3643,7 +3643,7 @@ def test_the_audit_job_reads_records_on_pull_requests_and_keeps_them_from_main()
     # PyYAML reads the `on` key as True.
     triggers = workflow[True]
     assert set(triggers) == {"pull_request", "push", "schedule"}
-    assert workflow["concurrency"]["group"] == "autoform-verify-$ github.event_name -$ github.ref "
+    assert workflow["concurrency"]["group"] == "autoform-verify-$ github.event_name -$ github.ref"
     audit = workflow["jobs"]["audit"]
     assert audit["permissions"] == {"contents": "read", "actions": "read"}
     assert "permissions" not in workflow["jobs"]["compile"]
