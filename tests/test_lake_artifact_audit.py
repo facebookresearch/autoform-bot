@@ -3773,7 +3773,9 @@ def test_a_record_lets_the_replay_skip_only_the_modules_it_covers(
     assert entries["Fixture.A"]["imports"] == entries["Fixture.C"]["imports"] == []
     # Lean keeps the later of the two copies of Fixture.two, C's, which B does not import.
     assert entries["Fixture.B"]["pins"] == [[["Fixture", "two"], ["Fixture", "C"]]]
-    assert all(entry["uses"] == [] for entry in entries.values())
+    # B refers to Fixture.two, which A and C both declare, so it uses both.
+    assert entries["Fixture.B"]["uses"] == [["Fixture", "A"], ["Fixture", "C"]]
+    assert entries["Fixture.A"]["uses"] == entries["Fixture.C"]["uses"] == []
 
     def replayed(record: dict[str, object]) -> str:
         audited, _ = _replay_audit(helper, replay_project, record)
