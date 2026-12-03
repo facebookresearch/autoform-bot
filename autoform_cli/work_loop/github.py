@@ -12,7 +12,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 from .. import lean_probe
 from .gitops import GitError, network_env, run_command
@@ -31,21 +31,46 @@ _TRANSIENT = re.compile(
 PR_FIELDS = """
 id number title url state isDraft headRefName headRefOid baseRefName mergeable mergeStateStatus isInMergeQueue
 headRepository { nameWithOwner } headRepositoryOwner { login } isCrossRepository
-createdAt updatedAt mergedAt closedAt body author { login }
+createdAt updatedAt mergedAt closedAt body author { login } additions deletions changedFiles
 commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
   __typename
   ... on CheckRun { databaseId name status conclusion startedAt completedAt detailsUrl
                     checkSuite { app { databaseId } workflowRun { workflow { name } } } }
   ... on StatusContext { context state createdAt targetUrl } } } } } } }
-reviews(last: 50) { nodes { databaseId author { login __typename } state submittedAt body commit { oid } } }
-comments(last: 100) { nodes { databaseId author { login __typename } createdAt body url } }
-reviewThreads(last: 50) { nodes { isResolved comments(first: 20) { nodes {
+reviews(last: 50) { totalCount nodes { databaseId author { login __typename } state submittedAt body commit { oid } } }
+comments(last: 100) { totalCount nodes { databaseId author { login __typename } createdAt body url } }
+reviewThreads(last: 50) { totalCount nodes { isResolved comments(first: 20) { totalCount nodes {
   databaseId author { login __typename } createdAt body path line url pullRequestReview { databaseId } } } } }
 """
+# What the review job's search reads of each result: enough to rule most pull requests out cheaply.
+SEARCH_FIELDS = """
+number isDraft createdAt headRefOid baseRefName author { login __typename } additions deletions
+comments(first: 10) { totalCount nodes { author { login __typename } } }
+reviews(first: 1) { totalCount } reviewThreads(first: 1) { totalCount }
+"""
+# Text that must never be posted: tokens and private keys an agent's output could carry.
+SECRET = re.compile(
+    r"\bgh[opsur]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"
+    r"|\bAIza[0-9A-Za-z_-]{35}\b|\bglpat-[A-Za-z0-9_-]{20,}"
+)
 
 
 class GitHubError(RuntimeError):
     pass
+
+
+class SecretError(GitHubError):
+    """Text the loop would send that looks like it holds a secret."""
+
+
+def refuse_secrets(*texts: object) -> None:
+    """Refuse to send text that looks like it holds a token or a private key (a fixed set of patterns, not every
+    secret). The error never quotes the match."""
+
+    for text in texts:
+        if SECRET.search(str(text or "")):
+            raise SecretError("refusing to send text that looks like it holds a token or a private key")
 
 
 def is_bot(author: Mapping[str, object] | None, extra: frozenset[str] = frozenset()) -> bool:
@@ -140,6 +165,15 @@ def normalize_pr(node: Mapping[str, object]) -> dict[str, object]:
                         "review": f"review:{(comment.get('pullRequestReview') or {}).get('databaseId')}",
                     }
                 )
+    threads = (node.get("reviewThreads") or {})  # type: ignore[union-attr]
+    complete = (
+        int((node.get("reviews") or {}).get("totalCount") or 0) <= len(reviews)  # type: ignore[union-attr]
+        and int((node.get("comments") or {}).get("totalCount") or 0)  # type: ignore[union-attr]
+        <= len((node.get("comments") or {}).get("nodes") or [])  # type: ignore[union-attr]
+        and int(threads.get("totalCount") or 0) <= len(threads.get("nodes") or [])
+        and all(int(((thread or {}).get("comments") or {}).get("totalCount") or 0)
+                <= len(((thread or {}).get("comments") or {}).get("nodes") or []) for thread in threads.get("nodes") or [])
+    )
     for review in reviews:
         author = {"login": review["author"], "__typename": review["author_type"]}
         if review["body"].strip() and not is_bot(author):  # type: ignore[union-attr]
@@ -174,6 +208,9 @@ def normalize_pr(node: Mapping[str, object]) -> dict[str, object]:
         "closed_at": node.get("closedAt"),
         "body": node.get("body") or "",
         "author": (node.get("author") or {}).get("login") or "",  # type: ignore[union-attr]
+        "additions": node.get("additions"),
+        "deletions": node.get("deletions"),
+        "changed_files": node.get("changedFiles"),
         "checks": checks,
         # The commit the checks ran on, which merge-readiness requires to be the head.
         "checks_commit": commit.get("oid") or "",
@@ -181,6 +218,9 @@ def normalize_pr(node: Mapping[str, object]) -> dict[str, object]:
         "checks_complete": not (rollup.get("pageInfo") or {}).get("hasNextPage"),
         "reviews": reviews,
         "comments": comments,
+        # Whether the read holds every review, comment and review thread, which the review job requires.
+        "conversation_complete": complete,
+        "author_is_bot": is_bot(node.get("author")),  # type: ignore[arg-type]
     }
 
 
@@ -233,16 +273,18 @@ class GitHub:
         out = self.call(*args, input_text=None if body is None else json.dumps(body), retry=method == "GET")
         return json.loads(out) if out.strip() else None
 
-    def api_pages(self, path: str) -> list[object]:
-        out = self.call("api", path, "--paginate", "--slurp")
+    def api_pages(self, path: str, *, accept: str | None = None) -> list[object]:
+        out = self.call("api", path, "--paginate", "--slurp", *(["--header", f"Accept: {accept}"] if accept else []))
         pages = json.loads(out) if out.strip() else []
         return [item for page in pages for item in (page if isinstance(page, list) else [page])]
 
-    def graphql(self, query: str, **variables: object) -> dict[str, object]:
+    def graphql(self, query: str, *, write: bool = False, **variables: object) -> dict[str, object]:
+        """A GraphQL query, retried on a transient failure, or with ``write`` a mutation, which is not."""
+
         args = ["api", "graphql", "-f", f"query={query}"]
         for key, value in variables.items():
             args += ["-F" if isinstance(value, int) else "-f", f"{key}={value}"]
-        data = json.loads(self.call(*args))
+        data = json.loads(self.call(*args, retry=not write))
         if data.get("errors"):
             raise GitHubError(f"GraphQL: {data['errors']}")
         return data["data"]
@@ -314,8 +356,9 @@ class GitHub:
             required.update((str(name), None) for name in status.get("contexts") or [])
         return frozenset(required)
 
-    def failed_checks_on(self, repository: str, commit: str) -> frozenset[str]:
-        """Names of the checks that completed with a failure on ``commit``, such as the base branch's tip."""
+    def failed_checks_on(self, repository: str, commit: str) -> frozenset[tuple[str, str]]:
+        """The checks that completed with a failure on ``commit``, such as the base branch's tip, as (name, app
+        id), the producer they compare on."""
 
         try:
             data = self.api(f"repos/{repository}/commits/{commit}/check-runs?per_page=100")
@@ -323,7 +366,7 @@ class GitHub:
             return frozenset()
         runs = data.get("check_runs", []) if isinstance(data, dict) else []
         return frozenset(
-            str(item.get("name"))
+            (str(item.get("name")), str((item.get("app") or {}).get("id") or ""))
             for item in runs
             if isinstance(item, dict) and item.get("status") == "completed"
             and item.get("conclusion") in ("failure", "timed_out", "startup_failure")
@@ -350,15 +393,140 @@ class GitHub:
         nodes = (data.get("search") or {}).get("nodes") or []  # type: ignore[union-attr]
         return [normalize_pr(node) for node in nodes if node]
 
-    def open_pull_request_texts(self, repository: str) -> list[dict[str, object]]:
-        """Number, title, body and branch of every open pull request (the generic taken check reads them)."""
+    def search(self, query: str, fragment: str, *, page: int = 50, limit: int = 1000,
+               complete: bool = False) -> Iterator[dict[str, object]]:
+        """The nodes a GitHub search returns, page after page in its order, each read with ``fragment`` (GitHub
+        stops at 1,000). With ``complete``, more results than ``limit`` are an error rather than cut."""
 
-        rows = self.api_pages(f"repos/{repository}/pulls?state=open&per_page=100")
+        gql = ("query($q:String!,$n:Int!,$c:String){search(query:$q,type:ISSUE,first:$n,after:$c){"
+               "pageInfo{hasNextPage endCursor} nodes{" + fragment + "}}}")
+        cursor, seen = None, 0
+        while seen < limit:
+            variables: dict[str, object] = {"q": query, "n": page}
+            if cursor:
+                variables["c"] = cursor
+            found = self.graphql(gql, **variables).get("search") or {}
+            for node in found.get("nodes") or []:  # type: ignore[union-attr]
+                if node and node.get("number"):
+                    seen += 1
+                    yield node
+            info = found.get("pageInfo") or {}  # type: ignore[union-attr]
+            if not info.get("hasNextPage") or not info.get("endCursor"):
+                return
+            cursor = str(info["endCursor"])
+        if complete:
+            raise GitHubError(f"more than {limit} results for {query!r}")
+
+    def search_pull_requests(self, query: str) -> Iterator[dict[str, object]]:
+        return self.search(query, "... on PullRequest{" + SEARCH_FIELDS + "}")
+
+    def commit_logins(self, repository: str, number: int, head: str, limit: int = 250) -> set[str] | None:
+        """The accounts that authored, co-authored or committed a commit of the pull request at ``head`` (lower
+        case, ``""`` for a person with no account), and ``trailer:<key>`` (lower case) for each trailer key of a
+        commit message; ``None`` when that cannot be read in full: more than ``limit`` commits, a commit with more
+        co-authors than one read returns, or another head."""
+
+        owner, name = repository.split("/", 1)
+        query = (
+            "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){"
+            "headRefOid commits(first:100,after:$c){totalCount pageInfo{hasNextPage endCursor} nodes{commit{oid "
+            "message author{user{login}} committer{user{login}} authors(first:20){totalCount nodes{user{login}}}}}}}}}"
+        )
+        logins: set[str] = set()
+        cursor: str | None = None
+        last = ""
+        while True:
+            variables: dict[str, object] = {"o": owner, "r": name, "n": number}
+            if cursor:
+                variables["c"] = cursor
+            pull = ((self.graphql(query, **variables).get("repository") or {}).get("pullRequest") or {})  # type: ignore[union-attr]
+            commits = pull.get("commits") or {}
+            if pull.get("headRefOid") != head or not commits or int(commits.get("totalCount") or 0) > limit:
+                return None
+            for node in commits.get("nodes") or []:
+                commit = (node or {}).get("commit") or {}
+                authors = commit.get("authors") or {}
+                if int(authors.get("totalCount") or 0) > len(authors.get("nodes") or []):
+                    return None
+                for person in (commit.get("author"), commit.get("committer"), *(authors.get("nodes") or [])):
+                    logins.add(str(((person or {}).get("user") or {}).get("login") or "").lower())
+                # The message's last paragraph, when every line of it is `Key: value`, holds its trailers.
+                lines = str(commit.get("message") or "").strip().split("\n\n")[-1].splitlines()
+                if lines and all(re.match(r"[A-Za-z0-9-]+: ", line) for line in lines):
+                    logins.update("trailer:" + line.split(":", 1)[0].lower() for line in lines)
+                last = str(commit.get("oid") or "")
+            page = commits.get("pageInfo") or {}
+            if not page.get("hasNextPage"):
+                return logins if last == head else None
+            cursor = str(page.get("endCursor") or "")
+
+    def pull_request_files(self, repository: str, number: int, expected: int | None) -> list[str] | None:
+        """Every path the pull request changes, renamed files' old paths included; ``None`` when GitHub lists fewer
+        files than ``expected`` (it lists at most 3,000)."""
+
+        rows = self.api_pages(f"repos/{repository}/pulls/{number}/files?per_page=100")
+        files = [row for row in rows if isinstance(row, dict) and row.get("filename")]
+        if expected is None or len(files) < expected:
+            return None
+        return sorted({str(path) for row in files for path in (row.get("filename"), row.get("previous_filename"))
+                       if path})
+
+    def post_review(self, repository: str, number: int, *, commit: str, body: str, event: str) -> None:
+        """Post one review of ``commit``: ``APPROVE``, ``REQUEST_CHANGES`` or ``COMMENT``."""
+
+        refuse_secrets(body)
+        self.api(f"repos/{repository}/pulls/{number}/reviews", method="POST",
+                 body={"commit_id": commit, "body": body, "event": event})
+
+    def update_pull_request(self, repository: str, number: int, **fields: str) -> None:
+        """Set a pull request's ``title``, ``body`` or ``state``; setting the same values again changes nothing."""
+
+        refuse_secrets(fields.get("title"), fields.get("body"))
+        self.api(f"repos/{repository}/pulls/{number}", method="PATCH", body=dict(fields))
+
+    def mark_ready(self, node_id: str) -> None:
+        self.graphql("mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId}}",
+                     write=True, id=node_id)
+
+    def delete_comment(self, repository: str, comment_id: str) -> None:
+        self.api(f"repos/{repository}/issues/comments/{comment_id}", method="DELETE")
+
+    def claim_issue_texts(self, repository: str, prefix: str, days: int = 30) -> list[dict[str, object]]:
+        """Title, body (also as GitHub renders it), number and opening time of each open issue whose title starts
+        with ``prefix`` and that was updated in the last ``days`` days, shaped as the task pickers read pull
+        requests."""
+
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+        query = f'repo:{repository} is:issue is:open updated:>={since} in:title "{prefix}"'
+        return [{"number": node.get("number"), "title": node.get("title") or "", "body": node.get("body") or "",
+                 "body_html": node.get("bodyHTML"), "head": {"ref": ""}, "branch": "",
+                 "created_at": node.get("createdAt") or ""}
+                for node in self.search(query, "... on Issue{number title body bodyHTML createdAt}", page=100,
+                                        complete=True)
+                if str(node.get("title") or "").startswith(prefix)]
+
+    def team_member(self, org: str, team: str, login: str) -> bool | None:
+        """Whether ``login`` is an active member of ``org/team``; ``None`` when that cannot be read, a 404 included:
+        GitHub answers it both for a non-member and for a team the token may not see."""
+
+        try:
+            data = self.api(f"orgs/{org}/teams/{team}/memberships/{login}")
+        except GitHubError:
+            return None
+        return isinstance(data, dict) and data.get("state") == "active"
+
+    def open_pull_request_texts(self, repository: str) -> list[dict[str, object]]:
+        """Number, title, body (and as GitHub renders it), and branch of every open pull request (the generic taken
+        check and a project's ``taken`` read them)."""
+
+        rows = self.api_pages(f"repos/{repository}/pulls?state=open&per_page=100",
+                              accept="application/vnd.github.full+json")
         return [
             {
                 "number": row.get("number"),
                 "title": row.get("title") or "",
                 "body": row.get("body") or "",
+                "body_html": row.get("body_html"),
                 "branch": (row.get("head") or {}).get("ref") or "",
                 "author": (row.get("user") or {}).get("login") or "",
                 "created_at": row.get("created_at") or "",
@@ -370,6 +538,7 @@ class GitHub:
     def create_pull_request(
         self, repository: str, *, base: str, head: str, title: str, body: str, draft: bool = False
     ) -> tuple[int, str]:
+        refuse_secrets(title, body)
         payload: dict[str, object] = {"base": base, "head": head, "title": title, "body": body, "draft": draft}
         data = self.api(f"repos/{repository}/pulls", method="POST", body=payload)
         if not isinstance(data, dict) or not isinstance(data.get("number"), int):
@@ -385,8 +554,11 @@ class GitHub:
         return None
 
     def comment(self, repository: str, number: int, body: str) -> str:
+        """Post a comment; its id as pull requests list comments (``issue:<id>``), or ``""`` if not returned."""
+
+        refuse_secrets(body)
         data = self.api(f"repos/{repository}/issues/{number}/comments", method="POST", body={"body": body})
-        return str((data or {}).get("html_url") or "") if isinstance(data, dict) else ""
+        return f"issue:{data['id']}" if isinstance(data, dict) and data.get("id") else ""
 
     def add_labels(self, repository: str, number: int, labels: Sequence[str]) -> bool:
         """Add existing labels; ``False`` when the account may not label or a label does not exist."""
@@ -404,7 +576,8 @@ class GitHub:
             return f"(log unavailable: {error})"
 
     def render_markdown(self, repository: str, text: str) -> str:
-        # Rendering writes nothing, so it may be retried.
+        # Rendering writes nothing, so it may be retried; it still sends the text to GitHub.
+        refuse_secrets(text)
         return self.call(
             "api", "markdown", "--method", "POST", "--input", "-",
             input_text=json.dumps({"text": text, "mode": "gfm", "context": repository}),

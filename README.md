@@ -101,8 +101,9 @@ on GitHub, or pass `--repo OWNER/NAME`), run `uv run --project "<AUTOFORM_PLUGIN
 `<AUTOFORM_PLUGIN_ROOT>` is the absolute path to the AutoformBot checkout or the installed plugin (ask your agent
 for the autoform plugin's root, the directory holding `pyproject.toml`).
 Each worker claims a ready task, has Claude Code or Codex formalize it, checks the result, opens a pull request from
-your fork and follows its checks and reviews until a maintainer could merge it. `--workers N` runs several.
-`--budget` or a `STOP` file stops them ([the work loop](autoform_cli/reference/work-loop.md)).
+your fork and follows its checks and reviews until a maintainer could merge it; a project's profile can add queueing
+and reviewing. `autoform work doctor` checks your setup and bare `autoform work` shows what a worker would do.
+`--workers N` runs N; `--budget` or a `STOP` file stops them ([the work loop](autoform_cli/reference/work-loop.md)).
 
 ## Search and reuse
 

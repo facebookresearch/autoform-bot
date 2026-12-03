@@ -26,6 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     # Under GitHub's 360-minute limit for hosted runners.
     timeout-minutes: 330
+    # actions: read finds and downloads main's build on a pull request.
+    permissions:
+      contents: read
+      actions: read
     steps:
       # uv installs before the checkout, while nothing the commit tracks is in
       # the workspace. Neither job uses setup-uv's cache.
@@ -106,11 +110,110 @@ jobs:
           sudo swapon /mnt/autoform-swapfile
           free -m
 
-      # Evaluate either Lake manifest language, then clean only the root package.
-      # Bare `lake clean` would also delete dependency build caches.
+      # A pull request may start from the build of main's push run for the
+      # commit it is tested against, or else of main's newest commit whose
+      # compile job passed. No pull request can write a push run's archive, and
+      # main must have pointed at the commit, as the repository's activity
+      # records. Lake's traces miss files git keeps under .lake, weakLeanArgs,
+      # and what a source reads while it elaborates. So the pull request builds
+      # from scratch when git tracks any file under .lake, when that commit and
+      # its own differ in any file but Lean sources (every lakefile.lean
+      # counted), the blueprint, Markdown and .github, or when its own Lean
+      # sources use a name on a list of reads, such as include_str or IO. A read
+      # the list misses, or one made through a dependency's code, goes unnoticed
+      # when it reads a file of those kinds or anything outside the repository.
+      # Pushes always build from scratch.
+      - name: Look for main's build
+        id: main-build
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git ls-files -- .lake)" ]; then
+            echo "::notice::Not reusing main's build: git tracks files under .lake."
+            exit 0
+          fi
+          reads='include_str|bv_check|readFile|readBinFile|[Ii]mportModules|readModuleData|loadDynlib|loadPlugin'
+          reads+='|symlinkMetadata|(^|[^[:alnum:]_])IO([^[:alnum:]_]|$)'
+          reads+='|^[[:space:]]*open[[:space:]]([^-]*[^[:alnum:]_.-])?(FS|Process)([^[:alnum:]_.]|$)'
+          reads+='|(^|[^[:alnum:]_])(readDir|walkDir|pathExists|isDir|metadata)([^[:alnum:]_]|$)'
+          reads+='|(^|[^[:alnum:]_.])FS\.(lines|Handle|withFile)|(^|[^[:alnum:]_.])Process\.(output|run|spawn)'
+          status=0
+          git grep -q -E "$reads" -- '*.lean' || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "::notice::Not reusing main's build: a Lean source may read files, the environment or other programs while it elaborates."
+            exit 0
+          fi
+          main_tips="$(gh api "repos/$GITHUB_REPOSITORY/activity?ref=refs/heads/main&per_page=100" \
+            --jq '.[] | select(.ref == "refs/heads/main") | .after')"
+          shallow="$(git rev-parse --is-shallow-repository)"
+          runs="$RUNNER_TEMP/autoform-main-runs.json"
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/autoform-verify.yml/runs" \
+            -f event=push -f branch=main -F per_page=30 > "$runs"
+          candidates="$(jq -r --arg repo "$GITHUB_REPOSITORY" --arg base "$BASE_SHA" '
+            [.workflow_runs[]
+              | select(.event == "push" and .head_branch == "main"
+                and .path == ".github/workflows/autoform-verify.yml"
+                and .repository.full_name == $repo and .head_repository.full_name == $repo)]
+            | (map(select(.head_sha == $base)) + map(select(.head_sha != $base)))[:10][]
+            | "\(.id) \(.head_sha)"' "$runs")"
+          while read -r run sha; do
+            if [ -z "$run" ] || ! grep -qx "$sha" <<< "$main_tips"; then
+              continue
+            fi
+            build="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" \
+              --jq '[.jobs[] | select(.name == "compile")][0].conclusion // ""')"
+            archive="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+              --jq '[.artifacts[] | select(.name == "autoform-root-build" and (.expired | not))][0].id // ""')"
+            if [ "$build" != success ] || [ -z "$archive" ]; then
+              continue
+            fi
+            # A shallow fetch would make a full clone shallow.
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              if [ "$shallow" = true ]; then
+                git fetch --quiet --no-tags --depth=1 origin "$sha"
+              else
+                git fetch --quiet --no-tags origin "$sha"
+              fi
+            fi
+            changed="$(git diff --name-only "$sha" HEAD -- ':(glob)**/lakefile.lean' \
+              && git diff --name-only "$sha" HEAD -- . \
+                ':(exclude)*.lean' ':(exclude)blueprint' ':(exclude)*.md' ':(exclude).github')"
+            if [ -n "$changed" ]; then
+              echo "::notice::Not reusing main's build of $sha: other files differ, such as $(head -n 1 <<< "$changed")."
+              exit 0
+            fi
+            echo "Starting from the build of main's $sha (run $run)."
+            echo "run-id=$run" >> "$GITHUB_OUTPUT"
+            exit 0
+          done <<< "$candidates"
+          echo "::notice::No build of main to start from; building from scratch."
+
+      - name: Fetch main's build
+        id: main-build-fetch
+        if: steps.main-build.outputs.run-id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: autoform-root-build
+          run-id: ${{ steps.main-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/autoform-main-build
+
+      # Evaluate either Lake manifest language, then clean only the root package
+      # and build it. Bare `lake clean` would also delete dependency build
+      # caches. Starting from main's build instead, Lake reuses each module whose
+      # trace matches, and the modules this build did not fetch are removed, so
+      # the archive holds the modules a build from scratch does. Anything that
+      # can't be reused that way is built from scratch.
       - name: Build Lean
         env:
           LEAN_NUM_THREADS: "2"  # 16 GB hosted runner; raise on a larger runner
+          MAIN_BUILD_LOOKUP: ${{ steps.main-build.outcome }}
+          MAIN_BUILD_FETCHED: ${{ steps.main-build-fetch.outcome }}
         run: |
           set -euo pipefail
           evaluated_config="$(mktemp "${RUNNER_TEMP:-/tmp}/autoform-lake-config.XXXXXX.toml")"
@@ -120,8 +223,47 @@ jobs:
           root_package="$(python3 .github/autoform_audit.py --root-package "$evaluated_config")"
           echo "AUTOFORM_ROOT_PACKAGE=$root_package" >> "$GITHUB_ENV"
           lake check-build
-          lake clean "$root_package"
-          lake build
+          main_build="${RUNNER_TEMP:-/tmp}/autoform-main-build/autoform-root-build.tgz"
+          # Lake writes buildDir into the evaluated configuration only for a
+          # package that moves it, and main's archive is of .lake/build.
+          moved=0
+          grep -Eq '^[[:space:]]*buildDir[[:space:]]*=' "$evaluated_config" || moved=$?
+          if [ "${MAIN_BUILD_LOOKUP:-}" = failure ]; then
+            echo "::warning::Looking for main's build failed; building the root package from scratch."
+          elif [ "${MAIN_BUILD_FETCHED:-}" = failure ] || { [ "${MAIN_BUILD_FETCHED:-}" = success ] && [ ! -f "$main_build" ]; }; then
+            echo "::warning::Main's build could not be downloaded; building the root package from scratch."
+          elif [ "${MAIN_BUILD_FETCHED:-}" = success ] && [ "$moved" -ne 1 ]; then
+            echo "::notice::Not reusing main's build: the package moves its build directory."
+          fi
+          if [ "${MAIN_BUILD_FETCHED:-}" != success ] || [ ! -f "$main_build" ] || [ "$moved" -ne 1 ]; then
+            lake clean "$root_package"
+            lake build
+            exit 0
+          fi
+          # Where a project enables Lake's artifact cache, each try gets an
+          # empty one, so every module comes from .lake/build or a compile, and
+          # none from a cache an earlier try filled.
+          fresh_lake_cache() {
+            LAKE_CACHE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/autoform-lake-cache.XXXXXX")"
+            export LAKE_CACHE_DIR
+          }
+          from_scratch() {
+            echo "::warning::$1; building the root package from scratch."
+            fresh_lake_cache
+            lake clean "$root_package"
+            lake build
+            exit 0
+          }
+          rm -rf .lake/build
+          python3 .github/autoform_audit.py --restore-build "$main_build" .lake/build \
+            || from_scratch "Main's build could not be restored"
+          fresh_lake_cache
+          lake build || from_scratch "The build starting from main's failed, perhaps on this pull request's own error"
+          python3 .github/autoform_audit.py --prune-build .lake/build \
+            || from_scratch "Main's build could not be reused as it is"
+          # Lake confirms that nothing this build needs went with the removed modules.
+          fresh_lake_cache
+          lake build --no-build || from_scratch "The removed modules took one this build needs"
 
       # The audit job reads the root package's build from this archive, on a
       # runner where no code of this job ran. `lake pack` archives only the
@@ -129,13 +271,17 @@ jobs:
       - name: Pack the root package's build
         run: lake pack "$RUNNER_TEMP/autoform-root-build.tgz"
 
+      # A push's archive is also what pull requests start from, so a public
+      # repository keeps it a week: a pull request opened against an older commit
+      # starts from main's newest build instead. A private repository's artifact
+      # storage is metered, and a full quota fails every upload, so it keeps one day.
       - name: Hand the build to the audit job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: autoform-root-build
           path: ${{ runner.temp }}/autoform-root-build.tgz
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'push' && !github.event.repository.private && 7 || 1 }}
           compression-level: 0
 
       # The explicit policy marker keeps deleting every card from disabling the

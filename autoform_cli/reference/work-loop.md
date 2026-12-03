@@ -3,8 +3,10 @@
 `autoform work run` contributes to a Lean project unattended: it claims a ready
 task, has a coding agent formalize it, checks the result itself, opens a pull
 request, and follows the pull request's checks and reviews until a maintainer
-could merge it; `work --loop` is short for `work run --loop`. The [CLI
-reference](../README.md#work-run) gives the synopsis.
+could merge it; `work --loop` is short for `work run --loop`. A project's profile
+can also have it queue its pull requests and review other people's. Bare
+`autoform work` shows what it would do now, and `autoform work doctor` checks
+what it needs. The [CLI reference](../README.md#work-run) gives the synopsis.
 
 ## Requirements and authority
 
@@ -13,28 +15,41 @@ Sign in to `gh` with your PR account and to `claude` or `codex`.
 In your Lean project clone (`origin` on GitHub, or pass `--repo OWNER/NAME`),
 run `lake build` (`lake exe cache get` first for Mathlib). Then follow the
 [work loop launch instructions](../../README.md#run-agents-in-parallel).
+`autoform work doctor [--json]` (`autoform-work-doctor/v1`) checks the `gh`
+login and scopes, the Git identity, the agents on `PATH` (not their login), Lean
+and `.lake`, the profile and your fork, with each fix; it exits 1 only when a
+worker could not run.
 
 Running it is your authority to push claims, branches and pull requests as
 your `gh` account, and to spend on the agents. It pushes only branches under
-the profile's prefix (`autoform-work/` by default) of your fork, which it
-creates when you have none, or of `--fork OWNER/NAME`, with no tags; it
-never pushes the base branch or the push repository's default branch, and a
-repair only adds commits. It never merges, approves, enqueues, labels other
-pull requests, or comments anywhere but on its own pull requests.
-`--dry-run` writes nothing to GitHub or the claim board: it leaves the loop's
-pull requests alone and stops each attempt before its first push, keeping the
-commit in the worker's worktree.
+the profile's prefix (`autoform-work/` by default) of your fork, which the
+author job creates when you have none, or of `--fork OWNER/NAME`, with no tags;
+it never pushes the base branch or the push repository's default branch, and a
+repair only adds commits. It never merges, queues or dequeues, and labels only
+its own pull requests. Each job writes only what is its own: the queue job runs
+the project's read-only merge check and may comment, and the review job
+comments on and reviews other people's pull requests. A finite pattern filter
+refuses outgoing text that looks like a token or a private key; it scans
+nothing else. `--dry-run` writes nothing to GitHub or the claim board: it
+leaves the loop's pull requests alone, and stops each attempt before its first
+push and each review before its claim, keeping the commit or text in
+`workers/<id>/`.
 
 ## Rounds
 
 Without `--loop` a worker does one round; with it, rounds repeat until a stop
-(below). A round does one unit of work, the first that applies:
+(below). A round does one job, the first that applies, of those that `--only
+KIND[,KIND]` and `--skip KIND[,KIND]` leave it: one job per round.
 
-1. Maintain one of the loop's open pull requests, oldest first, one worker per
-   pull request: answer a person's comment; merge the base branch into a
-   conflicting branch; address the review bot's requested changes on the head;
-   repair a failed check.
-2. Otherwise, below `--max-open-prs` (default 5), author a new task.
+1. `fix`: maintain one of the loop's open pull requests, oldest first, one
+   worker per pull request: answer a person's comment; merge the base branch
+   into a conflicting branch; address the review bot's requested changes on the
+   head; repair a failed check. Nothing changes a pull request in the merge
+   queue; one that leaves it unmerged is an open pull request again.
+2. `queue`, with `[merge] check`: check a merge-ready one, and hand it off ([Queueing](#queueing)).
+3. `review`, with `[review] guide`: review someone else's ([Reviewing](#reviewing)).
+4. `author`: below `--max-open-prs` (default 5), author a new task, and look
+   after the loop's drafts whose attempt is gone (below).
 
 A pull request is the loop's when you opened it against the base branch, its
 body holds the loop's hidden `<!-- autoform-work {...} -->` marker, and its
@@ -58,7 +73,11 @@ round, so an outage never reads as having nothing to do.
    fork. A refused claim moves on to the next task; a board that cannot be
    read ends the round. The board can be public, so a lease names the worker
    (below), never the machine; its note names the task and, once opened, the
-   pull request.
+   pull request. With `[pull_request] claim = "draft"`, the worker then pushes
+   a branch whose only commit is an empty claim commit on the base branch's tip,
+   opens a draft pull request naming the task, and closes it again when an
+   older open pull request or claim issue takes the task: the first claim stands.
+   Claim issues count while open and updated in the last 30 days.
 3. **Prepare.** The worker's worktree, `workers/<id>/worktree` in the state
    directory, is reset to the base branch's tip. Its `.lake/packages` and its
    first `.lake/build` are copies of the checkout's (copy-on-write where the
@@ -90,7 +109,7 @@ round, so an outage never reads as having nothing to do.
 6. **Publish.** The harness commits as you (with a `Co-authored-by` line naming
    the agent, unless `--no-co-author`), refuses a title or body that would take
    another task (judged by the base commit's `taken_module` and its directory,
-   written from the commit's tree; a reword runs outside the worktree), commits
+   run in a process without credentials; a reword runs outside the worktree), commits
    exactly the tree it verified, runs the profile's publication check, reads the task list
    again and gives up if another pull request took the task, then pushes the
    branch create-only and opens a ready pull request. Its body is the agent's,
@@ -98,42 +117,130 @@ round, so an outage never reads as having nothing to do.
    <owner>/<repo>/<blueprint>`, a line saying the loop opened it, and the marker.
    A branch pushed without its pull request is opened ten minutes later; until
    then it keeps its claim, its task is not attempted again, and the loop does
-   not exit; only the operator and fork that pushed it reconcile it. GitHub writes
-   are never retried blindly: a reply or notice whose response was lost is
-   found by its marker rather than posted twice.
+   not exit; only the operator and fork that pushed it reconcile it. A reply or
+   notice whose response was lost is found by its marker, not posted twice.
+   With a draft claim, a local ref (`refs/autoform-work/proof/<number>`) holds
+   the verified commit until the fork has it; the worker records the claim
+   commit, that commit and the checked title and body, then hands it in (below).
 
-An attempt that ends without a pushed branch releases its claim. A release
-that fails is retried every round until the claim is gone.
+An attempt that stops before that releases its claim (retried until it
+succeeds) and closes its unchanged draft with a fixed reason.
+
+### Handing a draft in
+
+One idempotent step, under the pull request's lock, decides from direct reads
+(never a search), right after the attempt and each later round, whatever step
+an error or crash stopped. Each write needs, on a read right before it, the
+claim draft unchanged (claim commit, opening text) or the proof draft unchanged
+(proof, recorded text): open, a draft, the loop's, on the base branch, not
+queued, with the fork's branch at that commit too (else it waits). Text
+compares exactly, but for CRLF and one final newline.
+
+| Read shows | Record | Action |
+| --- | --- | --- |
+| the claim draft unchanged | none | the attempt failed: comment, read again, close |
+| the claim draft unchanged | yes, branch at the claim | push the proof, leased (wait if it cannot be read here) |
+| the claim draft unchanged | yes, branch at the proof | GitHub lags: wait |
+| the proof, opening text | yes | set the recorded title and body |
+| the proof draft unchanged | yes | run the picker, read again: an older claim, by number or GitHub's creation time, closes it (the proof stays); none marks it ready; anything else (no answer, the task no longer listed) waits |
+| the proof, ready, recorded text | yes | record it ready (a ready-mark whose answer was lost) |
+| anything else, before any write | | yours (`needs_operator`): write nothing |
+
+After the loop's own write, a read that does not show the next state means
+wait, never yours; an error leaves the draft open, and one with a record closes
+only for an older claim. A journal whose draft (or pull request) was opened but
+not answered is recovered only while it is unchanged; else it is yours.
 
 ## Following a pull request
 
 Each round reads the loop's pull requests from GitHub, which is the source of
 truth. The review bot's verdict is its latest approving or change-requesting
 review of the head carrying one of the profile's markers. Its comments are never
-taken for a person's. Cancelled checks, checks waiting for a maintainer (a
-first-time contributor's workflow runs), checks the profile names as the review
-bot's, and checks that fail on the base branch too are never repaired. A repair is
-verified like an attempt, committed on the branch and pushed leased on the head
-it started from, never force-pushed. A merge of the base branch commits a merge.
-A finding the agent contests with evidence gets a reply on the pull request.
+taken for a person's, and an approval's text asks for nothing. When the base
+branch requires checks, only those (by name, and by GitHub App where the rule
+names one) and the review bot's count; the others are advisory, reported but
+never repaired or waited for. Cancelled checks, checks waiting for a maintainer,
+the review bot's and those failing on the base branch too are never repaired. A
+repair is verified like an attempt, committed and pushed leased on the head it
+started from, never force-pushed, and only while the pull request is still
+open, at that head and out of the merge queue, read again just before, as a
+person would: GitHub has no condition that makes the push and "not queued" one
+step, so an entry in those seconds still loses its place. A pull request that
+moved or was queued meanwhile waits for a later round, as does a reply; a park
+is dropped and decided afresh. A merge of the base branch commits a merge; a
+contested finding gets a reply.
 
 After `--max-repairs` repair rounds (default 3) or 5 merges of the base
 branch, the next repair parks the pull request instead: the loop says so in one
 comment and changes nothing more on it. Answering a person is not a repair: the
 loop answers while the pull request is not parked, and parks it when a comment
 is unclear, asks for more than a change within its scope, or asks for a change
-that does not pass, or when the publication check withholds its reply. A
-parking comment gives a fixed reason, never local output; one that fails to
-post is retried before anything else is done on that pull request.
+that does not pass, or when the publication check or the outgoing-text filter
+withholds its reply. A parking comment gives a fixed reason, never local
+output; the comments it answers count as handled once it is posted.
 
-A pull request is merge-ready when it is not a draft, at least one check ran
-at its head and every check there passed, the review bot's own included (a
-queued re-run counts as running), every check the base branch's rulesets or
-protection require has run, from the GitHub App they name if they name one, the
-checks are those of the head commit, the review bot (when the profile names one)
-approved the head, no person's comment waits, and GitHub reports it mergeable. The loop then releases the task's claim
-and leaves the pull request to the maintainers; the open pull request remains
-the task's public claim.
+A pull request is merge-ready when it is not a draft, at least one check that
+counts ran at its head and each passed (a queued re-run counts as running),
+every check the base branch's rulesets or protection require has run, from the
+GitHub App they name if they name one, the checks are those of the head commit,
+the review bot (when the profile names one) approved the head, no person's
+comment waits, and GitHub reports it mergeable. The loop then releases the
+task's claim; the open pull request remains the task's public claim.
+
+## Queueing
+
+With `[merge] check`, a merge-ready loop pull request goes to that read-only
+command, `{number}` and `{head}` filled in, run with your GitHub token, and
+nothing else of your environment, from a clean checkout of the base branch's
+tip (`base/` in the state directory), like the picker and publication check.
+It must print a complete JSON verdict on that head: a boolean `ready` that
+agrees with its `checks` (each a `name` and a boolean `ok`) and the `head` it
+checked; anything else is no verdict. The loop never queues. For a fork's head,
+when every failing check is named in `[merge] handoff` or marked
+`provenance_only`, a login other than the author approved the head and no change
+request stands, read again just before, it says once per head that a maintainer
+can run the check and follow the fork hand-check procedure before queueing. It looks again
+when the head or its reviews change, or after an hour; a head it saw leave the
+merge queue unmerged waits for a new head or for you, as the dashboard says.
+
+## Reviewing
+
+With `[review] guide`, the files a review follows, a round with nothing to fix
+or queue reviews one pull request against the base branch. A worker slot holds
+one review claim at a time, as a reviewer works on nothing else meanwhile: it
+reviews each new head and answers the author (a reply or an updated verdict)
+until the pull request closes; the next worker in that slot follows it. To
+give up a stopped slot's claim, release the review in a comment on the pull
+request and delete its record under `reviews/`. Only then does it claim the oldest ready
+pull request whose required checks passed, that nobody but its author and bots
+has reviewed or commented on, with at most `max_lines` changed lines, no
+`skip_paths` path, no commit carrying a `skip_trailers` trailer, and none this
+login authored, co-authored or committed. A paged search finds them; partial
+data, a changed file present at the head but not text, or a diff and files
+longer than a prompt holds, rules one out. The claim
+is one comment: the profile's `claim` text, the worker's id and the loop's
+marker. A claim read after anyone but the author and bots took part first, or
+at once, or on an incomplete read, is deleted by its id (the slot held until it
+is gone); one someone deleted is gone. Right before posting, the loop reads
+again: the claim standing, the same head, ready, checks passed, not queued. A draft, pending checks or a
+queue entry wait; a head it may no longer review (too large, retargeted,
+unreadable, its own commit) releases the claim in one comment.
+
+The review agent, Claude Code only, runs with web search and fetch as its only
+tools, in an empty directory, without credentials, settings, hooks, skills or
+MCP servers, never resumed; only a run that finished, every init event of
+which lists exactly those tools and no MCP server, gets anything posted. This
+is the CLI's own report, not an OS sandbox: hooks or MCP servers your managed
+settings add still load. Its prompt
+holds the guide, the pins and the profile's instructions from the base branch,
+then the diff, the changed files and the pull request's text and comments as
+marked data. The loop posts one review pinned to the head, saying that an agent
+wrote it: Approve ending `Verdict: approved`, or Request changes ending
+`Verdict: change requested`; a Comment review where the base branch's
+CODEOWNERS names this account for a changed file, directly or through a team
+(one it cannot read counts). Its marker keeps a text from being posted twice,
+and it must pass the publication check. Once this account commits to the pull
+request, the loop says so once and stops reviewing it.
 
 ## Several workers and stops
 
@@ -158,8 +265,15 @@ and otherwise stops every worker of the run for good, no agent starting after
 that); after
 `--max-hours`; and after 5 failed rounds in a row. With `--max-attempts N` it
 authors at most N tasks; with `--loop` it then follows their pull requests and
-exits once none needs work. A rate limit pauses authoring for 15 minutes and
-resumes the agent's session.
+exits once none needs work (with the queue job, once each merged or closed). A
+rate limit pauses authoring and reviewing for 15 minutes and resumes the agent's
+session.
+
+Bare `autoform work`, or `autoform work dashboard [--json]`
+(`autoform-work-dashboard/v1`), takes `work run`'s `--checkout`, `--repo`,
+`--fork`, `--profile` and `--state-dir`, writes nothing to GitHub, and prints
+what each job would do now, each loop pull request with the action it waits
+for, then what `work status` prints (JSON: `jobs`, `pull_requests`, `status`).
 
 `autoform work status [--json]` reports spend, attempts, outcomes and pull
 request state. It resolves `origin` as `work run` does (a fork clone's source).
@@ -175,29 +289,37 @@ and `repairs`, `merges`, `ready_head`, `parked` and `closed` (each `null` until 
 (`~/.local/state/...`), holds `ledger.jsonl` (one line per event: claims, agent
 runs with their cost, pushes, rounds, stops), `prs/<number>.json`,
 `failures.jsonl`, `pending/` (pushed branches without their pull request),
-`releases/` (claim releases to retry), `attempts/`, `facts/`, `cache/`, and
+`releases/` (claim releases to retry), `attempts/`, `facts/`, `cache/`,
+`reviews/<owner>__<repo>/<login>/<number>.json`, `base/` (the base checkout), and
 `workers/<id>/` with the worktree and the agent transcripts.
 
 ## Profiles
 
 A profile, `autoform-work-profile/v1` TOML, says what the loop knows about a
-project. The first found is used: `--profile FILE`, the checkout's
-`.autoform/work.toml`, the profile AutoformBot ships for the repository
-(facebookresearch/atlas-lean has one), else the defaults. Every key is optional:
+project. The first found is used: `--profile FILE`, `.autoform/work.toml` as
+the base branch's tip has it (never the working tree's), the profile
+AutoformBot ships for the repository (facebookresearch/atlas-lean has one),
+else the defaults. Every key is optional:
 
-- `[tasks]`: `command`, run from the checkout, printing the tasks as
+- `[tasks]`: `command`, run from the base checkout, printing the tasks as
   `autoform work list --json` does, or a picker's `{"next": [...], "tasks": ...}`
-  of free tasks; `tasks_option`, how `--tasks FILE_OR_URL` is passed to it;
+  of free tasks and `taken_by`; `tasks_option`, how `--tasks FILE_OR_URL`, or
+  `source`, the task list read once per evaluation, is passed to it as a file;
   `taken_module`, a Python file of the checkout whose `taken(items, pulls)`
-  says which tasks a pull request takes; `phases`; `claims_repo`.
+  says which tasks a pull request takes; `phases`; `claims_repo`;
+  `claim_issues`, a title prefix: recent open issues with it take the tasks they name.
 - `[verify]`: `commands`, run in the worktree; `publish_check`, run on the
   commits and the exact branch, title and body with `{base}`, `{head}` and
   `{metadata}` (a JSON file) filled in, and `publish_check_public`, the option
   that passes each commit already public; `statement_fidelity` (default true);
   `forbidden`, more regular expressions for added Lean lines.
-- `[pull_request]`: `branch_prefix`, `body_lines`, `blueprint`.
+- `[pull_request]`: `branch_prefix`, `body_lines`, `blueprint`; `claim =
+  "draft"` for draft claims.
 - `[review]`: `bot`, the reviewer's login; `markers`, text its verdicts carry;
-  `checks`, the checks its workflow runs.
+  `checks`, the checks its workflow runs. For the review job: `guide`, a file or
+  a list, `claim` (the claim comment's text), `skip_paths`, `skip_trailers` and
+  `max_lines`.
+- `[merge]`: `check` and `handoff`, for the queue job.
 - `[agent]`: `instructions`, a text file beside the profile added to every
   prompt.
 

@@ -3,9 +3,8 @@
 The fixture copies ATLAS's Horn satisfiability folder: its nine results, the nineteen links among them and its links to
 the folders beside it, as the wiki's build derives them from the Lean, inside a folder that also holds statements of its
 own beside its subfolders. Each walk opens the map at one part and records what it draws, what its reading pane lists
-and what each result's local graph shows; the tests compare those here. A strict xfail marks each case #884 reports
-that still fails, and the fix for that point removes its marks. The tests compare the map with its own click views; they
-do not check either against the dependency graph aggregated to each level.
+and what each result's local graph shows; the tests compare those here. The tests compare the map with its own click
+views; they do not check either against the dependency graph aggregated to each level.
 """
 
 from __future__ import annotations
@@ -155,10 +154,7 @@ def _relations() -> list[project_map.Relation]:
 
 
 class _Drift(Exception):
-    """A walk did not see what a test needs, or the map drew a path the tests cannot read: the tests need fixing.
-
-    It is no AssertionError, so no strict xfail for #884 takes it for the bug the xfail names.
-    """
+    """A walk did not see what a test needs, or the map drew a path the tests cannot read: the tests need fixing."""
 
 
 class _Map:
@@ -415,17 +411,6 @@ def atlas(tmp_path_factory: pytest.TempPathFactory) -> tuple[_Map, dict[str | No
     return tree, walks
 
 
-# Each point of #884 that still fails, named as the issue's triage names it, and why it fails.
-_POINTS = {
-    4: ("A part's links vanish once it is opened", "the second click drops the pick, the only state the arrows read"),
-}
-
-
-def _xfail(point: int) -> pytest.MarkDecorator:
-    title, why = _POINTS[point]
-    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"#884 ({point}) {title}: {why}")
-
-
 def test_a_picked_part_draws_an_arrow_to_each_part_its_pane_lists(atlas: tuple[_Map, dict]) -> None:
     """Each side names a part by the box the map draws for it, so arrows into a closed tile meet the parts it hides."""
     tree, walks = atlas
@@ -478,13 +463,13 @@ def test_inside_a_folder_the_map_links_each_result_to_what_its_click_view_shows(
 
 
 @pytest.mark.parametrize(("at", "part"), [
-    pytest.param(None, _FL_REGION, id="region", marks=_xfail(4)),
-    pytest.param(None, _DM_REGION, id="other-region", marks=_xfail(4)),
-    pytest.param(_FL_REGION, "Logic", id="chapter", marks=_xfail(4)),
-    pytest.param("Logic", _PL, id="propositional-logic", marks=_xfail(4)),
-    pytest.param(_PL, _HORN, id="horn-satisfiability", marks=_xfail(4)),
-    pytest.param(_PL, _CNF, id="conjunctive-normal-form", marks=_xfail(4)),
-    pytest.param(_PL, _DPLL, id="dpll-algorithm", marks=_xfail(4)),
+    pytest.param(None, _FL_REGION, id="region"),
+    pytest.param(None, _DM_REGION, id="other-region"),
+    pytest.param(_FL_REGION, "Logic", id="chapter"),
+    pytest.param("Logic", _PL, id="propositional-logic"),
+    pytest.param(_PL, _HORN, id="horn-satisfiability"),
+    pytest.param(_PL, _CNF, id="conjunctive-normal-form"),
+    pytest.param(_PL, _DPLL, id="dpll-algorithm"),
 ])
 def test_a_part_opened_by_a_second_click_keeps_its_links_to_other_parts(
     atlas: tuple[_Map, dict], at: str | None, part: str,

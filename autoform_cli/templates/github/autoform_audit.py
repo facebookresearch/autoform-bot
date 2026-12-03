@@ -9,7 +9,10 @@ so Lake reads no state the commit supplies and no root module can compile
 there; ``--dependencies`` names the modules outside the root package that it
 imports, for Lake to build there; and ``--unpack DIR`` writes each root
 module's ``.olean`` files from the compile job's archive under ``DIR``, at the
-module's own path, and nothing else from it.
+module's own path, and nothing else from it. A pull request's compile job may
+start from main's build: ``--restore-build`` writes main's archive into the
+build directory, and after ``lake build``, ``--prune-build`` keeps only the
+modules this build fetched.
 
 The CI audit's user-facing contract, its status lines and its error messages
 are in Autoform's open-statements reference. What follows is how the probe this
@@ -327,6 +330,146 @@ def _unpack_member(packed: tarfile.TarFile, member: tarfile.TarInfo, target: Pat
     # Exclusive creation: no member replaces a file, and none writes through a link.
     with source, target.open("xb") as written:
         shutil.copyfileobj(source, written, 1024 * 1024)
+
+
+# A pull request's compile job may start from main's: ``--restore-build`` writes main's archive into the empty
+# build directory, and ``--prune-build`` then keeps only the modules this build fetched.
+#: A pair no module owns, which Lake must leave without a ``.hash`` file.
+_CANARY = ("lib", "lean", "autoform-reuse-canary")
+#: The files of a module in Lake's library directory, by suffix after the module's file name.
+_LIBRARY_SUFFIXES = (*_OLEAN_PARTS, ".ilean", ".ir", ".ir.sig", ".trace", ".ir.trace")
+#: Its files in Lake's ``ir`` directory.
+_IR_SUFFIXES = (".c", ".c.o", ".c.o.export", ".c.o.noexport", ".bc", ".bc.o")
+#: A Lake artifact hash, as its ``.hash`` files and a trace's output descriptions write it.
+_LAKE_HASH = re.compile(r"[0-9a-f]{16}")
+
+
+class ReuseRefused(AuditInputError):
+    """Main's build can't be reused as it is, so the compile job builds from scratch."""
+
+
+def restore_build(archive: Path, build_dir: Path) -> int:
+    """Write main's build *archive* into *build_dir*, which must not exist, and return the files written.
+
+    Every member must be a regular file or a directory at a safe relative path, and no file is written twice.
+    Lake's ``.hash`` files are left out: without them Lake hashes the restored bytes itself, and writes one for each
+    artifact of every module it fetches, so ``prune_build`` can tell those modules from the rest. A canary pair no
+    module owns goes in too, for ``prune_build`` to check that Lake marks nothing else.
+    """
+
+    build_dir.mkdir(parents=True, exist_ok=False)
+    written: set[str] = set()
+    try:
+        packed = tarfile.open(archive, mode="r|*")
+    except (OSError, tarfile.TarError) as exc:
+        raise AuditInputError(f"cannot read main's build archive: {exc}") from exc
+    try:
+        with packed:
+            for member in packed:
+                if member.isdir():
+                    continue
+                parts = _safe_member_parts(member.name)
+                display_path = "/".join(parts)
+                if not member.isfile():
+                    raise AuditInputError(f"build archive member is not a regular file: {display_path}")
+                if display_path in written:
+                    raise AuditInputError(f"duplicate build archive member: {display_path}")
+                written.add(display_path)
+                if not display_path.endswith(".hash"):
+                    target = build_dir.joinpath(*parts)
+                    _unpack_member(packed, member, target)
+                    if member.mode & 0o111:
+                        # An executable Lake reuses, as a tool a build step runs, keeps its execute bits.
+                        target.chmod(0o755)
+    except tarfile.TarError as exc:
+        raise AuditInputError(f"cannot read main's build archive: {exc}") from exc
+    canary = build_dir.joinpath(*_CANARY)
+    canary.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in (".olean", ".ilean"):
+        canary.with_name(canary.name + suffix).touch(exist_ok=False)
+    return sum(1 for path in written if not path.endswith(".hash"))
+
+
+def prune_build(build_dir: Path) -> tuple[str, ...]:
+    """Remove each module of a restored build that ``lake build`` did not fetch, and return their paths.
+
+    Lake writes a ``.hash`` file beside each artifact of every module it fetches, rebuilt or reused, and none
+    beside an artifact it never reads. A module with neither its ``.olean`` nor its ``.ilean`` marked was deleted,
+    renamed or left unimported since main's build; its files are removed, so the archive holds the modules a build
+    from scratch would. Raises :class:`ReuseRefused` where the marks can't be trusted: the canary is marked, a
+    module is half marked, or a kept module's trace is synthetic, missing, or names other bytes than its fresh
+    hashes, as a damaged file would.
+    """
+
+    canary = build_dir.joinpath(*_CANARY)
+    canary_files = [canary.with_name(canary.name + suffix) for suffix in (".olean", ".ilean")]
+    if any(Path(f"{path}.hash").exists() for path in canary_files):
+        raise ReuseRefused("Lake marked files no module owns")
+    for path in canary_files:
+        path.unlink(missing_ok=True)
+
+    stems: dict[Path, tuple[bool, bool]] = {}
+    for path in sorted(build_dir.rglob("*")):
+        if path.is_file() and not path.is_symlink() and path.suffix in {".olean", ".ilean"}:
+            stem = path.with_suffix("")
+            olean, ilean = stems.get(stem, (False, False))
+            marked = Path(f"{path}.hash").is_file()
+            stems[stem] = (olean or (path.suffix == ".olean" and marked), ilean or (path.suffix == ".ilean" and marked))
+    library = build_dir / "lib" / "lean"
+    removed: list[str] = []
+    for stem, (olean, ilean) in stems.items():
+        if olean and ilean:
+            _check_reused_module(stem)
+        elif olean or ilean:
+            raise ReuseRefused(f"Lake marked only one of the .olean and .ilean of {stem.relative_to(build_dir)}")
+        else:
+            _remove_module_files(stem, _LIBRARY_SUFFIXES)
+            if stem.is_relative_to(library):
+                _remove_module_files(build_dir / "ir" / stem.relative_to(library), _IR_SUFFIXES)
+            removed.append(str(stem.relative_to(build_dir)))
+    return tuple(removed)
+
+
+def _remove_module_files(stem: Path, suffixes: tuple[str, ...]) -> None:
+    for suffix in suffixes:
+        for extra in ("", ".hash", ".nobuild"):
+            path = stem.with_name(f"{stem.name}{suffix}{extra}")
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+
+
+def _check_reused_module(stem: Path) -> None:
+    """Refuse a kept module whose trace isn't a build's, or names other bytes than Lake just hashed."""
+
+    trace_path = stem.with_name(f"{stem.name}.trace")
+    try:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ReuseRefused(f"cannot read the Lake trace of a kept module: {trace_path.name}: {exc}") from exc
+    outputs = trace.get("outputs") if isinstance(trace, dict) else None
+    if not isinstance(trace, dict) or trace.get("synthetic") is not False or not isinstance(outputs, dict):
+        raise ReuseRefused(f"a kept module has a Lake trace no build wrote: {trace_path.name}")
+    oleans = outputs.get("o")
+    # The trace describes each part of the module's .olean, in order, and its .ilean, as "<hash>.<extension>".
+    described: dict[str, object] = {".ilean": outputs.get("i")}
+    for descr in oleans if isinstance(oleans, list) else []:
+        suffix = next((part for part in reversed(_OLEAN_PARTS) if isinstance(descr, str) and descr.endswith(part)), None)
+        if suffix is None or suffix in described:
+            raise ReuseRefused(f"a kept module's Lake trace describes its .olean files unexpectedly: {trace_path.name}")
+        described[suffix] = descr
+    on_disk = {part for part in _OLEAN_PARTS if stem.with_name(f"{stem.name}{part}").is_file()}
+    if ".olean" not in described or set(described) - {".ilean"} != on_disk:
+        raise ReuseRefused(f"a kept module's Lake trace describes other .olean files than it has: {trace_path.name}")
+    for suffix, descr in described.items():
+        hash_text = descr[: -len(suffix)] if isinstance(descr, str) and descr.endswith(suffix) else None
+        if hash_text is None or not _LAKE_HASH.fullmatch(hash_text):
+            raise ReuseRefused(f"a kept module's Lake trace describes no {suffix} hash: {trace_path.name}")
+        try:
+            fresh = stem.with_name(f"{stem.name}{suffix}.hash").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError) as exc:
+            raise ReuseRefused(f"cannot read a kept module's .hash file: {stem.name}{suffix}.hash") from exc
+        if hash_text != fresh:
+            raise ReuseRefused(f"the bytes of {stem.name}{suffix} differ from those its Lake trace describes")
 
 
 def dependency_targets(archive: Path, root_package: str, lean_libdir: Path) -> tuple[str, ...]:
@@ -949,6 +1092,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         return 0
+    if (len(arguments) == 3 and arguments[0] == "--restore-build") or (
+        len(arguments) == 2 and arguments[0] == "--prune-build"
+    ):
+        try:
+            if arguments[0] == "--restore-build":
+                count = restore_build(Path(arguments[1]), Path(arguments[2]))
+                print(f"restored {count} file(s) of main's build")
+            else:
+                removed = prune_build(Path(arguments[1]))
+                for path in removed:
+                    print(f"removed {path}, which this build does not have")
+        except (AuditInputError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return 0
     unpack: Path | None = None
     if len(arguments) > 2 and arguments[0] == "--unpack":
         unpack = Path(arguments[1])
@@ -966,6 +1124,8 @@ def main(argv: list[str] | None = None) -> int:
         "--remove-lake-state",
         "--remove-root-sources",
         "--dependencies",
+        "--restore-build",
+        "--prune-build",
         "--unpack",
         "--open-statements",
         "--targets",
@@ -978,6 +1138,8 @@ def main(argv: list[str] | None = None) -> int:
             "   or: autoform_audit.py --remove-lake-state LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --remove-root-sources EVALUATED_CONFIG < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --dependencies ROOT_PACKAGE ROOT_BUILD_ARCHIVE LEAN_LIBDIR\n"
+            "   or: autoform_audit.py --restore-build MAIN_BUILD_ARCHIVE BUILD_DIR\n"
+            "   or: autoform_audit.py --prune-build BUILD_DIR\n"
             "   or: autoform_audit.py [--unpack DIR] ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
             "   or: autoform_audit.py [--unpack DIR] --targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
             "   or: autoform_audit.py [--unpack DIR] --open-statements CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE "

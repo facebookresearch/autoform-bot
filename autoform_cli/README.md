@@ -252,15 +252,18 @@ Pass `work status` the same `--checkout`, `--repo` or `--state-dir` you gave
 `work run`.
 
 ```bash
+autoform work doctor
+autoform work
 autoform work run --loop --budget 50
 autoform work run --loop --workers 2 --agent claude --agent codex --max-attempts 4
 autoform work status
 ```
 
-An option right after `work`, as in `work --loop`, means `work run`. The loop
-never merges, and stops on a `STOP` file in its state directory, Ctrl-C,
-`--budget`, `--max-attempts` or `--max-hours`; [the work
-loop](reference/work-loop.md) gives the contract.
+An option right after `work`, as in `work --loop`, means `work run`; bare
+`autoform work` is `work dashboard`. A round fixes, queues, reviews or authors
+(`--only`, `--skip`); queueing and reviewing need the profile's opt-in. The loop
+never merges, and stops on a `STOP` file, Ctrl-C, `--budget`, `--max-attempts`
+or `--max-hours`; [the work loop](reference/work-loop.md) gives the contract.
 
 ### search
 

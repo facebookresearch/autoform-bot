@@ -628,9 +628,15 @@ def test_one_click_picks_a_part_in_place_and_its_neighbours_are_a_row_away(tmp_p
       emit($('.pm-reader').querySelector('.pm-uses').querySelector('button'), 'click'); await wait(60);
       assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Algebra');
       assert.deepStrictEqual(names('used-by'), ['Analysis']);
-      // A second click on the picked part goes inside.
+      // A second click on the picked part goes inside and keeps its arrow out to Analysis, starting on the stage.
       await tap('Algebra');
       assert.strictEqual(location.hash, '#part=Algebra');
+      const kept = $$('.pm-link').filter(path => !path.getAttribute('class').includes('pm-flowing'));
+      assert.deepStrictEqual(kept.map(path => path.dataset.key), ['link:used-by:Analysis']);
+      const [x, y] = kept[0].getAttribute('d').match(/^M([-\d.]+),([-\d.]+)/).slice(1).map(Number);
+      assert(x >= 0 && x <= 1200 && y >= 0 && y <= 800, 'the arrow starts on the stage, at ' + [x, y]);
+      // Escape clears it.
+      emit(document, 'keydown', {key: 'Escape'}); await wait(40);
       assert.strictEqual($$('.pm-link').length, 0);
     """)
 
@@ -1159,6 +1165,24 @@ def test_a_folders_own_results_are_picked_as_a_part_with_arrows_to_its_sections(
 _RESIZE = "window.ResizeObserver = class { constructor(run) { window.resizeNow = run; } observe() {} };"
 
 
+def test_a_folders_own_results_opened_by_a_second_click_keep_their_arrows_as_the_reader_moves(tmp_path: Path) -> None:
+    """Propositional logic itself, opened by a second click, keeps its arrows and the reading pane through a 1 px scroll
+    and a scroll each way, though its box is no part that the map visits as it draws."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const keys = list => list.map(a => a.key).sort(), title = () => $('.pm-reader').querySelector('h2').textContent;
+      await tap('logic/pl#results'); await tap('logic/pl#results');
+      const drawn = keys(arrows('logic/pl#results'));
+      assert.strictEqual(title(), 'Propositional logic itself');
+      assert(drawn.length > 0, 'opened, they have arrows');
+      for (const dy of [1, 20, -21]) {
+        emit($('.pm-stage').querySelector('svg'), 'wheel', {deltaX: 0, deltaY: dy}); await wait(20);
+        assert.deepStrictEqual(keys(arrows('logic/pl#results')), drawn, 'scrolled ' + dy + ', the same arrows');
+        assert.strictEqual(title(), 'Propositional logic itself', 'scrolled ' + dy + ', the pane');
+      }
+    """, _own_statements(tmp_path / "own"), hash="#part=logic%2Fpl")
+
+
 def test_a_section_lists_a_folders_own_results_by_count_within_the_eight_the_server_names(tmp_path: Path) -> None:
     """Nine sections use Logic programs once each, so the server names eight. Two of Propositional logic's own results
     use it, so they come first, the last of the eight goes and the count takes them in; their own pane counts the
@@ -1416,6 +1440,520 @@ def test_a_subsection_followed_from_the_reading_pane_opens_every_part_around_it(
         assert(off(box(SUB), point) <= 0.1, a.key + ' ends ' + off(box(SUB), point) + ' off the edge of the subsection');
       }
     """, path, hash="#part=" + last.replace("/", "%2F"))
+
+
+def test_a_part_opened_by_a_second_click_keeps_an_arrow_to_each_neighbour_on_the_stage(tmp_path: Path) -> None:
+    """Opened by a second click, Section 0.0 fills the stage and its neighbours lie off it. It keeps one arrow each way
+    to each tile its listed neighbours show as, its own end 40 px inside the stage, and 84 px from its top and foot,
+    clear of the title pinned at the top and of the hint and the zoom tools, so each arrow shows on its neighbour's
+    side. Scrolled a pixel at a time until its top edge leaves the stage and its title pins, its ends move no more than
+    2 px a step and keep to those margins. Zoomed out until another part fills the view, it has none, and zoomed back
+    in, the same arrows. Opened again, the same arrows; a click inside it picks it there, and they stay on the stage;
+    Escape lets go of them, and going up a level brings none back."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const listed = role => $$('.pm-link-name', $('.pm-reader').querySelector('.pm-links.pm-' + role))
+        .map(name => name.querySelector('span').textContent.replace(/^Section (\d+)\.(\d+)$/, 'c$1/s$2'));
+      const covers = (tile, id) => id === tile || id.startsWith(tile + '/');
+      // The margins: 40 px at the sides, and 84 px at the top, clear of the title pinned there, and at the foot.
+      const onStage = (list, home = 'c0/s0') => list.forEach(a => {
+        const [x, y] = a.from === home ? a.start : a.end, [u, v] = a.from === home ? a.end : a.start;
+        assert(x >= 39.9 && x <= 1160.1 && y >= 83.9 && y <= 716.1, a.key + ' ends inside the margins, at ' + [x, y]);
+        assert(u < 0 || u > 1200 || v < 0 || v > 800, a.key + ' reaches a neighbour off the stage, at ' + [u, v]);
+      });
+      const goInside = async () => { await tap('c0/s0'); await tap('c0/s0'); };
+      await goInside();
+      assert.strictEqual(decodeURIComponent(location.hash), '#part=c0/s0');
+      assert(!tile('c0/s0').getAttribute('class').includes('pm-picked'), 'opening lets go of the pick');
+      const drawn = arrows('c0/s0'), keys = list => list.map(a => a.key).sort();
+      for (const role of ['uses', 'used-by']) {
+        const tiles = drawn.filter(a => a.key.startsWith('link:' + role + ':')).map(a => a.key.split(':')[2]);
+        assert(listed(role).length > 0, 'the pane lists what Section 0.0 ' + role);
+        for (const id of listed(role)) assert.strictEqual(tiles.filter(t => covers(t, id)).length, 1, role + ' ' + id + ': ' + tiles);
+        for (const t of tiles) assert(listed(role).some(id => covers(t, id)), role + ' ' + t + ' stands for no listed part');
+      }
+      onStage(drawn);
+      // Scrolled a pixel at a time until its top edge leaves the stage and its title pins, its ends move on.
+      const canvas = $('.pm-stage').querySelector('svg'), homeEnd = a => a.from === 'c0/s0' ? a.start : a.end;
+      assert($('.pm-pin').hidden, 'its title shows in place');
+      let last = new Map(drawn.map(a => [a.key, homeEnd(a)])), worst = 0;
+      for (let step = 0; step < 160; step++) {
+        emit(canvas, 'wheel', {deltaX: 0, deltaY: 1}); await wait(10);
+        const now = new Map(arrows('c0/s0').map(a => [a.key, homeEnd(a)]));
+        for (const [key, point] of now) worst = Math.max(worst, length(point, last.get(key)));
+        last = now;
+      }
+      assert(!$('.pm-pin').hidden, 'its title pins');
+      assert(worst <= 2, 'an end moved ' + worst.toFixed(1) + ' px in a 1 px scroll');
+      assert.deepStrictEqual(keys(arrows('c0/s0')), keys(drawn), 'scrolled, the same arrows');
+      onStage(arrows('c0/s0'));
+      assert(arrows('c0/s0').some(a => Math.abs(homeEnd(a)[1] - 84) <= 0.1), 'an end keeps to the top margin');
+      const zoomOut = $$('button').find(button => button.getAttribute('aria-label') === 'Zoom out');
+      for (let step = 0; step < 3; step++) { emit(zoomOut, 'click'); await wait(10); }
+      assert.strictEqual(arrows('c0/s0').length, 0, 'zoomed out, no arrows');
+      const zoomIn = $$('button').find(button => button.getAttribute('aria-label') === 'Zoom in');
+      for (let step = 0; step < 3; step++) { emit(zoomIn, 'click'); await wait(10); }
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Section 0.0');
+      assert.deepStrictEqual(keys(arrows('c0/s0')), keys(drawn), 'zoomed back in, the same arrows');
+      await goInside();
+      assert.deepStrictEqual(keys(arrows('c0/s0')), keys(drawn), 'opened again, the same arrows');
+      await tap('c0/s0');
+      assert(tile('c0/s0').getAttribute('class').includes('pm-picked'), 'a click inside picks it');
+      assert.deepStrictEqual(keys(arrows('c0/s0')), keys(drawn), 'picked inside, the same arrows');
+      onStage(arrows('c0/s0'));
+      emit(document, 'keydown', {key: 'Escape'}); await wait(40);
+      assert.strictEqual(arrows('c0/s0').length, 0, 'after Escape, no arrows');
+      // Opened again, then a result in it found from the search box: once Escape lets go of the result, no arrows.
+      await goInside();
+      (await open('Result 0.0.1')).blur();
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Result 0.0.1');
+      emit(document, 'keydown', {key: 'Escape'}); await wait(40);
+      assert.strictEqual(arrows('c0/s0').length, 0, 'after a selection, no arrows');
+      // Up in Chapter 0, no arrows; there Section 0.1 opened: Section 0.0 lies off the stage to its right, and that
+      // arrow ends inside the stage on that side too.
+      emit(document, 'keydown', {key: 'Escape'}); await wait(40);
+      assert.strictEqual(arrows('c0/s0').length, 0, 'up a level, no arrows');
+      await tap('c0/s1'); await tap('c0/s1');
+      const right = arrows('c0/s1').find(a => a.key === 'link:used-by:c0/s0');
+      assert(right && right.start[0] > 600, 'Section 0.1 opened has its arrow out to Section 0.0, on the right');
+      onStage(arrows('c0/s1'), 'c0/s1');
+    """, _hidden_sections(tmp_path / "hidden", 28))
+
+
+def _short_and_narrow(path: Path, linked: bool = False) -> Path:
+    """Chapter 0 holds a section of 50 results and one of 1, which its packing draws tall and narrow; Chapter 1 one of 20
+    and one of 2, drawn wide and short; Chapter 2 one of 50 and one of 3. In each chapter the first section uses the
+    second. ``linked``: Section 2.0 also uses Section 0.1, and Section 1.0 uses Section 2.1, which draws Chapter 2 tall."""
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    for chapter, sizes in enumerate(((50, 1), (20, 2), (50, 3))):
+        records.append({"id": f"c{chapter}", "kind": "scope", "title": f"Chapter {chapter}", "parent": "roadmap", "result": False})
+        for section, size in enumerate(sizes):
+            pid = f"c{chapter}/s{section}"
+            records.append({"id": pid, "kind": "scope", "title": f"Section {chapter}.{section}", "parent": f"c{chapter}",
+                            "result": False})
+            records += [{"id": f"{pid}/r{index}", "kind": "node", "title": f"Result {chapter}.{section}.{index}", "parent": pid,
+                         "result": True, "status": "planned"} for index in range(size)]
+    relations = [(f"c{chapter}/s0/r0", f"c{chapter}/s1/r0", 1, 0) for chapter in range(3)]
+    relations += [("c2/s0/r1", "c0/s1/r0", 1, 0), ("c1/s0/r0", "c2/s1/r0", 1, 0)] if linked else []
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    return path
+
+
+@pytest.mark.parametrize(("section", "under"), [("c0/s1", 0.2), ("c1/s1", 0.45)], ids=["tall-and-narrow", "wide-and-short"])
+def test_a_part_opened_over_less_than_half_the_stage_keeps_its_arrows_as_the_reader_moves_inside_it(
+        tmp_path: Path, section: str, under: float) -> None:
+    """Section 0.1 opens tall and narrow, over less than a fifth of the stage, and Section 1.1 wide and short, each under
+    the 45% another part needs to be the one the view is in. Opened by a second click, each keeps its arrow and the pane
+    through a 1 px scroll, a scroll each way, a zoom step in and back out, and a pinch to 0.8 of its size, which leaves
+    more than 45% of what its opening showed of it on the stage. Section 1.1 pinched to 0.6, which leaves less, has no
+    arrow, though it stays open. Scrolled 200 px across its short side, so it lies more than 40 px further from the
+    stage's centre than its opening left it, it hands the view on, and scrolled back it has it again. A step further out
+    hands the view on, with no arrow, and a step back in brings it back. Escape then goes up to its chapter."""
+    _walk(tmp_path, _PICKED_ARROWS + f"const SECTION = {json.dumps(section)}, UNDER = {under};\n" + r"""
+      await wait(30);
+      const keys = list => list.map(a => a.key).sort(), title = () => $('.pm-reader').querySelector('h2').textContent;
+      const name = SECTION.replace(/^c(\d+)\/s(\d+)$/, 'Section $1.$2'), canvas = $('.pm-stage').querySelector('svg');
+      const button = label => $$('button').find(node => node.getAttribute('aria-label') === label);
+      await tap(SECTION); await tap(SECTION);
+      assert.strictEqual(decodeURIComponent(location.hash), '#part=' + SECTION);
+      const b = box(SECTION), share = Math.min(b.w, 1200) * Math.min(b.h, 800) / (1200 * 800), drawn = keys(arrows(SECTION));
+      assert(share < UNDER, name + ' opens over ' + share.toFixed(2) + ' of the stage: ' + JSON.stringify(b));
+      assert(drawn.length > 0, name + ' opened has arrows');
+      const same = label => {
+        assert.deepStrictEqual(keys(arrows(SECTION)), drawn, label + ', the same arrows');
+        assert.strictEqual(title(), name, label + ', the pane shows ' + name);
+      };
+      emit(canvas, 'wheel', {deltaX: 0, deltaY: 1}); await wait(20); same('scrolled 1 px');
+      for (const [dx, dy] of [[0, 20], [0, -40], [0, 20], [20, 0], [-40, 0], [20, 0]]) {
+        emit(canvas, 'wheel', {deltaX: dx, deltaY: dy}); await wait(20); same('scrolled ' + [dx, dy]);
+      }
+      emit(button('Zoom in'), 'click'); await wait(20); same('a step in');
+      emit(button('Zoom out'), 'click'); await wait(20); same('a step back out');
+      // A pinch to 0.8 of the size keeps more than 45% of what showed; one to 0.6 keeps less.
+      const pinch = deltaY => emit(canvas, 'wheel', {deltaX: 0, deltaY, ctrlKey: true, clientX: 600, clientY: 400});
+      pinch(Math.log(1 / 0.8) / 0.008); await wait(20); same('pinched to 0.8');
+      pinch(-Math.log(1 / 0.8) / 0.008); await wait(20); same('pinched back');
+      if (SECTION === 'c1/s1') {
+        pinch(Math.log(1 / 0.6) / 0.008); await wait(20);
+        assert(tile(SECTION).getAttribute('class').includes('pm-open'), name + ' pinched to 0.6 stays open');
+        assert.strictEqual(arrows(SECTION).length, 0, 'pinched to 0.6, no arrows');
+        pinch(-Math.log(1 / 0.6) / 0.008); await wait(20); same('pinched back from 0.6');
+      }
+      const across = SECTION === 'c0/s1' ? [200, 0] : [0, 200];
+      emit(canvas, 'wheel', {deltaX: across[0], deltaY: across[1]}); await wait(20);
+      assert.strictEqual(arrows(SECTION).length, 0, 'scrolled 200 px across, no arrows');
+      assert.notStrictEqual(title(), name, 'scrolled 200 px across, the pane leaves ' + name);
+      emit(canvas, 'wheel', {deltaX: -across[0], deltaY: -across[1]}); await wait(20); same('scrolled back');
+      emit(button('Zoom out'), 'click'); await wait(20);
+      assert.strictEqual(arrows(SECTION).length, 0, 'a step further out, no arrows');
+      assert.notStrictEqual(title(), name, 'a step further out, the pane leaves ' + name);
+      emit(button('Zoom in'), 'click'); await wait(20); same('a step back in');
+      emit(document, 'keydown', {key: 'Escape'}); await wait(40);
+      assert.strictEqual(title(), SECTION.replace(/^c(\d+)\/.*$/, 'Chapter $1'), 'Escape goes up to its chapter');
+      assert.strictEqual(arrows(SECTION).length, 0, 'up a level, no arrows');
+    """, _short_and_narrow(tmp_path / "short"), hash="#part=" + section.split("/")[0])
+
+
+def test_a_part_opened_over_a_child_that_fills_the_view_keeps_it_until_the_camera_comes_closer(tmp_path: Path) -> None:
+    """Chapter 2, opened by a second click, shows Section 2.0 over most of the stage. Scrolled, the chapter keeps the view,
+    its arrows and the reading pane, and so it does when the stage narrows to 860 px with the camera left as it was; a
+    zoom step in, closer than its opening, hands the view to Section 2.0."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const keys = list => list.map(a => a.key).sort(), title = () => $('.pm-reader').querySelector('h2').textContent;
+      const canvas = $('.pm-stage').querySelector('svg');
+      await tap('c2'); await tap('c2');
+      const b = box('c2/s0'), drawn = keys(arrows('c2'));
+      assert(b.x <= 600 && b.x + b.w >= 600 && b.y <= 400 && b.y + b.h >= 400 &&
+        Math.min(b.w, 1200) * Math.min(b.h, 800) >= 0.45 * 1200 * 800, 'Section 2.0 fills the view: ' + JSON.stringify(b));
+      assert(drawn.length > 0 && title() === 'Chapter 2', 'Chapter 2 opened has arrows: ' + drawn + ', ' + title());
+      for (const dy of [1, 20, -21]) {
+        emit(canvas, 'wheel', {deltaX: 0, deltaY: dy}); await wait(20);
+        assert.deepStrictEqual(keys(arrows('c2')), drawn, 'scrolled ' + dy + ', the same arrows');
+        assert.strictEqual(title(), 'Chapter 2', 'scrolled ' + dy + ', the pane');
+      }
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 860, 800);
+      window.resizeNow(); await wait(30);
+      assert.deepStrictEqual(keys(arrows('c2')), drawn, 'the stage narrowed, the same arrows');
+      assert.strictEqual(title(), 'Chapter 2', 'the stage narrowed, the pane');
+      emit($$('button').find(node => node.getAttribute('aria-label') === 'Zoom in'), 'click'); await wait(20);
+      assert.strictEqual(title(), 'Section 2.0', 'a step in, Section 2.0 takes the view');
+      assert.strictEqual(arrows('c2').length, 0, 'a step in, no arrows of Chapter 2');
+    """, _short_and_narrow(tmp_path / "linked", linked=True), hash="#part=c2",
+        before="window.ResizeObserver = class { constructor(run) { window.resizeNow = run; } observe() {} };")
+
+
+def _crowded(path: Path, first: bool = False) -> tuple[Path, str, str]:
+    """Chapter 0: "Crowded", a section of 30 subsections of one result, and "Big", a section of 400, Crowded first or
+    second; Chapter 1: sections of 50 and 3 results. Big and Crowded use each other's results, and both use Section 1.1.
+    Returns the map and the ids of Crowded and Big."""
+    crowd, big = ("c0/s0", "c0/s1") if first else ("c0/s1", "c0/s0")
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    def scope(pid: str, title: str, parent: str, results: int) -> None:
+        records.append({"id": pid, "kind": "scope", "title": title, "parent": parent, "result": False})
+        records.extend({"id": f"{pid}/r{i}", "kind": "node", "title": f"{title}, result {i}", "parent": pid, "result": True,
+                        "status": "planned"} for i in range(results))
+    scope("c0", "Chapter 0", "roadmap", 0)
+    for pid in sorted([crowd, big]):
+        scope(pid, "Crowded" if pid == crowd else "Big", "c0", 0 if pid == crowd else 400)
+    for pid, title, parent, results in [("c1", "Chapter 1", "roadmap", 0), ("c1/s0", "Section 1.0", "c1", 50),
+                                        ("c1/s1", "Section 1.1", "c1", 3)]:
+        scope(pid, title, parent, results)
+    for k in range(30):
+        scope(f"{crowd}/t{k}", f"Subsection {k}", crowd, 1)
+    relations = [(f"{big}/r0", f"{crowd}/t0/r0", 1, 0), (f"{crowd}/t1/r0", "c1/s1/r0", 1, 0),
+                 ("c1/s0/r1", f"{big}/r1", 1, 0), (f"{big}/r2", "c1/s1/r1", 1, 0)]
+    project_map.write_project_map(path, project_map.build_project_map(records, relations))
+    return path, crowd, big
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["after-the-big-section", "before-it"])
+def test_a_part_opened_to_the_stages_top_left_keeps_its_arrows_as_the_reader_moves_inside_it(tmp_path: Path, first: bool) -> None:
+    """Crowded's subsections, too small to name at the fit, make its opening come closer, with the section at the stage's
+    top left, clear of the stage's centre, where Big lies. Scrolled, it keeps its arrows and the reading pane, whichever
+    section comes first, and so it does when the stage shrinks to 700 x 600 with the camera left as it was."""
+    path, crowd, big = _crowded(tmp_path / "crowded", first)
+    _walk(tmp_path, _PICKED_ARROWS + f"const CROWD = {json.dumps(crowd)}, BIG = {json.dumps(big)};\n" + r"""
+      await wait(30);
+      const keys = list => list.map(a => a.key).sort(), title = () => $('.pm-reader').querySelector('h2').textContent;
+      await tap(CROWD); await tap(CROWD);
+      const b = box(CROWD), drawn = keys(arrows(CROWD)), c = box(BIG);
+      assert(b.x + b.w < 600 && b.x < 0, 'the crowded section opens at the top left, clear of the centre: ' + JSON.stringify(b));
+      assert(c.x <= 600 && c.x + c.w >= 600 && c.y <= 400 && c.y + c.h >= 400, 'the big section lies under the centre');
+      assert.deepStrictEqual(drawn, ['link:used-by:' + BIG, 'link:uses:c1/s1']);
+      for (const [dx, dy] of [[0, 1], [0, 20], [20, 0], [-20, -21]]) {
+        emit($('.pm-stage').querySelector('svg'), 'wheel', {deltaX: dx, deltaY: dy}); await wait(20);
+        assert.deepStrictEqual(keys(arrows(CROWD)), drawn, 'scrolled ' + [dx, dy] + ', the same arrows');
+        assert.strictEqual(title(), 'Crowded', 'scrolled ' + [dx, dy] + ', the pane');
+      }
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 700, 600);
+      window.resizeNow(); await wait(30);
+      emit($('.pm-stage').querySelector('svg'), 'wheel', {deltaX: 0, deltaY: 1}); await wait(20);
+      assert.deepStrictEqual(keys(arrows(CROWD)), drawn, 'the stage shrank, the same arrows');
+      assert.strictEqual(title(), 'Crowded', 'the stage shrank, the pane');
+    """, path, hash="#part=c0", before="window.ResizeObserver = class { constructor(run) { window.resizeNow = run; } observe() {} };")
+
+
+def test_a_part_whose_opening_leaves_it_closed_keeps_its_arrows_as_the_reader_moves_inside_it(tmp_path: Path) -> None:
+    """On a 600 x 900 stage, Crowded's opening comes as close as it may, twice the fit, and still leaves its subsections
+    too small to name, so it is drawn closed. Scrolled, it keeps its arrows and the reading pane."""
+    path, crowd, big = _crowded(tmp_path / "crowded")
+    _walk(tmp_path, _PICKED_ARROWS + f"const CROWD = {json.dumps(crowd)};\n" + r"""
+      await wait(30);
+      const keys = list => list.map(a => a.key).sort(), title = () => $('.pm-reader').querySelector('h2').textContent;
+      await tap(CROWD); await tap(CROWD);
+      const drawn = keys(arrows(CROWD));
+      assert.strictEqual(decodeURIComponent(location.hash), '#part=' + CROWD);
+      assert(!tile(CROWD).getAttribute('class').includes('pm-open'), 'Crowded opened is drawn closed');
+      assert(drawn.length > 0, 'Crowded opened has arrows');
+      for (const [dx, dy] of [[0, 1], [0, 20], [0, -21]]) {
+        emit($('.pm-stage').querySelector('svg'), 'wheel', {deltaX: dx, deltaY: dy}); await wait(20);
+        assert.deepStrictEqual(keys(arrows(CROWD)), drawn, 'scrolled ' + [dx, dy] + ', the same arrows');
+        assert.strictEqual(title(), 'Crowded', 'scrolled ' + [dx, dy] + ', the pane');
+      }
+    """, path, hash="#part=c0", before="window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 900);")
+
+
+@pytest.mark.parametrize("way", ["turned", "moved", "back"], ids=["on-a-turned-stage", "moved-then-turned", "reached-by-back"])
+def test_a_short_part_keeps_its_arrows_after_its_cards_local_graph_closes(tmp_path: Path, way: str) -> None:
+    """Section 1.1, wide and short, opened by a second click, then one of its cards' local graph: either the stage turns
+    to 400 x 700 while the graph is open, so Escape frames the section again for it, the reader having scrolled it or
+    not, or the reader opens Section 1.0 instead and comes back to the graph with Back twice. Escape brings the section
+    back with its arrow, which a 1 px scroll keeps, with the reading pane."""
+    _walk(tmp_path, _PICKED_ARROWS + f"const WAY = {json.dumps(way)};\n" + r"""
+      await wait(30);
+      const keys = list => list.map(a => a.key).sort(), title = () => $('.pm-reader').querySelector('h2').textContent;
+      const canvas = $('.pm-stage').querySelector('svg');
+      await tap('c1/s1'); await tap('c1/s1');
+      const drawn = keys(arrows('c1/s1'));
+      assert(drawn.length > 0, 'Section 1.1 opened has its arrow');
+      if (WAY === 'moved') { emit(canvas, 'wheel', {deltaX: 0, deltaY: 1}); await wait(20); }
+      await press($('.pm-result[data-result="c1/s1/r0"]').querySelector('rect')); await wait(60);
+      assert(!$('.pm-local').hidden, 'the card opens its local graph');
+      if (WAY !== 'back') {
+        window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 400, 700);
+        window.resizeNow(); await wait(30);
+      } else {
+        emit(document, 'keydown', {key: 'Escape'}); await wait(60);
+        await tap('c1/s0'); await tap('c1/s0');
+        assert.strictEqual(title(), 'Section 1.0', 'Section 1.0 opened');
+        history.back(); await wait(60); history.back(); await wait(60);
+        assert(!$('.pm-local').hidden, 'Back twice reaches the local graph');
+      }
+      emit(document, 'keydown', {key: 'Escape'}); await wait(60);
+      assert.deepStrictEqual(keys(arrows('c1/s1')), drawn, 'back from the local graph, the same arrow');
+      emit(canvas, 'wheel', {deltaX: 0, deltaY: 1}); await wait(20);
+      assert.deepStrictEqual(keys(arrows('c1/s1')), drawn, 'scrolled 1 px, the same arrow');
+      assert.strictEqual(title(), 'Section 1.1', 'scrolled 1 px, the pane');
+    """, _short_and_narrow(tmp_path / "short"), hash="#part=c1", before="window.ResizeObserver = class { constructor(run) { window.resizeNow = run; } observe() {} };")
+
+
+def test_escape_from_a_local_graph_on_a_turned_stage_goes_back_to_the_part_the_view_was_in(tmp_path: Path) -> None:
+    """Section 1.1 opened by a second click, then scrolled away until Section 1.0 is the part the view is in; one of
+    Section 1.0's cards opens its local graph, and the stage turns to 400 x 700. Escape frames Section 1.0, not the
+    opened section the reader had left."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const title = () => $('.pm-reader').querySelector('h2').textContent, canvas = $('.pm-stage').querySelector('svg');
+      await tap('c1/s1'); await tap('c1/s1');
+      for (let step = 0; step < 8; step++) { emit(canvas, 'wheel', {deltaX: 0, deltaY: 50}); await wait(20); }
+      assert.strictEqual(title(), 'Section 1.0', 'scrolled away, the view is in Section 1.0');
+      await press($('.pm-result[data-result="c1/s0/r0"]').querySelector('rect')); await wait(60);
+      assert(!$('.pm-local').hidden, 'the card opens its local graph');
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 400, 700);
+      window.resizeNow(); await wait(30);
+      emit(document, 'keydown', {key: 'Escape'}); await wait(60);
+      const b = box('c1/s0');
+      assert(b.x <= 200 && b.x + b.w >= 200 && b.y <= 350 && b.y + b.h >= 350, 'back from the local graph, Section 1.0 is framed: ' + JSON.stringify(b));
+      assert.notStrictEqual(title(), 'Section 1.1', 'the section left behind is not the pane');
+      assert.strictEqual(arrows('c1/s1').length, 0, 'no arrows of the section left behind');
+    """, _short_and_narrow(tmp_path / "short"), hash="#part=c1",
+        before="window.ResizeObserver = class { constructor(run) { window.resizeNow = run; } observe() {} };")
+
+
+def test_a_part_opened_by_a_second_click_has_its_arrows_back_when_a_cards_local_graph_closes(tmp_path: Path) -> None:
+    """Opened by a second click, Section 0.0 has its arrows. A click on one of its cards opens that result's local graph
+    in place of the map, and Escape brings the map back as it was, the arrows too, also when a second card was pressed
+    while the first one's graph loaded."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const keys = list => list.map(a => a.key).sort();
+      await tap('c0/s0'); await tap('c0/s0');
+      const opened = keys(arrows('c0/s0'));
+      assert(opened.length > 0, 'opened, Section 0.0 has arrows');
+      await press($('.pm-result[data-result="c0/s0/r0"]').querySelector('rect')); await wait(60);
+      assert(!$('.pm-local').hidden, 'the card opens its local graph');
+      emit(document, 'keydown', {key: 'Escape'}); await wait(60);
+      assert($('.pm-local').hidden, 'Escape closes it');
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Section 0.0');
+      assert.deepStrictEqual(keys(arrows('c0/s0')), opened, 'back from the local graph, the same arrows');
+      // Two cards pressed at once: the second opens its graph while the first one's still loads.
+      for (const id of ['c0/s0/r1', 'c0/s0/r2']) {
+        const rect = $('.pm-result[data-result="' + id + '"]').querySelector('rect');
+        emit(rect, 'pointerdown', {button: 0, pointerId: 1}); emit(rect, 'pointerup', {button: 0, pointerId: 1});
+      }
+      await wait(60);
+      assert(!$('.pm-local').hidden, 'the second card opens its local graph');
+      emit(document, 'keydown', {key: 'Escape'}); await wait(60);
+      assert.deepStrictEqual(keys(arrows('c0/s0')), opened, 'back from the second graph, the same arrows');
+    """, _hidden_sections(tmp_path / "hidden", 28))
+
+
+@pytest.mark.parametrize("height", [800, 300])
+def test_an_opened_parts_arrows_to_parts_beyond_the_room_run_straight_to_its_edge(tmp_path: Path, height: int) -> None:
+    """Chapter 1's last section holds two sections; the first uses Section 0.0, which uses it back, and Section 2.1
+    uses it. Opened by a second click, it fills the stage, and Section 0.0 lies beyond the room the map draws in, 2000 px
+    around the stage: its two arrows run straight along one bearing, cut at that room's edge, as two lines 6 px apart.
+    That holds on a short stage too, where they leave the opened part's top at a slant. The arrow to Section 2.1 leaves
+    84 px above the stage's foot, clear of the hint and the zoom tools, or on the short stage, where Section 2.1 lies
+    above, 84 px below the top, clear of the title pinned there."""
+    path, sub = tmp_path / "far", "c1/s18/s0"
+    relations = [(f"{sub}/r0", "c0/s0/r0", 1, 0), ("c0/s0/r1", f"{sub}/r1", 1, 0), ("c2/s1/r0", f"{sub}/r2", 1, 0)]
+    project_map.write_project_map(path, project_map.build_project_map(_sectioned(((80, 80), (1,) * 18 + ((20, 5),), (80, 80))), relations))
+    _walk(tmp_path, _PICKED_ARROWS + f"const SUB = {json.dumps(sub)}, H = {height};\n" + r"""
+      await wait(40);
+      await tap(SUB); await tap(SUB); await wait(40);
+      assert.strictEqual(decodeURIComponent(location.hash), '#part=' + SUB);
+      const drawn = arrows(SUB), arrow = key => drawn.find(a => a.key === key), homeEnd = a => a.from === SUB ? a.start : a.end;
+      assert.deepStrictEqual(drawn.map(a => a.key).sort(), ['link:used-by:c0/s0', 'link:used-by:c2/s1', 'link:uses:c0/s0']);
+      const there = arrow('link:uses:c0/s0'), back = arrow('link:used-by:c0/s0');
+      for (const a of [there, back]) {
+        assert([0, 1].every(k => Math.abs(2 * a.control[k] - a.start[k] - a.end[k]) <= 0.2), a.key + ' runs straight: ' + a.d);
+        const far = a.from === SUB ? a.end : a.start;
+        assert([far[0] + 2000, far[1] + 2000, far[0] - 3200, far[1] - H - 2000].some(d => Math.abs(d) <= 0.1),
+          a.key + ' is cut at the edge of the room: ' + a.d);
+      }
+      const bearing = a => Math.atan2(a.end[1] - a.start[1], a.end[0] - a.start[0]);
+      assert(Math.abs(Math.abs(bearing(there) - bearing(back)) - Math.PI) <= 0.01, there.d + ' and ' + back.d + ' keep one bearing');
+      // How far the second line lies from the first, square to them.
+      const run = [0, 1].map(k => (there.end[k] - there.start[k]) / length(there.start, there.end));
+      const spacing = Math.abs(turn([0, 0], run, [0, 1].map(k => back.start[k] - there.start[k])));
+      assert(Math.abs(spacing - 6) <= 0.3, there.d + ' and ' + back.d + ' lie ' + spacing.toFixed(2) + ' px apart');
+      // Section 2.1 lies below on the tall stage, and its arrow leaves 84 px above the foot; on the short stage it lies
+      // above, and its arrow leaves 84 px below the top, clear of the title pinned there.
+      const down = arrow('link:used-by:c2/s1');
+      assert(Math.abs(homeEnd(down)[1] - {800: 716, 300: 84}[H]) <= 0.1, down.key + ' leaves inside the margins: ' + down.d);
+    """, path, hash="#part=c1%2Fs18",
+          before=f"window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 1200, {height});")
+
+
+def test_a_picked_part_partly_off_the_stage_keeps_its_arrows_ends_on_the_stage(tmp_path: Path) -> None:
+    """In the overview Section 0.0 lies right of Section 0.1, which it uses, and below Section 2.1, which it uses too.
+    Picked and swiped a pixel at a time until its left side leaves the stage, Section 0.0 has its arrows' ends move on
+    with that side and then stay on the stage, none more than 2 px a step. With a side 40 px or more off the stage, the
+    end there keeps 40 px inside: the arrow from Section 0.1 ends 40 px inside the stage's left edge. Swiped on until a
+    sliver of it shows, its ends still move no more than twice the step. Section 0.1, picked and swiped the other way
+    across the right edge, the same: its arrow to Section 0.0 starts 40 px inside that edge. Section 2.1, picked and
+    swiped a pixel at a time across the foot, the same, and with its foot 84 px or more off the stage its arrow to
+    Section 0.0 starts 84 px above the stage's foot, clear of the hint and the zoom tools. Section 0.0, picked again,
+    zoomed in and panned until its top lies 100 px off the stage, has its arrow from Section 2.1 end 84 px below the
+    top, clear of where a title pins."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const canvas = $('.pm-stage').querySelector('svg');
+      // A swipe moves the map dx px left and dy px up.
+      const swipe = async (dx, dy = 0) => { emit(canvas, 'wheel', {deltaX: dx, deltaY: dy}); await wait(20); };
+      const arrow = (home, key) => arrows(home).find(a => a.key === key);
+      const ends = home => new Map(arrows(home).map(a => [a.key, a.from === home ? a.start : a.end]));
+      // The most any end of a part's arrows moves in one step of a swipe.
+      const steady = async (home, steps, dx, dy = 0) => {
+        let last = ends(home), worst = 0;
+        for (let step = 0; step < steps; step++) {
+          await swipe(dx, dy);
+          const now = ends(home);
+          assert.deepStrictEqual([...now.keys()], [...last.keys()], 'the same arrows as the step before');
+          for (const [key, point] of now) worst = Math.max(worst, length(point, last.get(key)));
+          last = now;
+        }
+        return worst;
+      };
+      const rest = box('c0/s0'), restLeft = box('c0/s1'), restUp = box('c2/s1');
+      await tap('c0/s0');
+      await swipe(box('c0/s0').x - 4);
+      const crossing = await steady('c0/s0', 10, 1);
+      assert(Math.abs(box('c0/s0').x + 6) <= 0.5, 'its left side lies 6 px off the stage: ' + JSON.stringify(box('c0/s0')));
+      assert(crossing <= 2, 'an end moved ' + crossing.toFixed(1) + ' px in a 1 px step');
+      assert([...ends('c0/s0').values()].every(([x, y]) => x >= 0 && x <= 1200 && y >= 0 && y <= 800), 'its ends lie on the stage');
+      await swipe(60);
+      const into = arrow('c0/s0', 'link:uses:c0/s1');
+      assert(into && Math.abs(into.end[0] - 40) <= 0.1, 'the arrow from Section 0.1 ends 40 px inside the left edge: ' + (into && into.d));
+      await swipe(box('c0/s0').x + box('c0/s0').w - 60);
+      const leaving = await steady('c0/s0', 13, 4);
+      assert(Math.abs(box('c0/s0').x + box('c0/s0').w - 8) <= 0.5, 'a sliver of it shows: ' + JSON.stringify(box('c0/s0')));
+      assert(leaving <= 8, 'an end moved ' + leaving.toFixed(1) + ' px in a 4 px step');
+      await swipe(box('c0/s0').x - rest.x);
+      await tap('c0/s1');
+      await swipe(box('c0/s1').x + box('c0/s1').w - 1196);
+      const crossingRight = await steady('c0/s1', 10, -1);
+      assert(Math.abs(box('c0/s1').x + box('c0/s1').w - 1206) <= 0.5, 'its right side lies 6 px off the stage: ' + JSON.stringify(box('c0/s1')));
+      assert(crossingRight <= 2, 'an end moved ' + crossingRight.toFixed(1) + ' px in a 1 px step');
+      await swipe(-60);
+      const out = arrow('c0/s1', 'link:used-by:c0/s0');
+      assert(out && Math.abs(out.start[0] - 1160) <= 0.1, 'the arrow to Section 0.0 starts 40 px inside the right edge: ' + (out && out.d));
+      await swipe(box('c0/s1').x - 1140);
+      const leavingRight = await steady('c0/s1', 13, -4);
+      assert(Math.abs(box('c0/s1').x - 1192) <= 0.5, 'a sliver of it shows: ' + JSON.stringify(box('c0/s1')));
+      assert(leavingRight <= 8, 'an end moved ' + leavingRight.toFixed(1) + ' px in a 4 px step');
+      await swipe(box('c0/s1').x - restLeft.x);
+      await tap('c2/s1');
+      await swipe(0, box('c2/s1').y + box('c2/s1').h - 796);
+      const crossingFoot = await steady('c2/s1', 10, 0, -1);
+      assert(Math.abs(box('c2/s1').y + box('c2/s1').h - 806) <= 0.5, 'its foot lies 6 px off the stage: ' + JSON.stringify(box('c2/s1')));
+      assert(crossingFoot <= 2, 'an end moved ' + crossingFoot.toFixed(1) + ' px in a 1 px step');
+      await swipe(0, box('c2/s1').y + box('c2/s1').h - 900);
+      const foot = arrow('c2/s1', 'link:used-by:c0/s0');
+      assert(foot && Math.abs(foot.start[1] - 716) <= 0.1, 'the arrow to Section 0.0 starts 84 px above the foot: ' + (foot && foot.d));
+      // Zoomed in, so that more than twice the top margin of Section 0.0 shows, and panned until its top lies 100 px off.
+      await swipe(0, box('c2/s1').y - restUp.y);
+      await tap('c0/s0');
+      emit($$('button').find(button => button.getAttribute('aria-label') === 'Zoom in'), 'click'); await wait(20);
+      await swipe(0, box('c0/s0').y + 100);
+      assert(box('c0/s0').y + box('c0/s0').h > 168, 'more than twice the margin of it shows: ' + JSON.stringify(box('c0/s0')));
+      const down = arrow('c0/s0', 'link:uses:c2/s1');
+      assert(down && Math.abs(down.end[1] - 84) <= 0.1, 'the arrow from Section 2.1 ends 84 px below the top: ' + (down && down.d));
+    """, _hidden_sections(tmp_path / "hidden", 28))
+
+
+def test_a_picked_parts_arrow_to_a_part_crossing_the_rooms_edge_moves_with_the_camera(tmp_path: Path) -> None:
+    """Chapter 1's last section holds two sections; the first uses Section 0.0, which lies beyond the room the map
+    draws in, 2000 px around the stage. Picked, the first has a straight arrow from Section 0.0, cut at the room's edge.
+    Swiped 4 px at a time until Section 0.0 comes into the room, the arrow only bows in gradually: in no step does it
+    move on the stage more than 2 px beyond the swipe."""
+    path, sub = tmp_path / "far", "c1/s18/s0"
+    relations = [(f"{sub}/r0", "c0/s0/r0", 1, 0), ("c0/s0/r1", f"{sub}/r1", 1, 0), ("c2/s1/r0", f"{sub}/r2", 1, 0)]
+    project_map.write_project_map(path, project_map.build_project_map(_sectioned(((80, 80), (1,) * 18 + ((20, 5),), (80, 80))), relations))
+    _walk(tmp_path, _PICKED_ARROWS + f"const SUB = {json.dumps(sub)};\n" + r"""
+      await wait(40);
+      await tap(SUB); await wait(40);
+      const canvas = $('.pm-stage').querySelector('svg');
+      const swipe = async dx => { emit(canvas, 'wheel', {deltaX: dx, deltaY: 0}); await wait(20); };
+      const arrow = () => arrows(SUB).find(a => a.key === 'link:uses:c0/s0');
+      const at = (a, t) => [0, 1].map(k => (1 - t) * (1 - t) * a.start[k] + 2 * (1 - t) * t * a.control[k] + t * t * a.end[k]);
+      const points = a => Array.from({length: 1001}, (_, i) => at(a, i / 1000));
+      const onStage = ([x, y]) => x >= 0 && x <= 1200 && y >= 0 && y <= 800;
+      const toSegment = (p, a, b) => {
+        const d = [b[0] - a[0], b[1] - a[1]], t = Math.max(0, Math.min(1, ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1] || 1)));
+        return Math.hypot(p[0] - a[0] - t * d[0], p[1] - a[1] - t * d[1]);
+      };
+      // How far this frame's points on the stage lie from the last frame's line, moved 4 px right with the map.
+      const moved = (now, then) => Math.max(0, ...now.filter(onStage).map(p => {
+        let best = Infinity;
+        for (let i = 1; i < then.length; i++) best = Math.min(best, toSegment(p, [then[i - 1][0] + 4, then[i - 1][1]], [then[i][0] + 4, then[i][1]]));
+        return best;
+      }));
+      const cut = a => Math.abs(a.start[0] + 2000) <= 0.1;
+      await swipe(-1800);
+      assert(cut(arrow()), 'Section 0.0 lies beyond the room: ' + arrow().d);
+      let then = points(arrow()), worst = 0;
+      for (let step = 0; step < 40; step++) {
+        await swipe(-4);
+        const now = points(arrow());
+        worst = Math.max(worst, moved(now, then));
+        then = now;
+      }
+      assert(!cut(arrow()), 'Section 0.0 came into the room: ' + arrow().d);
+      assert(worst <= 2, 'the arrow moved ' + worst.toFixed(1) + ' px beyond the swipe in one step');
+    """, path, hash="#part=c1%2Fs18")
+
+
+def test_with_motion_a_part_opened_keeps_its_arrows_though_the_reader_nudges_the_map_in_flight(tmp_path: Path) -> None:
+    """With motion, a second click flies inside Section 0.0. An arrow key pressed early in the flight lets go of the
+    reading pane's pin while the whole project is still the view, and the arrows hide; the flight goes on, and once it
+    lands inside Section 0.0, with the reading pane on it, its arrows show."""
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      const land = async () => { window.clock += 1000; await wait(); };
+      await wait(30); await land();
+      await tap('c0/s0'); await land();
+      await tap('c0/s0');
+      window.clock += 60; await wait(1);
+      emit($('.pm-stage').querySelector('svg'), 'keydown', {key: 'ArrowLeft'}); await wait(1);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Library', 'in flight, the reading pane is on the whole project');
+      assert.strictEqual(arrows('c0/s0').length, 0, 'in flight, no arrows');
+      window.clock += 60; await wait(1);
+      await land();
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Section 0.0');
+      assert(arrows('c0/s0').length > 0, 'landed inside Section 0.0, its arrows show');
+    """, _hidden_sections(tmp_path / "hidden", 28), before=_MOTION)
 
 
 def _groups(tmp_path: Path, *, exercises: int = 10, prefix: str = "e") -> Path:
@@ -2372,6 +2910,102 @@ def test_in_the_book_the_map_reads_through_the_router_and_a_pick_moves_the_books
       await back();
       assert.equal(location.hash, ''); assert.equal(host().dataset.mapStart, 'infimum-loss');
     """, map="load", before=_IN_BOOK)
+
+
+def test_in_the_book_a_part_opened_on_the_map_keeps_its_arrows_once_the_stage_turns(example_site: Path) -> None:
+    """In the book, two clicks on Full Supervision open it on the map, and the book follows to its page: its arrows to
+    Infimum Loss show. The stage then turns portrait, the map packs the world again and the book shows the part again,
+    which stays opened, with its arrows, framed again for the turned stage. Scrolled a pixel, it keeps them."""
+    run_book(example_site, "roadmap/", r"""
+      await styleMap();
+      const map = host().querySelector('.bp-dag-stage > .bp-whole-map');
+      const tap = async id => {
+        const rect = map.querySelector(`.pm-part[data-part="${id}"] rect`);
+        emit(rect, 'pointerdown', {button: 0, pointerId: 1}); emit(rect, 'pointerup', {button: 0, pointerId: 1}); await tick(500);
+      };
+      const links = () => $$('.pm-link', map).filter(path => !path.getAttribute('class').includes('pm-flowing')).map(path => path.dataset.key);
+      const toInfimumLoss = () => links().length > 0 && links().every(key => key.startsWith('link:used-by:infimum-loss'));
+      await tap('full-supervision'); await tap('full-supervision');
+      assert.equal(host().dataset.mapStart, 'full-supervision');
+      assert(toInfimumLoss(), 'opened, its arrows show: ' + links());
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 900);
+      observers.filter(observer => observer.targets.some(target => target.matches('.pm-stage'))).forEach(observer => observer.run([]));
+      await tick(500);
+      assert(toInfimumLoss(), 'the stage turned, its arrows show: ' + links());
+      emit(map.querySelector('.pm-stage svg'), 'wheel', {deltaX: 0, deltaY: 1}); await tick(100);
+      assert(toInfimumLoss(), 'turned and scrolled 1 px, its arrows show: ' + links());
+    """, map="load", before=_IN_BOOK + " var observers = []; window.ResizeObserver = class { constructor(run) { this.run = run;"
+         " this.targets = []; observers.push(this); } observe(target) { this.targets.push(target); } unobserve() {} disconnect() {} };")
+
+
+def test_in_the_book_a_part_opened_on_the_map_keeps_its_arrows_once_a_pane_drag_turns_the_stage(example_site: Path) -> None:
+    """In the book, two clicks on Full Supervision open it on the map. A drag of the book's panes then turns the stage
+    portrait: as the drag settles, the map packs the world again and frames the part again for the turned stage, with
+    the book's page left as it was. Scrolled a pixel, and pinched to 0.8 of its size, it keeps its arrows. Scrolled back
+    and dragged to landscape again, after the scroll, it keeps them too."""
+    run_book(example_site, "roadmap/", r"""
+      await styleMap();
+      const map = host().querySelector('.bp-dag-stage > .bp-whole-map');
+      const tap = async id => {
+        const rect = map.querySelector(`.pm-part[data-part="${id}"] rect`);
+        emit(rect, 'pointerdown', {button: 0, pointerId: 1}); emit(rect, 'pointerup', {button: 0, pointerId: 1}); await tick(500);
+      };
+      const links = () => $$('.pm-link', map).filter(path => !path.getAttribute('class').includes('pm-flowing')).map(path => path.dataset.key);
+      const toInfimumLoss = () => links().length > 0 && links().every(key => key.startsWith('link:used-by:infimum-loss'));
+      const stage = () => observers.filter(observer => observer.targets.some(target => target.matches('.pm-stage'))).forEach(observer => observer.run([]));
+      await tap('full-supervision'); await tap('full-supervision');
+      assert(toInfimumLoss(), 'opened, its arrows show: ' + links());
+      host().classList.add('bp-dag-resizing'); await tick(50);
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 900);
+      stage(); await tick(50);
+      host().classList.remove('bp-dag-resizing'); await tick(500);
+      assert.equal(host().dataset.mapStart, 'full-supervision');
+      assert(toInfimumLoss(), 'the drag turned the stage, its arrows show: ' + links());
+      emit(map.querySelector('.pm-stage svg'), 'wheel', {deltaX: 0, deltaY: 1}); await tick(100);
+      assert(toInfimumLoss(), 'turned and scrolled 1 px, its arrows show: ' + links());
+      // A pinch to 0.8 of its size, which leaves more than 45% of what the turned stage's framing showed.
+      emit(map.querySelector('.pm-stage svg'), 'wheel', {deltaX: 0, deltaY: Math.log(1 / 0.8) / 0.008, ctrlKey: true, clientX: 300,
+        clientY: 450}); await tick(100);
+      assert(toInfimumLoss(), 'turned and pinched to 0.8, its arrows show: ' + links());
+      emit(map.querySelector('.pm-stage svg'), 'wheel', {deltaX: 0, deltaY: -Math.log(1 / 0.8) / 0.008, ctrlKey: true, clientX: 300,
+        clientY: 450}); await tick(100);
+      host().classList.add('bp-dag-resizing'); await tick(50);
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 1200, 800);
+      stage(); await tick(50);
+      host().classList.remove('bp-dag-resizing'); await tick(500);
+      emit(map.querySelector('.pm-stage svg'), 'wheel', {deltaX: 0, deltaY: 1}); await tick(100);
+      assert(toInfimumLoss(), 'dragged back to landscape after a move and scrolled, its arrows show: ' + links());
+    """, map="load", before=_IN_BOOK + " var observers = []; window.ResizeObserver = class { constructor(run) { this.run = run;"
+         " this.targets = []; observers.push(this); } observe(target) { this.targets.push(target); } unobserve() {} disconnect() {} };")
+
+
+def test_in_the_book_a_part_opened_before_its_file_arrives_keeps_its_arrows(example_site: Path) -> None:
+    """In the book, two quick clicks on Full Supervision open it before its file arrives, and the book's page for the
+    first click lands first, so the book shows the part on the map while it loads; then the stage turns portrait and
+    the book shows it again. Once the file arrives, the map is inside the part, still opened, with its arrows to
+    Infimum Loss."""
+    shard = "dependencies/map/data/parts/" + project_map.part_file("full-supervision")
+    run_book(example_site, "roadmap/", f"const SHARD = {json.dumps(shard)}, PAGE = 'roadmap/full-supervision/index.html';\n" + r"""
+      await styleMap();
+      const map = host().querySelector('.bp-dag-stage > .bp-whole-map');
+      const tap = id => {
+        const rect = map.querySelector(`.pm-part[data-part="${id}"] rect`);
+        emit(rect, 'pointerdown', {button: 0, pointerId: 1}); emit(rect, 'pointerup', {button: 0, pointerId: 1});
+      };
+      const links = () => $$('.pm-link', map).filter(path => !path.getAttribute('class').includes('pm-flowing')).map(path => path.dataset.key);
+      net.hold(PAGE);
+      tap('full-supervision'); await tick(50); tap('full-supervision'); await tick(50);
+      net.release(PAGE); await tick(500);
+      assert.equal(host().dataset.mapStart, 'full-supervision');
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 900);
+      observers.filter(observer => observer.targets.some(target => target.matches('.pm-stage'))).forEach(observer => observer.run([]));
+      await tick(500);
+      net.release(SHARD); await tick(500);
+      assert(map.querySelector('.pm-part[data-part="full-supervision"]').getAttribute('class').includes('pm-focus'), 'the map is inside it');
+      assert(links().length > 0 && links().every(key => key.startsWith('link:used-by:infimum-loss')), 'opened, its arrows show: ' + links());
+    """, map="load", before=_IN_BOOK + " var observers = []; window.ResizeObserver = class { constructor(run) { this.run = run;"
+         " this.targets = []; observers.push(this); } observe(target) { this.targets.push(target); } unobserve() {} disconnect() {} };"
+         f" net.hold({json.dumps(shard)});")
 
 
 def test_the_page_names_the_maps_parts_down_to_it_so_a_statement_shows_without_the_search_file(example_site: Path) -> None:

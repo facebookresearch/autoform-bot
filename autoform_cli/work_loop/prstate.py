@@ -6,6 +6,8 @@ decide nothing by themselves about GitHub: the worker acts on their answer.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -13,6 +15,7 @@ from .state import parse_time
 
 # The hidden mark the loop puts in every comment and pull-request body it writes.
 LOOP_MARK = "<!-- autoform-work"
+_MARKER = re.compile(r"<!-- autoform-work (\{.*?\}) -->")
 OK = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
 CANCELLED = frozenset({"CANCELLED", "STALE"})
 # A check waiting for a maintainer, such as a first-time contributor's workflow run that needs approval.
@@ -21,8 +24,8 @@ WAITING = frozenset({"ACTION_REQUIRED"})
 
 @dataclass(frozen=True, slots=True)
 class CheckSummary:
-    """The latest checks of a head by outcome, as labels (``workflow / name``); ``failed_names`` holds the
-    failed checks' own names, which is what the base branch's failures are compared on."""
+    """The latest checks of a head by outcome, as labels (``workflow / name``); ``failed_keys`` holds the failed
+    checks' keys (workflow, name, app), which the base branch's failures are compared on."""
 
     pending: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
@@ -30,7 +33,7 @@ class CheckSummary:
     waiting: tuple[str, ...] = ()
     passed: tuple[str, ...] = ()
     missing_required: tuple[str, ...] = ()
-    failed_names: tuple[str, ...] = ()
+    failed_keys: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +44,20 @@ class Action:
     kind: str
     reason: str
     data: object = field(default=None, compare=False)
+
+
+def parse_marker(body: object) -> dict[str, object]:
+    """The fields of the loop's hidden marker in ``body``, or ``{}``: the last one, which the loop writes at the
+    end of what it posts, after any text an agent wrote."""
+
+    matches = _MARKER.findall(str(body or ""))
+    if not matches:
+        return {}
+    try:
+        data = json.loads(matches[-1])
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def latest_checks(pr: Mapping[str, object]) -> dict[tuple[str, str, str], dict[str, object]]:
@@ -68,17 +85,17 @@ def check_label(key: tuple[str, ...]) -> str:
 
 def summarize_checks(
     pr: Mapping[str, object], *, required: Iterable[str | tuple[str, int | None]] | None = None,
-    ignore: Iterable[str] = (),
+    ignore: Iterable[object] = (),
 ) -> CheckSummary:
-    """Sort the latest checks into pending, failed, cancelled, waiting and passed, leaving out those named in
-    ``ignore``. A required check with no run yet counts as missing."""
+    """Sort the latest checks into pending, failed, cancelled, waiting and passed, leaving out those ``ignore``
+    names or keys. A required check with no run yet counts as missing."""
 
     ignored = set(ignore)
     buckets: dict[str, list[str]] = {"pending": [], "failed": [], "cancelled": [], "waiting": [], "passed": []}
-    failed_names: list[str] = []
+    failed_keys: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     for key, check in sorted(latest_checks(pr).items()):
-        if key[1] in ignored:
+        if key[1] in ignored or key in ignored:
             continue
         seen.add(key[1])
         status, conclusion = str(check.get("status") or ""), str(check.get("conclusion") or "")
@@ -92,7 +109,7 @@ def summarize_checks(
             bucket = "waiting"
         else:
             bucket = "failed"
-            failed_names.append(key[1])
+            failed_keys.append(key)
         buckets[bucket].append(check_label(key))
     # A required check is ``name`` or ``(name, app id)``: then only a run by that GitHub App counts.
     producers: dict[str, set[object]] = {}
@@ -103,7 +120,7 @@ def summarize_checks(
         if name not in ignored and (name not in seen or (app is not None and app not in producers.get(name, set())))
     }))
     return CheckSummary(**{name: tuple(values) for name, values in buckets.items()}, missing_required=missing,
-                        failed_names=tuple(failed_names))
+                        failed_keys=tuple(failed_keys))
 
 
 def review_verdict(
@@ -130,7 +147,8 @@ def review_verdict(
 def human_comments(
     pr: Mapping[str, object], *, handled: Iterable[str] = (), bots: Iterable[str] = ()
 ) -> list[dict[str, object]]:
-    """People's comments the loop has not handled: not a bot's, not one the loop wrote, not a resolved thread."""
+    """People's comments the loop has not handled: not a bot's, not one the loop wrote, not a resolved thread, and
+    not the text of an approval, which is a verdict rather than a request."""
 
     done, extra = set(handled), set(bots)
     return [
@@ -138,16 +156,34 @@ def human_comments(
         for comment in pr.get("comments") or []  # type: ignore[union-attr]
         if not comment.get("bot")
         and str(comment.get("author") or "") not in extra
-        and LOOP_MARK not in str(comment.get("body") or "")
+        # What a loop wrote asks for nothing, except another worker's review that requests changes.
+        and (LOOP_MARK not in str(comment.get("body") or "")
+             or parse_marker(comment.get("body")).get("review") == "change requested")
         and comment.get("id") not in done
         and not (comment.get("kind") == "line" and comment.get("resolved"))
+        and not (comment.get("kind") == "review" and comment.get("state") == "APPROVED")
     ]
+
+
+def advisory_checks(pr: Mapping[str, object], required: Iterable[str | tuple[str, int | None]] | None,
+                    extra: Iterable[str] = ()) -> list[tuple[str, str, str]]:
+    """The keys of the checks that are not counted: when the base branch requires checks, every check that is
+    neither required (by name, and by its GitHub App when the rule names one) nor named in ``extra`` (the review
+    bot's) is advisory; when it requires none, every check counts."""
+
+    wanted = [item if isinstance(item, tuple) else (item, None) for item in (required or ())]
+    if not wanted:
+        return []
+    keep = set(extra)
+    return sorted(key for key in latest_checks(pr) if key[1] not in keep
+                  and not any(key[1] == name and (app is None or key[2] == str(app)) for name, app in wanted))
 
 
 def merge_ready(pr: Mapping[str, object], checks: CheckSummary, verdict: Mapping[str, object] | None, *,
                 review_bot: str | None) -> tuple[bool, str]:
     """Whether a maintainer could merge the head as it is, and if not, what it waits for. ``checks`` covers
-    every check, the review bot's own included, and ``verdict`` is the bot's latest verdict on the head."""
+    the checks that count (see advisory_checks), the review bot's own included, and ``verdict`` is the bot's latest
+    verdict on the head."""
 
     if pr.get("draft"):
         return False, "draft"
@@ -183,7 +219,7 @@ def next_action(
     review_bot: str | None,
     review_markers: Iterable[str] = (),
     review_checks: Iterable[str] = (),
-    base_failures: Iterable[str] = (),
+    base_failures: Iterable[object] = (),
     bots: Iterable[str] = (),
     max_repairs: int = 3,
     max_merges: int = 5,
@@ -194,6 +230,9 @@ def next_action(
         return Action("closed", str(pr.get("state") or "unknown").lower())
     if record.get("parked"):
         return Action("wait", f"parked: {record['parked']}")
+    # A push would take it out of the merge queue and restart every build queued behind it.
+    if pr.get("in_merge_queue"):
+        return Action("wait", "in the merge queue")
     handled = set(record.get("handled") or [])  # type: ignore[arg-type]
     # The review bot's comments are its review, even when its account is a user's.
     people = human_comments(pr, handled=handled, bots=[*bots, *([review_bot.removesuffix("[bot]")] if review_bot else [])])
@@ -216,13 +255,21 @@ def next_action(
     # Checks of another commit say nothing about the head: no repair, and no head recorded as handled, on them.
     if pr.get("checks_commit") and pr.get("checks_commit") != head:
         return Action("wait", "the checks GitHub returned are for another commit than the head")
-    # The review bot's own checks are never repaired (its verdict stands for them) but must pass to merge.
-    repairable = summarize_checks(pr, required=required, ignore=review_checks)
+    # Only the checks that count are repaired or waited for: advisory ones are reported, never repaired. The review
+    # bot's own checks are never repaired (its verdict stands for them) but must pass to merge.
+    advisory = advisory_checks(pr, required, review_checks)
+    repairable = summarize_checks(pr, required=required, ignore=[*review_checks, *advisory])
+    # A failure on the base branch is a check name, or (name, app id) for the producer that reported it there.
     red_on_base = set(base_failures)
-    failing = [label for label, name in zip(repairable.failed, repairable.failed_names) if name not in red_on_base]
+    failing = [label for label, key in zip(repairable.failed, repairable.failed_keys)
+               if key[1] not in red_on_base and (key[1], key[2]) not in red_on_base]
     if failing and f"ci:{head}" not in handled:
         if repairs >= max_repairs:
             return Action("park", f"checks still fail after {repairs} repair rounds: {', '.join(failing)}")
         return Action("fix-ci", "failed checks: " + ", ".join(failing), failing)
-    ready, why = merge_ready(pr, summarize_checks(pr, required=required), verdict, review_bot=review_bot)
+    ready, why = merge_ready(pr, summarize_checks(pr, required=required, ignore=advisory), verdict,
+                             review_bot=review_bot)
+    failed_advisory = summarize_checks(pr, ignore=set(latest_checks(pr)) - set(advisory)).failed
+    if failed_advisory:
+        why += "; advisory checks failed: " + ", ".join(failed_advisory)
     return Action("ready" if ready else "wait", why)
