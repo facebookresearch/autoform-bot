@@ -30,6 +30,11 @@ declaration with kernel checking off. The replay runs only once every other
 check has passed: replaying a declaration that reaches ``Lean.reduceBool`` or
 ``Lean.reduceNat`` runs compiled project code, and the axiom check rejects
 every such declaration first, since both depend on ``Lean.trustCompiler``.
+On a pull request the replay skips the root modules that a record of the last
+full replay on main covers: a module whose ``.olean`` digest, root imports and
+pinned shared names are the record's, whose root imports the record covers too,
+and whose dependencies, toolchain and helper have the record's digest. Each
+run prints its own record; main's audit job uploads it.
 
 For every computable recursive definition, structural, well-founded, or
 ``partial``, Lean adds a partial copy ``NAME._unsafe_rec`` for the compiler to
@@ -67,6 +72,7 @@ as the last line, so a probe that stops early fails even when it exits 0.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
@@ -80,6 +86,8 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 _MAX_ILEAN_BYTES = 16 * 1024 * 1024
+_MAX_RECORD_BYTES = 64 * 1024 * 1024
+_RECORD_FORMAT = 1
 # A module's .olean, and the two parts Lean also loads for a module-system file.
 _OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
 _TOP_LEVEL_NAME = re.compile(r'^name\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:#.*)?$')
@@ -685,7 +693,9 @@ def _module_parts(module: str, display_path: str) -> tuple[str, ...]:
 
 
 def render_probe(
-    modules: tuple[str, ...], targets: tuple[ArticleDeclaration, ...] = ()
+    modules: tuple[str, ...],
+    targets: tuple[ArticleDeclaration, ...] = (),
+    replay: dict[str, object] | None = None,
 ) -> str:
     """Render the Lean program that audits exactly *modules*.
 
@@ -696,7 +706,9 @@ def render_probe(
     declares a wanted command's placeholder ``private``, so a target that names
     one is found among the root package's placeholders. A target that resolves to
     a placeholder, or to a public alias of one, passes as wanted only when its
-    article's state is one a placeholder may back.
+    article's state is one a placeholder may back. *replay*, from
+    :func:`replay_input`, lets the kernel replay skip the modules a record
+    from main covers; without it every root module is replayed.
     """
 
     if not modules:
@@ -712,7 +724,7 @@ def render_probe(
         separators=(",", ":"),
     )
     target_table = json.dumps(table, ensure_ascii=False)
-    return f"{_PROBE}\nrun_cmd autoformAuditStrict {target_modules} {target_table}\n"
+    return f"{_PROBE}\nrun_cmd autoformAuditStrict {target_modules} {target_table} {_json_replay(replay)}\n"
 
 
 
@@ -862,14 +874,17 @@ def _declaration_name_parts(name: object, article: str) -> tuple[tuple[str, bool
 
 
 def render_open_probe(
-    modules: tuple[str, ...], declarations: tuple[ArticleDeclaration, ...]
+    modules: tuple[str, ...],
+    declarations: tuple[ArticleDeclaration, ...],
+    replay: dict[str, object] | None = None,
 ) -> str:
     """Render the Lean program that audits *modules* against the assumption contract.
 
     The strict audit's rules hold with one exception: a theorem that an open
     article names may keep ``sorry`` in its proof. Whatever reaches such a
     statement is reported as conditional on it, and must belong to an article
-    whose Markdown dependencies reach it.
+    whose Markdown dependencies reach it. *replay* is as for
+    :func:`render_probe`.
     """
 
     if not modules:
@@ -893,7 +908,113 @@ def render_open_probe(
         separators=(",", ":"),
     )
     articles = json.dumps(table, ensure_ascii=False)
-    return f"{_PROBE}\nrun_cmd autoformAuditOpen {target_modules} {articles}\n"
+    return f"{_PROBE}\nrun_cmd autoformAuditOpen {target_modules} {articles} {_json_replay(replay)}\n"
+
+
+def replay_input(
+    modules: tuple[str, ...], unpack: Path, search_path: str, record: Path | None, toolchain: str
+) -> dict[str, object]:
+    """What the probe needs to skip the kernel replay of modules a record covers.
+
+    Each root module's digest covers its ``.olean`` files as unpacked under
+    *unpack*. The dependency digest covers this helper, which carries the probe,
+    *toolchain*, the ``lean-toolchain`` text, and every ``.olean`` file on
+    *search_path* outside *unpack*, which is what the probe loads besides the
+    root package. *record* is the record of the last full replay on main, which
+    only a pull request reads; one this helper cannot read means a full replay.
+    """
+
+    digests: list[object] = []
+    for module in modules:
+        parts = _module_parts(module, module)
+        digests.append([list(parts), _module_digest(unpack.joinpath(*parts[:-1], parts[-1]))])
+    loaded = None
+    if record is not None:
+        try:
+            loaded = _load_record(record)
+        except AuditInputError as exc:
+            print(f"warning: {exc}; every root module is replayed", file=sys.stderr)
+    return {
+        "dependencies": _dependency_digest(unpack, search_path, toolchain),
+        "digests": digests,
+        "record": loaded,
+    }
+
+
+def _module_digest(stem: Path) -> str:
+    """The SHA-256 of a module's ``.olean``, ``.olean.server`` and ``.olean.private``, each named."""
+
+    digest = hashlib.sha256()
+    for suffix in _OLEAN_PARTS:
+        path = stem.with_name(f"{stem.name}{suffix}")
+        if path.is_file():
+            digest.update(f"{suffix} {path.stat().st_size}\0".encode())
+            _hash_file(digest, path)
+        else:
+            digest.update(f"{suffix} absent\0".encode())
+    return digest.hexdigest()
+
+
+def _dependency_digest(unpack: Path, search_path: str, toolchain: str) -> str:
+    """The SHA-256 of this helper, *toolchain* and every ``.olean`` file on *search_path* outside *unpack*.
+
+    Each file counts with its entry's place on the path and its path inside that
+    entry, so the digest does not depend on where the runner checks out the
+    repository.
+    """
+
+    digest = hashlib.sha256()
+    digest.update(b"autoform replay dependencies 1\0")
+    _hash_file(digest, Path(__file__))
+    digest.update(f"\0toolchain {toolchain.strip()}\0".encode())
+    skipped = os.path.realpath(unpack)
+    for index, entry in enumerate(search_path.split(os.pathsep)):
+        if not entry or os.path.realpath(entry) == skipped or not os.path.isdir(entry):
+            continue
+        digest.update(f"entry {index}\0".encode())
+        for directory, subdirectories, files in os.walk(entry):
+            subdirectories.sort()
+            for name in sorted(files):
+                path = Path(directory, name)
+                if name.endswith(_OLEAN_PARTS) and path.is_file() and not path.is_symlink():
+                    relative = path.relative_to(entry).as_posix()
+                    digest.update(f"{relative} {path.stat().st_size}\0".encode())
+                    _hash_file(digest, path)
+    return digest.hexdigest()
+
+
+def _hash_file(digest: "hashlib._Hash", path: Path) -> None:
+    with path.open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+
+
+def _load_record(path: Path) -> dict[str, object]:
+    """Read a replay record that main's audit job wrote, checking only its outline; the probe reads the rest."""
+
+    try:
+        size = path.stat().st_size
+        if size > _MAX_RECORD_BYTES:
+            raise AuditInputError(f"replay record is larger than {_MAX_RECORD_BYTES} bytes: {path}")
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AuditInputError(f"cannot read replay record {path}: {exc}") from exc
+    if (
+        not isinstance(record, dict)
+        or record.get("format") != _RECORD_FORMAT
+        or not isinstance(record.get("dependencies"), str)
+        or not isinstance(record.get("modules"), list)
+    ):
+        raise AuditInputError(f"replay record is not in format {_RECORD_FORMAT}: {path}")
+    return record
+
+
+def _json_replay(replay: dict[str, object] | None) -> str:
+    """Spell the replay input as one Lean string of JSON, as the module list is."""
+
+    if replay is None:
+        replay = {"dependencies": "", "digests": [], "record": None}
+    return json.dumps(json.dumps(replay, ensure_ascii=False, separators=(",", ":")), ensure_ascii=False)
 
 
 def _json_modules(modules: tuple[str, ...]) -> str:
@@ -953,6 +1074,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) > 2 and arguments[0] == "--unpack":
         unpack = Path(arguments[1])
         arguments = arguments[2:]
+    replay_arguments: tuple[str, str] | None = None
+    if unpack is not None and len(arguments) > 3 and arguments[0] == "--replay":
+        replay_arguments = (arguments[1], arguments[2])
+        arguments = arguments[3:]
     contract: Path | None = None
     form: str | None = None
     if len(arguments) == 5 and arguments[0] in {"--open-statements", "--targets"}:
@@ -967,6 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
         "--remove-root-sources",
         "--dependencies",
         "--unpack",
+        "--replay",
         "--open-statements",
         "--targets",
     }
@@ -978,25 +1104,38 @@ def main(argv: list[str] | None = None) -> int:
             "   or: autoform_audit.py --remove-lake-state LAKE_MANIFEST < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --remove-root-sources EVALUATED_CONFIG < NUL_SEPARATED_PATHS\n"
             "   or: autoform_audit.py --dependencies ROOT_PACKAGE ROOT_BUILD_ARCHIVE LEAN_LIBDIR\n"
-            "   or: autoform_audit.py [--unpack DIR] ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
-            "   or: autoform_audit.py [--unpack DIR] --targets CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
-            "   or: autoform_audit.py [--unpack DIR] --open-statements CONTRACT ROOT_PACKAGE ROOT_BUILD_ARCHIVE "
-            "OUTPUT_PROBE",
+            "   or: autoform_audit.py [--unpack DIR [--replay SEARCH_PATH RECORD]] ROOT_PACKAGE ROOT_BUILD_ARCHIVE "
+            "OUTPUT_PROBE\n"
+            "   or: autoform_audit.py [--unpack DIR [--replay SEARCH_PATH RECORD]] --targets CONTRACT ROOT_PACKAGE "
+            "ROOT_BUILD_ARCHIVE OUTPUT_PROBE\n"
+            "   or: autoform_audit.py [--unpack DIR [--replay SEARCH_PATH RECORD]] --open-statements CONTRACT "
+            "ROOT_PACKAGE ROOT_BUILD_ARCHIVE OUTPUT_PROBE",
             file=sys.stderr,
         )
         return 2
     root_package = arguments[0]
     archive, output = map(Path, arguments[1:])
     declarations: tuple[ArticleDeclaration, ...] = ()
+    replay: dict[str, object] | None = None
     try:
         modules = modules_from_archive(archive, root_package, unpack)
+        if replay_arguments is not None and unpack is not None:
+            search_path, record = replay_arguments
+            toolchain = Path("lean-toolchain")
+            replay = replay_input(
+                modules,
+                unpack,
+                search_path,
+                Path(record) if record else None,
+                toolchain.read_text(encoding="utf-8") if toolchain.is_file() else "",
+            )
         if form == "--open-statements":
             declarations = load_assumption_contract(contract)
-            probe = render_open_probe(modules, declarations)
+            probe = render_open_probe(modules, declarations, replay)
         else:
             if form == "--targets":
                 declarations = load_target_contract(contract)
-            probe = render_probe(modules, declarations)
+            probe = render_probe(modules, declarations, replay)
         output.write_text(probe, encoding="utf-8")
     except (AuditInputError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1015,6 +1154,8 @@ def main(argv: list[str] | None = None) -> int:
             f"prepared open-statement audit for {len(modules)} root-package module(s) "
             f"and {candidates} open statement candidate(s)"
         )
+    if replay is not None and replay["record"] is not None:
+        print("read main's record of its last full kernel replay")
     return 0
 
 
@@ -1029,8 +1170,9 @@ open Lean Elab Command
 
 -- The kernel-trust probe that `.github/autoform_audit.py` writes. Its source is
 -- autoform-bot's autoform_cli/probes/audit_probe.lean: the helper carries a
--- verbatim copy and appends one `run_cmd` line, which passes the build's modules
--- and the contract's table to `autoformAuditStrict` or `autoformAuditOpen`.
+-- verbatim copy and appends one `run_cmd` line, which passes the build's modules,
+-- the contract's table and the replay input to `autoformAuditStrict` or
+-- `autoformAuditOpen`.
 --
 -- The header is the toolchain's Lean alone. The build is imported at run time,
 -- into an environment of its own, so none of its declarations, instances,
@@ -1407,6 +1549,123 @@ def autoformAuditAxiomsOf (env : Environment) (copies : Std.HashMap Name (Array 
   cache.set updated
   return found
 
+/-- What a replay record holds for one root module: the digest of its `.olean`
+files, the root modules its `.olean` imports, and, for each name its declarations
+refer to that more than one module declares, the module whose copy the build
+keeps. -/
+structure AutoformAuditReplayEntry where
+  digest : String
+  imports : Array Name
+  pins : Array (Name × Name)
+  deriving BEq
+
+/-- What the helper passes for the kernel replay: a digest of everything outside
+the root package that the build loads, each root module's digest, and, on a pull
+request, the record of the last full replay on main. -/
+structure AutoformAuditReplayInput where
+  dependencies : String
+  digests : Std.HashMap Name String
+  record : Option (String × Std.HashMap Name AutoformAuditReplayEntry)
+
+def autoformAuditReadReplayEntry (json : Json) : Except String AutoformAuditReplayEntry := do
+  let digest ← (← json.getObjVal? "digest").getStr?
+  let imports ← (← (← json.getObjVal? "imports").getArr?).mapM autoformAuditNameOf
+  let pins ← (← (← json.getObjVal? "pins").getArr?).mapM fun pin => do
+    return (← autoformAuditNameOf (← pin.getArrVal? 0), ← autoformAuditNameOf (← pin.getArrVal? 1))
+  return { digest, imports, pins }
+
+/-- The replay input, as the helper writes it. -/
+def autoformAuditReadReplay (text : String) : Except String AutoformAuditReplayInput := do
+  let json ← _root_.Lean.Json.parse text
+  let dependencies ← (← json.getObjVal? "dependencies").getStr?
+  let mut digests : Std.HashMap Name String := {}
+  for entry in (← (← json.getObjVal? "digests").getArr?) do
+    digests := digests.insert (← autoformAuditNameOf (← entry.getArrVal? 0)) (← (← entry.getArrVal? 1).getStr?)
+  let recordJson ← json.getObjVal? "record"
+  if recordJson matches .null then
+    return { dependencies, digests, record := none }
+  let mut modules : Std.HashMap Name AutoformAuditReplayEntry := {}
+  for entry in (← (← recordJson.getObjVal? "modules").getArr?) do
+    modules := modules.insert (← autoformAuditNameOf (← entry.getArrVal? 0))
+      (← autoformAuditReadReplayEntry (← entry.getArrVal? 1))
+  return { dependencies, digests, record := some ((← (← recordJson.getObjVal? "dependencies").getStr?), modules) }
+
+/-- A name as the helper spells it: its components, strings and numbers. -/
+def autoformAuditNameJson (name : Name) : Json :=
+  Json.arr <| name.components.toArray.map fun part =>
+    match part with
+    | .num _ n => toJson n
+    | _ => toJson (part.getString!)
+
+/-- Names in one fixed order, so a record lists each set the same way every run. -/
+def autoformAuditSortNames (names : Std.HashSet Name) : Array Name :=
+  names.toArray.insertionSort fun a b => Name.cmp a b == .lt
+
+/-- Each root module's entry, read from the build. Its imports are those its
+`.olean` header lists, which are the modules `importModules` loads for it, kept
+when they belong to the root package; whatever else it imports, the dependency
+digest covers. -/
+def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (Array ConstantInfo))
+    (targetModules : List Name) (digests : Std.HashMap Name String) :
+    Array (Name × AutoformAuditReplayEntry) := Id.run do
+  let moduleNames := env.header.moduleNames
+  let mut entries : Array (Name × AutoformAuditReplayEntry) := #[]
+  let mut moduleIdx := 0
+  for data in env.header.moduleData do
+    let moduleName := moduleNames[moduleIdx]!
+    moduleIdx := moduleIdx + 1
+    unless targetModules.contains moduleName do
+      continue
+    let mut imports : Std.HashSet Name := {}
+    for imported in data.imports do
+      if targetModules.contains imported.module then
+        imports := imports.insert imported.module
+    let mut shared : Std.HashSet Name := {}
+    for info in data.constants do
+      for used in info.getUsedConstants do
+        if copies.contains used then
+          shared := shared.insert used
+    let pins := (autoformAuditSortNames shared).filterMap fun declName =>
+      (env.getModuleIdxFor? declName).bind fun idx => moduleNames[idx.toNat]?.map (declName, ·)
+    entries := entries.push (moduleName,
+      { digest := digests.getD moduleName "", imports := autoformAuditSortNames imports, pins })
+  return entries
+
+/-- The root modules a record from main covers: a module whose digest, root
+imports and pins are the record's, whose pinned root modules' digests are the
+record's too, and whose root imports it covers. `entries` lists each module after
+the modules it imports, so one pass decides each module after its imports; were
+it otherwise, a module would only miss being covered. -/
+def autoformAuditCovered (input : AutoformAuditReplayInput) (entries : Array (Name × AutoformAuditReplayEntry)) :
+    Std.HashSet Name := Id.run do
+  let some (recordDependencies, record) := input.record | return {}
+  if recordDependencies != input.dependencies then
+    return {}
+  let mut covered : Std.HashSet Name := {}
+  for (moduleName, entry) in entries do
+    let some recorded := record.get? moduleName | continue
+    let pinsHold := entry.pins.all fun (_, kept) =>
+      match input.digests.get? kept with
+      | some digest => (record.get? kept).any (·.digest == digest)
+      | none => true
+    if !entry.digest.isEmpty && recorded == entry && pinsHold && entry.imports.all covered.contains then
+      covered := covered.insert moduleName
+  return covered
+
+/-- The record of this run, one line of JSON: what a later pull request reads
+when main's audit job uploads it after a full replay. -/
+def autoformAuditRecordJson (input : AutoformAuditReplayInput) (entries : Array (Name × AutoformAuditReplayEntry)) :
+    String :=
+  Json.compress <| Json.mkObj [
+    ("format", toJson (1 : Nat)),
+    ("dependencies", toJson input.dependencies),
+    ("modules", Json.arr <| entries.map fun (moduleName, entry) => Json.arr #[autoformAuditNameJson moduleName,
+      Json.mkObj [
+        ("digest", toJson entry.digest),
+        ("imports", Json.arr (entry.imports.map autoformAuditNameJson)),
+        ("pins", Json.arr <| entry.pins.map fun (declName, kept) =>
+          Json.arr #[autoformAuditNameJson declName, autoformAuditNameJson kept])]])]
+
 -- `Lean.Environment.replay` is deprecated from v4.34 in favor of the kernel
 -- environment's; it keeps one spelling for every supported toolchain.
 set_option linter.deprecated false in
@@ -1417,19 +1676,38 @@ with kernel checking off. Call this last: replaying a constant that reaches
 `Lean.reduceBool` or `Lean.reduceNat` runs compiled project code, and the axiom
 check refuses every such constant, since both depend on `Lean.trustCompiler`. -/
 def autoformAuditKernelReplay (env : Environment) (targetModules : List Name) (isRoot : Name → Bool)
+    (copies : Std.HashMap Name (Array ConstantInfo)) (replay : AutoformAuditReplayInput)
     (failure : MessageData) : CommandElabM Unit := do
-  let baseImports := env.header.moduleNames.filterMap fun moduleName =>
-    if targetModules.contains moduleName then none else some ({ module := moduleName } : Import)
+  let moduleNames := env.header.moduleNames
+  let entries := autoformAuditReplayEntries env copies targetModules replay.digests
+  let covered := autoformAuditCovered replay entries
+  -- A module a record covers loads with the others, unchecked; it imports only
+  -- modules outside the root package and other covered modules.
+  let baseImports := moduleNames.filterMap fun moduleName =>
+    if targetModules.contains moduleName && !covered.contains moduleName then none
+    else some ({ module := moduleName } : Import)
+  let heldByCovered (held : Environment) (declName : Name) : Bool :=
+    (held.getModuleIdxFor? declName).any fun idx => (held.header.moduleNames[idx.toNat]?).any covered.contains
   let mut rootConstants : Std.HashMap Name ConstantInfo := {}
   for (declName, info) in env.constants do
-    if isRoot declName then
+    if isRoot declName && !heldByCovered env declName then
       rootConstants := rootConstants.insert declName info
   let replayed ← (do
       let base ← importModules baseImports {} (loadExts := false)
-      discard <| Lean.Environment.replay rootConstants base : IO Unit).toBaseIO
+      -- A theorem that a covered module states too is in `base` already: Lean
+      -- accepted the two copies as one statement, and the record covers that one.
+      let fresh := if covered.isEmpty then rootConstants else rootConstants.filter fun declName _ =>
+        !heldByCovered base declName
+      discard <| Lean.Environment.replay fresh base : IO Unit).toBaseIO
   if let .error error := replayed then
     logError m!"kernel replay of the root package failed: {error}"
     throwError failure
+  let rootModules := entries.size
+  if replay.record.isNone then
+    logInfo m!"kernel replay: all {rootModules} root module(s) replayed"
+  else
+    logInfo m!"kernel replay: {rootModules - covered.size} root module(s) replayed, {covered.size} covered by main's record of a full replay"
+  logInfo m!"replay record: {autoformAuditRecordJson replay entries}"
 
 /-- The strict audit of the modules in `moduleJson`. Every root-package
 declaration must be safe and depend on no axiom but `propext`,
@@ -1439,7 +1717,7 @@ the root scan covers those in the root package, and any other gets the same
 safety and axiom checks. A target that resolves to a wanted placeholder, or to a
 public alias of one, passes as wanted only when its article's state is one a
 placeholder may back. Last, the root package must pass the kernel replay. -/
-def autoformAuditStrict (moduleJson tableJson : String) : CommandElabM Unit := do
+def autoformAuditStrict (moduleJson tableJson replayJson : String) : CommandElabM Unit := do
   let targetModules ← match autoformAuditReadModules moduleJson with
     | .ok modules => pure modules
     | .error message => throwError "cannot read the module list: {message}"
@@ -1447,6 +1725,9 @@ def autoformAuditStrict (moduleJson tableJson : String) : CommandElabM Unit := d
   let targets ← match autoformAuditReadTargets tableJson with
     | .ok targets => pure targets
     | .error message => throwError "cannot read the target table: {message}"
+  let replay ← match autoformAuditReadReplay replayJson with
+    | .ok replay => pure replay
+    | .error message => throwError "cannot read the replay input: {message}"
   let env ← autoformAuditImportBuild targetModules
   let copies := autoformAuditSharedCopies env
   let axiomCache ← IO.mkRef ({} : Std.HashMap Name (Array Name))
@@ -1519,7 +1800,7 @@ def autoformAuditStrict (moduleJson tableJson : String) : CommandElabM Unit := d
   unless badSafety.isEmpty && badAxioms.isEmpty && errors.isEmpty do
     logInfo m!"kernel replay of the root package skipped: it runs once every other check passes"
     throwError "root-package declarations failed the kernel-trust audit"
-  autoformAuditKernelReplay env targetModules isRoot "root-package declarations failed the kernel-trust audit"
+  autoformAuditKernelReplay env targetModules isRoot copies replay "root-package declarations failed the kernel-trust audit"
   logInfo m!"kernel trust clean ({checked} root-package declaration(s) audited)"
 
 /-- The open-statement audit of the modules in `moduleJson`. The strict audit's
@@ -1527,7 +1808,7 @@ rules hold with one exception: a theorem that an open article in `articleJson`
 names may keep `sorry` in its proof. Whatever reaches such a statement is
 reported as conditional on it, and must belong to an article whose Markdown
 dependencies reach it. -/
-def autoformAuditOpen (moduleJson articleJson : String) : CommandElabM Unit := do
+def autoformAuditOpen (moduleJson articleJson replayJson : String) : CommandElabM Unit := do
   let targetModules ← match autoformAuditReadModules moduleJson with
     | .ok modules => pure modules
     | .error message => throwError "cannot read the module list: {message}"
@@ -1535,6 +1816,9 @@ def autoformAuditOpen (moduleJson articleJson : String) : CommandElabM Unit := d
   let articles ← match autoformOpenAuditReadArticles articleJson with
     | .ok articles => pure articles
     | .error message => throwError "cannot read the article table: {message}"
+  let replay ← match autoformAuditReadReplay replayJson with
+    | .ok replay => pure replay
+    | .error message => throwError "cannot read the replay input: {message}"
   let env ← autoformAuditImportBuild targetModules
   let copies := autoformAuditSharedCopies env
   let axiomCache ← IO.mkRef ({} : Std.HashMap Name (Array Name))
@@ -1686,7 +1970,7 @@ def autoformAuditOpen (moduleJson articleJson : String) : CommandElabM Unit := d
     throwError "root-package declarations failed the open-statement audit"
   -- The replay names only the first declaration it rejects, so after a failure
   -- no article gets a line that reads as a clean result.
-  autoformAuditKernelReplay env targetModules isRoot "root-package declarations failed the open-statement audit"
+  autoformAuditKernelReplay env targetModules isRoot copies replay "root-package declarations failed the open-statement audit"
   for line in statusLines do
     logInfo line
   logInfo m!"kernel trust clean except declared open statements ({roots.size} root-package declaration(s) audited; {openCount} open statement(s), {conditionalCount} conditional declaration(s))"

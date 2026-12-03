@@ -100,7 +100,7 @@ that run uploaded its top-level Lake build's `.ilean` files (artifact
 `autoform-ileans`) and `AUTOFORM_REF`'s render takes `--ileans`, the names in
 its Lean linked by them. Pull requests and manual runs build the site but never
 deploy or cancel a waiting deploy. To redeploy, re-run the Pages run started by
-the newest successful verify run on `main`; an older one deploys its commit.
+the newest successful verify push to `main`; an older one deploys its commit.
 Deleting, renaming or disabling `autoform-verify.yml` silently stops deploys.
 
 ## Pages reports
