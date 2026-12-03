@@ -740,7 +740,7 @@ def _overview_rows() -> dict[str, dict[str, object]]:
         "chapter/group/c": row("chapter/group/c", "Topic C", "chapter/group"),
         "chapter/a/deep": row("chapter/a/deep", "Deep", "chapter/a"),
         "chapter/note": row("chapter/note", "Note", "chapter", kind="node", scope="chapter",
-                            route="../wiki/chapter/index.html#note"),
+                            route="../roadmap/chapter/index.html#note"),
     }
 
 
@@ -794,7 +794,7 @@ def _overview_rows() -> dict[str, dict[str, object]]:
     pytest.param(_OVERVIEW, {"chapter/b": {"parent": None}}, False, id="orphan_child"),
     # The reader's route map keeps the last row with a route, as this one does.
     pytest.param(_OVERVIEW, {"chapter/b-copy": {"kind": "node", "title": "Topic B", "result": True, "scope": "chapter",
-                                                 "parent": "chapter", "route": "../wiki/chapter/b/index.html"}},
+                                                 "parent": "chapter", "route": "../roadmap/chapter/b/index.html"}},
                  False, id="route_taken_by_a_later_row"),
     pytest.param(_OVERVIEW, {"chapter": {"navigation": "source"}}, False, id="source_owner"),
     pytest.param(_OVERVIEW, {"chapter": {"result": True}}, False, id="result_owner"),
