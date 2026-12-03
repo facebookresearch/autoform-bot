@@ -494,6 +494,47 @@ def test_an_authored_wiki_folder_is_refused(tmp_path: Path, folder: str) -> None
     assert any(expected in issue for issue in refused.value.issues)
 
 
+def test_check_gives_the_verdicts_it_gave_before_the_book_moved_to_wiki(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Check resolves the pages' links with the vault as the site's root, so a book target is a path under
+    blueprint/wiki/ that the vault does not hold. Its verdicts are the ones it gave before the book moved there: a
+    citation into a chapter README, with or without a section, a link to a page or a statement under roadmap/, and
+    links that resolve nowhere get no warning, and a link into a hidden path keeps its warning. The expected output is
+    what check printed for this vault at e45656681, the commit before the move. The site links the same targets
+    under wiki/."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    (blueprint / "sources.md").write_text("# Sources\n\nThe paper.\n", encoding="utf-8")
+    (blueprint / "roadmap/.draft.md").write_text("# Draft\n", encoding="utf-8")
+    (blueprint / "roadmap/notes.md").write_text(
+        "# Notes\n\nSee [the results](README.md#results), [the base](base.md), [the top](top.md#top), "
+        "[a missing page](missing.md), [a missing section](README.md#nowhere) and [a draft](.draft.md).\n",
+        encoding="utf-8",
+    )
+    (blueprint / "guide.md").write_text(
+        "# Guide\n\nStart at [the definitions](roadmap/README.md#definitions) or [the notes](roadmap/notes.md).\n",
+        encoding="utf-8",
+    )
+
+    assert main(["check", str(blueprint)]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "OK: 4 articles, 1 dependencies",
+        "    2 fully proved",
+        (
+            "warning: notes: links to '.draft.md', which is hidden or in a folder the site leaves out, so the site "
+            "keeps only the link's text"
+        ),
+    ]
+    render_site(blueprint, tmp_path / "out", lean_root=project)
+    assert "See [the results](README.md#results), [the base](README.md#base), [the top](README.md#top), " in (
+        tmp_path / "out/wiki/notes.md"
+    ).read_text(encoding="utf-8")
+    assert "Start at [the definitions](wiki/README.md#definitions) or [the notes](wiki/notes.md)." in (
+        tmp_path / "out/guide.md"
+    ).read_text(encoding="utf-8")
+
+
 def test_a_citation_into_a_chapter_readme_keeps_its_verdict_and_follows_the_book(tmp_path: Path) -> None:
     """A page outside the book that links a chapter's README, as a source page
     does, gets the same verdict from check, and the site links the chapter's
