@@ -1663,13 +1663,37 @@ def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (A
         uses := autoformAuditSortNames uses, pins })
   return entries
 
+/-- For each name that more than one root module declares and that is not a
+theorem in every copy, the root modules that declare it. A theorem's proof
+matters to no check but the replay, so a covered module's copy can stand for an
+uncovered one's; anything else can matter to definitional equality, so its
+declarers are covered together or not at all. Lean refuses two copies of a
+definition on import, so this guards the copies it merges, such as identical
+`Prop`-valued axioms. -/
+def autoformAuditSharedGroups (env : Environment) (copies : Std.HashMap Name (Array ConstantInfo))
+    (targetModules : List Name) : Array (Array Name) := Id.run do
+  let moduleNames := env.header.moduleNames
+  let mut groups : Std.HashMap Name (Array Name) := {}
+  let mut moduleIdx := 0
+  for data in env.header.moduleData do
+    let moduleName := moduleNames[moduleIdx]!
+    moduleIdx := moduleIdx + 1
+    unless targetModules.contains moduleName do
+      continue
+    for declName in data.constNames do
+      if let some held := copies.get? declName then
+        unless held.all fun info => info matches .thmInfo _ do
+          groups := groups.insert declName ((groups.getD declName #[]).push moduleName)
+  return groups.fold (fun found _ declarers => found.push declarers) #[]
+
 /-- The root modules a record from main covers: a module whose digest, root
 imports, uses and pins are the record's, whose pinned root modules' digests are
 the record's too, and whose root imports and uses it covers. Uses can point
 either way in the import order, so modules leave the set until every one left
-has its imports and uses in it. -/
-def autoformAuditCovered (input : AutoformAuditReplayInput) (entries : Array (Name × AutoformAuditReplayEntry)) :
-    Std.HashSet Name := Id.run do
+has its imports and uses in it, and every group from `autoformAuditSharedGroups`
+is in it whole or not at all. -/
+def autoformAuditCovered (input : AutoformAuditReplayInput) (entries : Array (Name × AutoformAuditReplayEntry))
+    (groups : Array (Array Name)) : Std.HashSet Name := Id.run do
   let some (recordDependencies, record) := input.record | return {}
   if recordDependencies != input.dependencies then
     return {}
@@ -1687,6 +1711,10 @@ def autoformAuditCovered (input : AutoformAuditReplayInput) (entries : Array (Na
     for (moduleName, entry) in entries do
       if covered.contains moduleName && !(entry.imports.all covered.contains && entry.uses.all covered.contains) then
         covered := covered.erase moduleName
+        changed := true
+    for declarers in groups do
+      if declarers.any (!covered.contains ·) && declarers.any covered.contains then
+        covered := declarers.foldl (·.erase ·) covered
         changed := true
     unless changed do
       break
@@ -1721,7 +1749,7 @@ def autoformAuditKernelReplay (env : Environment) (targetModules : List Name) (i
     (failure : MessageData) : CommandElabM Unit := do
   let moduleNames := env.header.moduleNames
   let entries := autoformAuditReplayEntries env copies targetModules replay.digests
-  let covered := autoformAuditCovered replay entries
+  let covered := autoformAuditCovered replay entries (autoformAuditSharedGroups env copies targetModules)
   -- A module a record covers loads with the others, unchecked; it imports only
   -- modules outside the root package and other covered modules.
   let baseImports := moduleNames.filterMap fun moduleName =>

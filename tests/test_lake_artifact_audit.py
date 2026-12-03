@@ -3880,3 +3880,37 @@ def test_a_symbolic_link_on_the_search_path_leaves_no_record_matching(helper: Mo
     first = helper.replay_input(("Fixture",), tmp_path / "unpacked", str(dependency), None, "")
     second = helper.replay_input(("Fixture",), tmp_path / "unpacked", str(dependency), None, "")
     assert first["dependencies"] != second["dependencies"]
+
+
+def test_a_definition_two_modules_declare_never_reaches_a_partial_replay(
+    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    # A theorem stated in two modules may be replayed from one copy; a definition's value can matter to
+    # definitional equality, so a record never covers one declarer without the other. Lean refuses the
+    # two copies on import before any replay.
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    project = tmp_path_factory.mktemp("replay-def") / "project"
+    _write(project / "lean-toolchain", _TOOLCHAIN)
+    _write(
+        project / "lakefile.toml",
+        'name = "Fixture"\ndefaultTargets = ["Fixture"]\n\n[[lean_lib]]\nname = "Fixture"\n'
+        'roots = ["Fixture.P", "Fixture.Q"]\n',
+    )
+    source = "def Fixture.d : Nat := 1\ntheorem Fixture.d_eq : Fixture.d = 1 := rfl\n"
+    for name in ("P", "Q"):
+        _write(project / f"Fixture/{name}.lean", source)
+    built = _run(project, "lake", "build")
+    assert built.returncode == 0, built.stdout + built.stderr
+    archive = project / "root.tgz"
+    packed = _run(project, "lake", "pack", str(archive))
+    assert packed.returncode == 0, packed.stdout + packed.stderr
+    _, replay = _replay_audit(helper, (project, archive), None)
+    digest = {".".join(name): value for name, value in replay["digests"]}["Fixture.P"]
+    entry = {"digest": digest, "imports": [], "uses": [], "pins": []}
+    record = {"format": 1, "dependencies": replay["dependencies"], "modules": [[["Fixture", "P"], entry]]}
+    audited, _ = _replay_audit(helper, (project, archive), record)
+    output = audited.stdout + audited.stderr
+    assert audited.returncode != 0, output
+    assert "environment already contains 'Fixture.d'" in output
+    assert "kernel replay:" not in output
