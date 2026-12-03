@@ -133,11 +133,10 @@ symbolic links and deletes tracked files under `.lake` and the manifest's
 packages directory, then its Lean files but the top-level `lakefile.lean` and a
 required path dependency's. Of `compile`'s archive it takes only the root
 `.olean` files, whose structure Lean does not check; statement reviews stay in
-`compile`. It trusts the dependencies, Mathlib's cache, the workflow, Lake's
-traces where a pull request reuses main's build (the workflow's comment says
-what they miss), Lake's configuration and manifest (a `lakefile.lean` and
-in-repository dependencies run there), GitHub, and the release `lean-toolchain`
-names, a fork's included.
+`compile`. It trusts the dependencies, Mathlib's cache, the workflow, the main
+build a pull request reuses and Lake's traces of it, Lake's configuration and
+manifest (a `lakefile.lean` and in-repository dependencies run there), GitHub,
+and the release `lean-toolchain` names, a fork's included.
 
 `autoform init` writes `.github/CODEOWNERS.autoform.example`; its comments say
 how to activate owner rules for the policy and `.github/`. Owner rules put

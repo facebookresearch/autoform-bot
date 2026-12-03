@@ -699,9 +699,11 @@ def test_the_generated_verify_workflow_only_reads_the_repository(tmp_path: Path)
 
     verify = yaml.safe_load((tmp_path / ".github/workflows/autoform-verify.yml").read_text(encoding="utf-8"))
 
-    # A pull request reads main's build archive from a push run, which takes actions: read.
-    assert verify["permissions"] == {"contents": "read", "actions": "read"}
-    assert [name for name, job in verify["jobs"].items() if "permissions" in job] == []
+    assert verify["permissions"] == {"contents": "read"}
+    # The compile job also reads Actions, to find main's build.
+    assert {name: job["permissions"] for name, job in verify["jobs"].items() if "permissions" in job} == {
+        "compile": {"contents": "read", "actions": "read"}
+    }
 
 
 def test_generated_ci_pins_the_checkout_that_scaffolded_it(

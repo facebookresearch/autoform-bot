@@ -11,8 +11,6 @@ on:
 
 permissions:
   contents: read
-  # A pull request's compile job reads main's build archive from a push run.
-  actions: read
 
 env:
   AUTOFORM_SOURCE: {{AUTOFORM_SOURCE_YAML}}
@@ -28,6 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     # Under GitHub's 360-minute limit for hosted runners.
     timeout-minutes: 330
+    # actions: read finds and downloads main's build on a pull request.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Check out project
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,17 +110,17 @@ jobs:
 
       # A pull request may start from the build of main's push run for the
       # commit it is tested against, or else of main's newest commit whose
-      # compile job passed. No pull request can write a push run's archive, and main
-      # must have pointed at the commit, as the repository's activity records.
-      # Lake's traces miss files git keeps under .lake, weakLeanArgs, and what a
-      # source reads while it elaborates. So the pull request builds from
-      # scratch when git tracks any file under .lake, when that commit and its
-      # own differ in any file but Lean sources (lakefile.lean aside), the
-      # blueprint, Markdown and .github, or when its own Lean sources use a name
-      # on a list of reads, such as include_str or IO. A read the list misses,
-      # or one made through a dependency's code, goes unnoticed when it reads a
-      # file of those kinds or anything outside the repository. Pushes always
-      # build from scratch.
+      # compile job passed. No pull request can write a push run's archive, and
+      # main must have pointed at the commit, as the repository's activity
+      # records. Lake's traces miss files git keeps under .lake, weakLeanArgs,
+      # and what a source reads while it elaborates. So the pull request builds
+      # from scratch when git tracks any file under .lake, when that commit and
+      # its own differ in any file but Lean sources (every lakefile.lean
+      # counted), the blueprint, Markdown and .github, or when its own Lean
+      # sources use a name on a list of reads, such as include_str or IO. A read
+      # the list misses, or one made through a dependency's code, goes unnoticed
+      # when it reads a file of those kinds or anything outside the repository.
+      # Pushes always build from scratch.
       - name: Look for main's build
         id: main-build
         if: github.event_name == 'pull_request'
@@ -138,7 +140,7 @@ jobs:
           reads+='|(^|[^[:alnum:]_])(readDir|walkDir|pathExists|isDir|metadata)([^[:alnum:]_]|$)'
           reads+='|(^|[^[:alnum:]_.])FS\.(lines|Handle|withFile)|(^|[^[:alnum:]_.])Process\.(output|run|spawn)'
           status=0
-          git grep -q -I -E "$reads" -- '*.lean' || status=$?
+          git grep -q -E "$reads" -- '*.lean' || status=$?
           if [ "$status" -ne 1 ]; then
             echo "::notice::Not reusing main's build: a Lean source may read files, the environment or other programs while it elaborates."
             exit 0
@@ -208,6 +210,7 @@ jobs:
       - name: Build Lean
         env:
           LEAN_NUM_THREADS: "2"  # 16 GB hosted runner; raise on a larger runner
+          MAIN_BUILD_LOOKUP: ${{ steps.main-build.outcome }}
           MAIN_BUILD_FETCHED: ${{ steps.main-build-fetch.outcome }}
         run: |
           set -euo pipefail
@@ -223,6 +226,13 @@ jobs:
           # package that moves it, and main's archive is of .lake/build.
           moved=0
           grep -Eq '^[[:space:]]*buildDir[[:space:]]*=' "$evaluated_config" || moved=$?
+          if [ "${MAIN_BUILD_LOOKUP:-}" = failure ]; then
+            echo "::warning::Looking for main's build failed; building the root package from scratch."
+          elif [ "${MAIN_BUILD_FETCHED:-}" = failure ] || { [ "${MAIN_BUILD_FETCHED:-}" = success ] && [ ! -f "$main_build" ]; }; then
+            echo "::warning::Main's build could not be downloaded; building the root package from scratch."
+          elif [ "${MAIN_BUILD_FETCHED:-}" = success ] && [ "$moved" -ne 1 ]; then
+            echo "::notice::Not reusing main's build: the package moves its build directory."
+          fi
           if [ "${MAIN_BUILD_FETCHED:-}" != success ] || [ ! -f "$main_build" ] || [ "$moved" -ne 1 ]; then
             lake clean "$root_package"
             lake build
@@ -246,7 +256,7 @@ jobs:
           python3 .github/autoform_audit.py --restore-build "$main_build" .lake/build \
             || from_scratch "Main's build could not be restored"
           fresh_lake_cache
-          lake build || from_scratch "The build starting from main's failed"
+          lake build || from_scratch "The build starting from main's failed, perhaps on this pull request's own error"
           python3 .github/autoform_audit.py --prune-build .lake/build \
             || from_scratch "Main's build could not be reused as it is"
           # Lake confirms that nothing this build needs went with the removed modules.

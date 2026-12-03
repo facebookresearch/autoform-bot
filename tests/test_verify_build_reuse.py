@@ -232,6 +232,7 @@ def test_pruning_keeps_a_module_whose_every_olean_part_matches_its_trace(helper:
         ("canary", "no module owns"),
         ("half", "only one of"),
         ("synthetic", "no build wrote"),
+        ("no-synthetic", "no build wrote"),
         (".olean", r"bytes of Root\.olean differ"),
         (".olean.server", r"bytes of Root\.olean\.server differ"),
         (".olean.private", r"bytes of Root\.olean\.private differ"),
@@ -254,6 +255,9 @@ def test_pruning_refuses_marks_it_cannot_trust(helper: ModuleType, tmp_path: Pat
         Path(f"{root}.ilean.hash").unlink()
     elif damage == "synthetic":
         trace_path.write_text(json.dumps({**trace, "synthetic": True}), encoding="utf-8")
+    elif damage == "no-synthetic":
+        del trace["synthetic"]
+        trace_path.write_text(json.dumps(trace), encoding="utf-8")
     elif damage.startswith("."):
         Path(f"{root}{damage}").write_bytes(b"damaged")
         _mark(build, "Root")
@@ -309,8 +313,11 @@ def test_only_a_pull_request_looks_for_and_fetches_mains_build(workflow: dict) -
     fetched = fetch["with"]["path"].replace("${{ runner.temp }}", "${RUNNER_TEMP:-/tmp}")
     uploaded = upload["path"].rsplit("/", 1)[-1]
     assert f'main_build="{fetched}/{uploaded}"' in steps["Build Lean"]["run"]
+    assert steps["Build Lean"]["env"]["MAIN_BUILD_LOOKUP"] == "${{ steps.main-build.outcome }}"
     assert steps["Build Lean"]["env"]["MAIN_BUILD_FETCHED"] == "${{ steps.main-build-fetch.outcome }}"
-    assert workflow["permissions"] == {"contents": "read", "actions": "read"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["compile"]["permissions"] == {"contents": "read", "actions": "read"}
+    assert "permissions" not in workflow["jobs"]["audit"]
     retention = "${{ github.event_name == 'push' && !github.event.repository.private && 7 || 1 }}"
     assert upload["retention-days"] == retention
 
@@ -340,7 +347,7 @@ if endpoint == "actions/workflows/autoform-verify.yml/runs":
     assert sorted(fields) == ["branch=main", "event=push", "per_page=30"], fields
     name = "runs"
 elif endpoint == "activity":
-    assert "ref=refs/heads/main" in query.split("&"), query
+    assert sorted(query.split("&")) == ["per_page=100", "ref=refs/heads/main"], query
     name = "activity"
 else:
     actions, runs, run, kind = endpoint.split("/")
@@ -689,6 +696,8 @@ _READS = {
     "Process.output": '#eval Process.output {cmd := "ls"}\n',
     "Process.run": '#eval Process.run {cmd := "ls"}\n',
     "Process.spawn": '#eval Process.spawn {cmd := "ls"}\n',
+    # Git treats a file with a NUL byte as binary, and `git grep -I` would skip it.
+    "binary": 'def readme : String := include_str "README.md"\n-- \x00\n',
 }
 
 
@@ -827,6 +836,14 @@ def test_without_mains_build_the_root_package_builds_from_scratch(
     result, calls, _ = _build_lean(workflow, tmp_path, repo_root, fetched=fetched, archive=archive, **stub)
 
     assert result.returncode == 0, result.stdout + result.stderr
+    # A failed download, or one that brought no archive, warns; a package that moves its build directory says why.
+    messages = [line for line in result.stdout.splitlines() if line.startswith(("::warning::", "::notice::"))]
+    if not fetched:
+        assert messages == []
+    elif fetched == "failure" or not archive:
+        assert messages == ["::warning::Main's build could not be downloaded; building the root package from scratch."]
+    else:
+        assert messages == ["::notice::Not reusing main's build: the package moves its build directory."]
     assert [arguments for arguments, _ in calls] == [
         ["translate-config", "toml", calls[0][0][2]],
         ["check-build"],
@@ -869,7 +886,7 @@ def test_starting_from_mains_build_replaces_a_build_directory_already_there(
 @pytest.mark.parametrize(
     ("stub", "warning"),
     [
-        ({"STUB_FAIL_WARM": "1"}, "The build starting from main's failed"),
+        ({"STUB_FAIL_WARM": "1"}, "The build starting from main's failed, perhaps on this pull request's own error"),
         ({"STUB_MARK_ALL": "1"}, "Main's build could not be reused as it is"),
         # Lake fetches Root but marks none of its files, so the prune removes a module the build needs.
         ({"STUB_UNMARKED": "Root"}, "The removed modules took one this build needs"),
@@ -888,6 +905,29 @@ def test_main_s_build_that_cannot_be_reused_falls_back_to_a_build_from_scratch(
     assert fresh and all(fresh != cache for _, cache in calls[:-2])
     assert (build / "lib/lean/Root.olean").read_bytes() == b"built Root"
     assert not (build / "lib/lean/Root/Old.olean").exists()
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("lookup", "fetched", "warning"),
+    [
+        # On a push GitHub skips both steps.
+        ("skipped", "skipped", None),
+        ("success", "skipped", None),
+        ("failure", "skipped", "Looking for main's build failed"),
+        ("success", "failure", "Main's build could not be downloaded"),
+    ],
+    ids=["push", "no-build-of-main", "lookup-failed", "download-failed"],
+)
+def test_a_failed_lookup_or_download_warns_before_the_build_from_scratch(
+    workflow: dict, tmp_path: Path, repo_root: Path, lookup: str, fetched: str, warning: str | None
+) -> None:
+    result, calls, _ = _build_lean(workflow, tmp_path, repo_root, fetched=fetched, MAIN_BUILD_LOOKUP=lookup)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning::")]
+    assert warnings == ([f"::warning::{warning}; building the root package from scratch."] if warning else [])
+    assert [arguments for arguments, _ in calls][2:] == [["clean", "Root"], ["build"]]
 
 
 @needs_bash
