@@ -160,9 +160,9 @@
 
   // ---------------------------------------------------------------- data
   // One request per file (at most the index, search and 256 part files); a request that fails or times out is
-  // forgotten, so the next use of the file asks again. In the book, the book's router reads the files
-  // (blueprint-navigation.js fetchJSON) under its stall timeout and keeps no copy; the standalone page has no router
-  // and fetches them itself, giving each request FETCH_MS in all.
+  // forgotten, so the next use of the file asks again. The book's router reads the files (blueprint-navigation.js
+  // fetchJSON) under its stall timeout and keeps no copy; a host without the router fetches them itself, giving each
+  // request FETCH_MS in all.
   var cache = new Map(), FETCH_MS = 30000;
   function request(url, name, read) {
     var controller = window.AbortController ? new AbortController() : null;
@@ -1381,7 +1381,7 @@
   }
   // The one way into a result's local graph, so another control could open it instead: a click on a result's card
   // opens it at level 1 (activate), and a click on a card inside it moves the focus there at the same level. The
-  // result is selected as a click selects it, so the book or the reading pane shows it.
+  // result is selected as a click selects it, so the book shows it.
   function openLocal(id, level) {
     // The opened part outlasts the navigation, so a second card pressed while the first one's graph loads keeps it too.
     var opened = state.opened, epoch = navigation();
@@ -2547,8 +2547,7 @@
     for (var at = id; at; at = at.slice(0, Math.max(0, at.lastIndexOf("/")))) if (knownPart(at)) return at;
     return null;
   }
-  // Embedded, a part the reader picks, opens or goes up to on the map opens its page in the book, as a picked result
-  // does.
+  // A part the reader picks, opens or goes up to on the map opens its page in the book, as a picked result does.
   function tell(id) {
     // A part's own results are written on its page.
     if (/#results$/.test(id || "")) id = id.slice(0, -"#results".length);
@@ -2587,7 +2586,7 @@
     else if (regained && state.selected !== start) show(start);
   }).observe(book, {attributes: true, attributeFilter: ["data-map-start", "data-map-statuses", "class"]});
   readStatuses();
-  // Embedded, the statement being read lights up on the map: the first one in the book's reading pane that reaches below
+  // The statement being read lights up on the map: the first one in the book's reading pane that reaches below
   // the pane's top, as the reader scrolls a chapter. One the map has drawn off the stage comes into view. A scroll that
   // comes with a new width is the text reflowing as a pane moves, which the browser scrolls to keep the reader's place: it
   // moves the light, not the camera.
