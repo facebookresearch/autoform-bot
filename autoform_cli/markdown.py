@@ -2204,27 +2204,76 @@ _INLINE_DESTINATION = re.compile(r"\]\([ \t]*(?:\n[ \t>]*)?(?:<([^<>\n]+)>|([^)\
 #: ``[text][]`` into a full reference, past a quote marker or a comment too. The lookahead lets the scan skip every
 #: other character fast.
 _LINK_TEXT = re.compile(r"(?=[\\\[])(?<!\\)(?:\\\\)*(?:\\!|(?<!!))\[(?!\])")
+#: A '[' as :data:`_LINK_TEXT` reads one, but of an empty text, ``[]``, right before a ``(`` or a comment the page
+#: drops, and not right after a ``]`` and maybe one blank, where the site reads ``[x][]`` or ``[x] []``. A mark there
+#: places a link written ``[](...)`` at its ``[``, but it can still change the parse, as in ``[x]<!-- c -->[](a.md)``:
+#: :func:`site_links` checks a page holding one.
+_EMPTY_LINK_TEXT = re.compile(
+    r"(?=[\\\[])(?<!\\)(?<!\])(?<!\]\s)(?:\\\\)*(?:\\!|(?<!!))\[(?=\](?:<!--(?:(?!-->)[\s\S])*-->)*\()"
+)
 
 
 def site_links(text: str) -> list[SiteLink]:
     """Each link the site shows on the page an author wrote with *text*, in the order the page shows them.
 
-    The site's converter reads :func:`published_page`, so this is the site's reading, not a prediction of it.
-    To place each link back on *text*, a loose scan lists every place a destination could stand, and a mark from the
-    Private Use Area goes at the start of each (at the end of an autolink). A link's address carries the mark of the
-    place it was written; a reference link carries its definition's. A second mark right after each ``[`` that may open
-    a link's text gives the line and column of that ``[``, where today's reader places the link too. A mark no address
-    carries stands where the site reads no link: in code, math, raw HTML, a comment or text. A link the converter writes
-    inside a raw-text element, such as ``<textarea>``, is none either, as a browser shows it as text, and a page that
-    can hold no link is not converted. Raises :class:`SiteReadingError` for a page the converter fails on, as one nested
-    deeper than it reads.
+    The site's converter reads :func:`published_page`, so this is the site's reading, not a prediction of it. To place
+    each link back on *text*, a loose scan lists every place a destination could stand, and a mark from the Private Use
+    Area goes at the start of each (at the end of an autolink). A link's address carries the mark of the place it was
+    written; a reference link carries its definition's. A second mark right after each ``[`` that may open a link's text
+    gives the line and column of that ``[``, where today's reader places the link too. A mark no address carries stands
+    where the site reads no link: in code, math, raw HTML, a comment or text. A mark that can change the parse, one on
+    the line below its ``](`` or ``]:``, in ``<...>``, in ``()`` or in ``[]``, is checked: where the page with its marks
+    shows other links, or under other headings, than the page without them, the page is read again without them, each
+    put back where it changes nothing. A link the converter writes inside a raw-text element, such as ``<textarea>``, is
+    none either, as a browser shows it as text, and a page that can hold no link is not converted. Raises
+    :class:`SiteReadingError` for a page the converter fails on, as one nested deeper than it reads.
     """
 
     if not _may_link(text):
         return []
-    places = _link_candidates(text)
+    places, risky = _link_candidates(text)
     # Where the page shows each link: a second kind of mark goes right after each '[' that may open its text.
     texts = [found.end() for found in _LINK_TEXT.finditer(text)]
+    empty = [found.end() for found in _EMPTY_LINK_TEXT.finditer(text)]
+    links = _marked_links(text, places, sorted(texts + empty))
+    if not risky and not empty:
+        return links
+    shown = _shown(_marked_links(text, {}, []))
+    if _shown(links) == shown:
+        return links
+    # Some of those marks change the page. Read it with none of them, then put them back, in order, where the page
+    # still shows what it shows without marks, so a mark that changes nothing still places its link. A run of marks
+    # that changes the page is split in two, so a page with few such marks among many pays few readings.
+    kept, kept_texts = _link_candidates(text, risky=False)[0], list(texts)
+    links = _marked_links(text, kept, kept_texts)
+    if _shown(links) != shown:
+        return links
+    marks = sorted([(at, False) for at in risky] + [(at, True) for at in empty])
+    runs = [marks[: len(marks) // 2], marks[len(marks) // 2 :]]
+    while runs:
+        run = runs.pop(0)
+        if not run:
+            continue
+        tried = {**kept, **{at: places[at] for at, is_text in run if not is_text}}
+        tried_texts = sorted([*kept_texts, *(at for at, is_text in run if is_text)])
+        trial = _marked_links(text, dict(sorted(tried.items())), tried_texts)
+        if _shown(trial) == shown:
+            links, kept, kept_texts = trial, tried, tried_texts
+        elif len(run) > 1:
+            runs[:0] = [run[: len(run) // 2], run[len(run) // 2 :]]
+    return links
+
+
+def _shown(links: list[SiteLink]) -> list[tuple[str, str | None, str | None]]:
+    """What the page shows of *links*: each one's address, title and section, in order."""
+
+    return [(link.href, link.title, link.section) for link in links]
+
+
+def _marked_links(text: str, places: dict[int, str], texts: list[int]) -> list[SiteLink]:
+    """The links :func:`site_links` reads on *text* with a mark at each of *places*, and a text mark at each of
+    *texts*."""
+
     used = set(text)
     free = (chr(point) for point in range(0xE000, 0xF900) if chr(point) not in used)
     opening, closing, text_opening, text_closing = next(free), next(free), next(free), next(free)
@@ -2242,7 +2291,7 @@ def site_links(text: str) -> list[SiteLink]:
     text_marks = _TextMarks(re.compile(f"{text_opening}(\\d+){text_closing}"))
     root = _site_tree(page, text_marks)
     mark = re.compile(f"{opening}(\\d+){closing}")
-    shown = _shown_anchors(root, mark) if _RAW_TEXT_ELEMENT.search(page) else None
+    shown = _shown_anchors(root, f"{opening}{{}}{closing}") if _RAW_TEXT_ELEMENT.search(page) else None
     starts = _line_starts(text)
     at_places = list(places)
     links: list[SiteLink] = []
@@ -2252,21 +2301,16 @@ def site_links(text: str) -> list[SiteLink]:
             section = None  # the page shows an H1 over what follows, as the loader reads a title
             continue
         if element.tag == "h2":
-            section = mark.sub("", _heading_text(element)).strip()
+            section = mark.sub("", _unreferenced(_heading_text(element), mark, text_marks.pattern)).strip()
             continue
         href = element.get("href") if element.tag == "a" else None
         if href is None:
             continue
         # A mail autolink's address is written as references, which the converter's tree held as they are.
         href = text_marks.pattern.sub("", _AMP_REFERENCE.sub(lambda reference: chr(int(reference[1])), href))
-        if shown is not None:
+        if shown is not None and element.get(_ANCHOR_NUMBER) not in shown:
             # A browser reads what follows a <textarea> or <xmp> as text, up to its end tag, and builds no link there.
-            key = _anchor_key(href, mark)
-            if not shown or shown[0] != key:
-                if key not in shown:
-                    continue
-                del shown[: shown.index(key)]
-            del shown[0]
+            continue
         title = element.get("title")
         marks = list(mark.finditer(href))
         address = mark.sub("", href)
@@ -2314,19 +2358,21 @@ def _may_link(text: str) -> bool:
     return "](" in text or "]:" in text or "<!--" in text or _AUTOLINK.search(text) is not None
 
 
-def _anchor_key(href: str, mark: re.Pattern[str]) -> tuple[str, ...]:
-    """What tells one link from another in *href*: its marks, or for a link no mark placed, its address."""
-
-    return tuple(mark.findall(href)) or ("", html.unescape(href.replace(AMP_SUBSTITUTE, "&")))
+#: The attribute :func:`_shown_anchors` numbers each of the converter's links by.
+_ANCHOR_NUMBER = "data-autoform-anchor"
 
 
-def _shown_anchors(root: Element, mark: re.Pattern[str]) -> list[tuple[str, ...]]:
-    """The key of each link a browser builds from the page the converter wrote from *root*, in order.
+def _shown_anchors(root: Element, number: str) -> set[str]:
+    """The number of each of *root*'s links a browser builds from the page the converter wrote from *root*.
 
     The converter writes the links inside a raw-text element, such as ``<textarea>``, but a browser shows them as
-    text: html5lib builds the page as a browser does.
+    text: html5lib builds the page as a browser does. Each link of *root* takes an attribute holding *number* filled
+    with its index, so two links to one address stay apart, and a link the author wrote as raw HTML, whose number
+    holds no character of the page, is none of them.
     """
 
+    for index, anchor in enumerate(root.iter("a")):
+        anchor.set(_ANCHOR_NUMBER, number.format(index))
     converter = _link_converter()
     written, tag = converter.serializer(root), converter.doc_tag
     # As Markdown.convert: the page without the element the tree has for its root.
@@ -2335,24 +2381,61 @@ def _shown_anchors(root: Element, mark: re.Pattern[str]) -> list[tuple[str, ...]
     for postprocessor in converter.postprocessors:
         written = postprocessor.run(written)
     tree = html5lib.parse(written, treebuilder="etree", namespaceHTMLElements=False)
-    return [_anchor_key(anchor.get("href"), mark) for anchor in tree.iter("a") if anchor.get("href") is not None]
+    return {anchor.get(_ANCHOR_NUMBER) for anchor in tree.iter("a") if anchor.get("href") is not None}
 
 
 def _heading_text(heading: Element) -> str:
-    """*heading*'s text as the page shows it: the tree holds a code span's text as the code escaper wrote it."""
+    """*heading*'s text as the page shows it: the tree holds a code span's text as the code escaper wrote it, and
+    an entity or inline HTML as a placeholder the converter numbers across the page, which stands here for the raw
+    text it holds, so a heading has one name whatever comes before it."""
 
-    text = heading.text or ""
-    if heading.tag == "code":
+    return HTML_PLACEHOLDER_RE.sub(_stashed, _tree_text(heading))
+
+
+def _tree_text(element: Element) -> str:
+    text = element.text or ""
+    if element.tag == "code":
         text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-    return text + "".join(_heading_text(child) + (child.tail or "") for child in heading)
+    return text + "".join(_tree_text(child) + (child.tail or "") for child in element)
 
 
-def _link_candidates(text: str) -> dict[int, str]:
-    """Where in *text* a link's mark goes, in order, each with the kind of destination there."""
+def _stashed(placeholder: re.Match[str]) -> str:
+    """The raw HTML :func:`_link_converter`'s last reading stashed for *placeholder*."""
+
+    blocks = _link_converter().htmlStash.rawHtmlBlocks
+    index = int(placeholder[1])
+    return blocks[index] if index < len(blocks) and isinstance(blocks[index], str) else placeholder[0]
+
+
+def _unreferenced(text: str, *marks: re.Pattern[str]) -> str:
+    """*text* without the marks of *marks* the converter wrote as character references, as it writes a mail
+    autolink's address, so a heading holding one is named as the page without marks names it."""
+
+    def written(character: str) -> str:
+        return re.escape(f"{AMP_SUBSTITUTE}#{ord(character)};")
+
+    digits = "|".join(written(digit) for digit in "0123456789")
+    for mark in marks:
+        opening, closing = mark.pattern[0], mark.pattern[-1]
+        if f"#{ord(opening)};" in text:
+            text = re.sub(f"{written(opening)}(?:{digits})+{written(closing)}", "", text)
+    return text
+
+
+def _link_candidates(text: str, *, risky: bool = True) -> tuple[dict[int, str], set[int]]:
+    """Where in *text* a link's mark goes, in order, each with the kind of destination there, and which of those
+    marks can change how the site reads the page: one on the line below its ``](`` or ``]:``, where it can unmake a
+    quote marker, a heading or a list item; one in ``<...>``, where it can unmake an autolink or an HTML tag; and one
+    in ``()``, which a title the site cannot close cuts. With *risky* false, those places take no mark, and an
+    autolink one of them stood in takes its own.
+
+    A destination the page writes as a comment, ``<!--``, takes none: the site drops it, and a mark would keep it,
+    so the page would be read again for nothing."""
 
     # The scan reads a line break as published_lines writes it; each replacement keeps every offset.
     scanned = text.replace("\r\n", " \n").translate(dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n"))
     places: dict[int, str] = {}
+    changing: set[int] = set()
     # A mark before a < that opens no <destination>, as in ](<>), would change how the site reads it. Of
     # _DESTINATION's groups, the third and fourth read a definition's destination; the rest, raw HTML's.
     for pattern, groups, kind in ((_INLINE_DESTINATION, (1, 2), "inline"), (_DESTINATION, (3, 4), "reference")):
@@ -2360,6 +2443,8 @@ def _link_candidates(text: str) -> dict[int, str]:
             group = found.lastindex
             if group in groups and not (group == groups[1] and found[group][0] == "<"):
                 at = found.start(group)
+                if scanned.startswith("<!--", at - (group == groups[0])):
+                    continue
                 # A quoted definition's destination on the line below its colon, where that line is the definition's
                 # own quote prefix and nothing more, is the quote marker: a mark there would be the destination the
                 # site otherwise never reads. A `>` indented past that prefix is text the site may read as one.
@@ -2367,14 +2452,19 @@ def _link_candidates(text: str) -> dict[int, str]:
                     own = _QUOTE_PREFIX.match(scanned, found.start())[0].rstrip()
                     if own and scanned[scanned.rfind("\n", 0, at) + 1 :].partition("\n")[0].rstrip() == own:
                         continue
+                if group == groups[0] or "\n" in scanned[found.start() : at]:
+                    changing.add(at)
                 places[at] = kind
     for found in _EMPTY_DESTINATION.finditer(scanned):
         places[found.end()] = "inline"
+        changing.add(found.end())
+    if not risky:
+        places = {at: kind for at, kind in places.items() if at not in changing}
     for found in _AUTOLINK.finditer(scanned):
         # An autolink written as a destination, ](<https://...>), already has its mark.
         if found.start(found.lastindex) not in places:
             places[found.end(found.lastindex)] = "autolink"
-    return dict(sorted(places.items()))
+    return dict(sorted(places.items())), changing & places.keys()
 
 
 @lru_cache(maxsize=1)
