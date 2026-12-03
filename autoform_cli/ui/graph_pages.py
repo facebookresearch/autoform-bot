@@ -544,7 +544,8 @@ def _write_page(
 #: node, so it opens the book's root page as no fragment does.
 _MAP_HASH = (
     'var p=new URLSearchParams(location.hash.slice(1)),id=p.get("result");'
-    'if(!id&&(id=p.get("part"))){var cut=id.indexOf("/~");if(cut>=0)id=id.slice(0,cut);if(/^(?:region:|~)/.test(id))id="";}'
+    'if(!id&&(id=p.get("part"))){var cut=id.indexOf("/~");if(cut>=0)id=id.slice(0,cut);'
+    'if(/^(?:region:|~)/.test(id))id="";}'
     'if(id)to.hash=new URLSearchParams({node:id}).toString();'
 )
 

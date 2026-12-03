@@ -577,8 +577,9 @@ def _render_pages(
 
     # Pages written since, such as a milestone's, join the book here.
     book_pages = _book_page_order(blueprint, destination, graph, walk)
-    graph_pages.write_moved(destination / STRUCTURE_PAGE, destination / graph_pages.book_contents(graph), "Structure")
-    graph_pages.write_moved(destination / MAP_PAGE, destination / graph_pages.book_contents(graph), "Project map", map_hash=True)
+    book_home = destination / graph_pages.book_contents(graph)
+    graph_pages.write_moved(destination / STRUCTURE_PAGE, book_home, "Structure")
+    graph_pages.write_moved(destination / MAP_PAGE, book_home, "Project map", map_hash=True)
     report.pages += 1
     notes = [
         relative
