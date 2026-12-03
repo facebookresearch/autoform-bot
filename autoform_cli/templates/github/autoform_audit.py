@@ -37,9 +37,10 @@ On a pull request the replay skips the root modules that a record of the last
 full replay on main covers: a module whose ``.olean`` digest, root imports,
 uses (the other root modules declaring a name it refers to) and pinned shared
 names are the record's, whose imports and uses the record covers too, and
-whose dependencies, toolchain and helper have the record's digest; anything
-but a theorem that two modules declare is covered in both or neither. Each run
-prints its own record; main's audit job uploads it.
+whose dependencies, toolchain and helper have the record's digest. A name two
+modules declare is covered in both or neither, and never in a module whose copy
+is not the one the build keeps, since a full replay checks only that one. Each
+run prints its own record; main's audit job uploads it.
 
 For every computable recursive definition, structural, well-founded, or
 ``partial``, Lean adds a partial copy ``NAME._unsafe_rec`` for the compiler to
@@ -1814,7 +1815,9 @@ digest covers. Its uses are the other root modules that declare a name its
 declarations refer to, every one of them for a name several declare, since
 crafted `.olean` bytes can refer to a name outside the module's imports. A module
 that refers to a name the build does not hold gets no digest, so no record covers
-it. -/
+it, and so does one holding a copy of a shared name other than the copy the build
+keeps: a full replay checks only the kept copy, and the other becomes the one a
+build keeps once the kept copy is gone. -/
 def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (Array ConstantInfo))
     (targetModules : List Name) (declarers : Std.HashMap Name (Array Name)) (digests : Std.HashMap Name String) :
     Array (Name × AutoformAuditReplayEntry) := Id.run do
@@ -1833,11 +1836,15 @@ def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (A
         imports := imports.insert imported.module
     let mut uses : Std.HashSet Name := {}
     let mut shared : Std.HashSet Name := {}
-    let mut dangling := false
+    let mut noDigest := false
     for info in data.constants do
+      let isKept (held : ConstantInfo) : Bool := held.levelParams == info.levelParams &&
+        held.type == info.type && held.value? (allowOpaque := true) == info.value? (allowOpaque := true)
+      if copies.contains info.name && !(env.find? info.name).any isKept then
+        noDigest := true
       for used in info.type.getUsedConstants ++ ((info.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[] do
         unless env.contains used do
-          dangling := true
+          noDigest := true
         if copies.contains used then
           shared := shared.insert used
         for holder in declarers.getD used #[] do
@@ -1845,32 +1852,16 @@ def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (A
             uses := uses.insert holder
     let pins := (autoformAuditSortNames shared).filterMap fun declName => (kept.get? declName).map (declName, ·)
     entries := entries.push (moduleName,
-      { digest := if dangling then "" else digests.getD moduleName "", imports := autoformAuditSortNames imports,
+      { digest := if noDigest then "" else digests.getD moduleName "", imports := autoformAuditSortNames imports,
         uses := autoformAuditSortNames uses, pins })
   return entries
 
-/-- For each name that more than one root module declares and that is not a
-theorem in every copy, the root modules that declare it. A theorem's proof
-matters to no check but the replay, so a covered module's copy can stand for an
-uncovered one's; anything else can matter to definitional equality, so its
-declarers are covered together or not at all. Lean refuses two copies of a
-definition on import, so this guards the copies it merges, such as identical
-`Prop`-valued axioms. -/
-def autoformAuditSharedGroups (env : Environment) (copies : Std.HashMap Name (Array ConstantInfo))
-    (targetModules : List Name) : Array (Array Name) := Id.run do
-  let moduleNames := env.header.moduleNames
-  let mut groups : Std.HashMap Name (Array Name) := {}
-  let mut moduleIdx := 0
-  for data in env.header.moduleData do
-    let moduleName := moduleNames[moduleIdx]!
-    moduleIdx := moduleIdx + 1
-    unless targetModules.contains moduleName do
-      continue
-    for declName in data.constNames do
-      if let some held := copies.get? declName then
-        unless held.all fun info => info matches .thmInfo _ do
-          groups := groups.insert declName ((groups.getD declName #[]).push moduleName)
-  return groups.fold (fun found _ declarers => found.push declarers) #[]
+/-- For each name that more than one root module declares, the root modules that
+declare it, which a record covers together or not at all. A full replay checks
+only the copy the build keeps, so a covered module's copy cannot stand for an
+uncovered one's: that one may be the copy kept, and unchecked. -/
+def autoformAuditSharedGroups (declarers : Std.HashMap Name (Array Name)) : Array (Array Name) :=
+  declarers.fold (fun found _ held => if held.size > 1 then found.push held else found) #[]
 
 /-- The root modules a record from main covers: a module whose digest, root
 imports, uses and pins are the record's, whose pinned root modules' digests are
@@ -1924,29 +1915,27 @@ def autoformAuditRecordJson (input : AutoformAuditReplayInput) (entries : Array 
 -- `Lean.Environment.replay` is deprecated from v4.34 in favor of the kernel
 -- environment's; it keeps one spelling for every supported toolchain.
 set_option linter.deprecated false in
-/-- Send every root constant through the kernel again, on top of a fresh import
-of the other modules, and throw `failure` if the kernel rejects one. The axiom
-walk trusts whatever the oleans hold, and a root `run_cmd` can add a declaration
-with kernel checking off. Call this last: replaying a constant that reaches
-`Lean.reduceBool` or `Lean.reduceNat` runs compiled project code, and the axiom
-check refuses every such constant, since both depend on `Lean.trustCompiler`. -/
+/-- Send every root constant through the kernel again, on top of a fresh import of
+the other modules, throw `failure` if the kernel rejects one, and return this
+run's record. The axiom walk trusts whatever the oleans hold, and a root
+`run_cmd` can add a declaration with kernel checking off. Call this last:
+replaying a constant that reaches `Lean.reduceBool` or `Lean.reduceNat` runs
+compiled project code, and the axiom check refuses every such constant, since
+both depend on `Lean.trustCompiler`. -/
 def autoformAuditKernelReplay (env : Environment) (targetModules : List Name) (isRoot : Name → Bool)
     (copies : Std.HashMap Name (Array ConstantInfo)) (replay : AutoformAuditReplayInput)
-    (failure : MessageData) : CommandElabM Unit := do
+    (failure : MessageData) : CommandElabM String := do
   let moduleNames := env.header.moduleNames
   let declarers := autoformAuditRootDeclarers env targetModules
   let entries := autoformAuditReplayEntries env copies targetModules declarers replay.digests
-  let covered := autoformAuditCovered replay entries (autoformAuditSharedGroups env copies targetModules)
+  let covered := autoformAuditCovered replay entries (autoformAuditSharedGroups declarers)
   -- A module a record covers loads with the others, unchecked; it imports only
   -- modules outside the root package and other covered modules.
   let baseImports := moduleNames.filterMap fun moduleName =>
     if targetModules.contains moduleName && !covered.contains moduleName then none
     else some ({ module := moduleName } : Import)
-  -- What a covered module declares is in `base` already. A theorem an uncovered
-  -- module states too goes in with the covered copy: Lean accepted the two copies
-  -- as one statement, and a full replay on main checked the covered copy; the
-  -- other copy's proof goes unchecked. Anything else two modules declare is
-  -- covered in all of them or in none.
+  -- What a covered module declares is in `base` already, and every other root
+  -- module that declares it is covered too.
   let heldByCovered (declName : Name) : Bool := (declarers.getD declName #[]).any covered.contains
   let mut rootConstants : Std.HashMap Name ConstantInfo := {}
   for (declName, info) in env.constants do
@@ -1965,7 +1954,7 @@ def autoformAuditKernelReplay (env : Environment) (targetModules : List Name) (i
     logInfo m!"kernel replay: all {rootModules} root module(s) replayed"
   else
     logInfo m!"kernel replay: {rootModules - covered.size} root module(s) replayed, {covered.size} covered by main's record of a full replay"
-  logInfo m!"replay record: {autoformAuditRecordJson replay entries}"
+  return autoformAuditRecordJson replay entries
 
 /-- The strict audit of the modules in `moduleJson`. Every root-package
 declaration must be safe and depend on no axiom but `propext`,
@@ -2058,7 +2047,9 @@ def autoformAuditStrict (moduleJson tableJson replayJson : String) : CommandElab
   unless badSafety.isEmpty && badAxioms.isEmpty && errors.isEmpty do
     logInfo m!"kernel replay of the root package skipped: it runs once every other check passes"
     throwError "root-package declarations failed the kernel-trust audit"
-  autoformAuditKernelReplay env targetModules isRoot copies replay "root-package declarations failed the kernel-trust audit"
+  let record ← autoformAuditKernelReplay env targetModules isRoot copies replay "root-package declarations failed the kernel-trust audit"
+  -- The audit step keeps the record only from the line just before the success line.
+  logInfo m!"replay record: {record}"
   logInfo m!"kernel trust clean ({checked} root-package declaration(s) audited)"
 
 /-- The open-statement audit of the modules in `moduleJson`. The strict audit's
@@ -2228,9 +2219,11 @@ def autoformAuditOpen (moduleJson articleJson replayJson : String) : CommandElab
     throwError "root-package declarations failed the open-statement audit"
   -- The replay names only the first declaration it rejects, so after a failure
   -- no article gets a line that reads as a clean result.
-  autoformAuditKernelReplay env targetModules isRoot copies replay "root-package declarations failed the open-statement audit"
+  let record ← autoformAuditKernelReplay env targetModules isRoot copies replay "root-package declarations failed the open-statement audit"
   for line in statusLines do
     logInfo line
+  -- The audit step keeps the record only from the line just before the success line.
+  logInfo m!"replay record: {record}"
   logInfo m!"kernel trust clean except declared open statements ({roots.size} root-package declaration(s) audited; {openCount} open statement(s), {conditionalCount} conditional declaration(s))"
 """
 

@@ -139,7 +139,7 @@ and the release `lean-toolchain` names, a fork's included.
 On pull requests, a root module whose bytes, root imports, used root modules
 and dependencies match main's last full replay (each push and weekly; artifact
 `autoform-replay-record`) is not replayed; a `lakefile.lean` project replays in
-full. Of a theorem two modules state, only the covered copy's proof is checked.
+full. Modules that declare one name replay together, always if copies differ.
 
 `autoform init` writes `.github/CODEOWNERS.autoform.example`, to put changes to
 the policy and `.github/` in front of an owner; it stops no code on the runner.

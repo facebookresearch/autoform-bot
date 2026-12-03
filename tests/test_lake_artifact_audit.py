@@ -2516,6 +2516,8 @@ def test_open_probe_accepts_declared_open_statements_and_reductions(
     assert "; 2 open statement(s), 1 conditional declaration(s))" in output
     assert "kernel trust clean (" not in output
     assert _ends_with_the_success_line(audited.stdout), audited.stdout
+    # The audit step keeps the record only from the line before the success line, after every status line.
+    assert audited.stdout.splitlines()[-2].startswith("replay record: "), audited.stdout
 
 
 @pytest.mark.parametrize(
@@ -3620,11 +3622,21 @@ def test_helper_cli_replay_form(repo_root: Path, tmp_path: Path) -> None:
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
 @pytest.mark.parametrize(
-    ("event", "lakefile"), [("push", False), ("schedule", False), ("pull_request", False), ("push", True)]
+    ("event", "lakefile", "after"),
+    [
+        ("push", False, ""),
+        ("schedule", False, ""),
+        ("pull_request", False, ""),
+        ("push", True, ""),
+        # A line between the record and the success line, as project text could print: nothing is kept.
+        ("push", False, "sorry-free: Fixture.t [t]\n"),
+    ],
 )
-def test_audit_step_keeps_the_probe_s_record_only_on_main(tmp_path: Path, event: str, lakefile: bool) -> None:
+def test_audit_step_keeps_the_probe_s_record_only_on_main(
+    tmp_path: Path, event: str, lakefile: bool, after: str
+) -> None:
     record = '{"format":1,"dependencies":"d","modules":[]}'
-    probe_output = f"kernel replay: all 1 root module(s) replayed\nreplay record: {record}\n{_CLEAN}"
+    probe_output = f"kernel replay: all 1 root module(s) replayed\nreplay record: {record}\n{after}{_CLEAN}"
     if lakefile:
         _write(tmp_path / "project" / "lakefile.lean", "-- project code\n")
     # A file an earlier step left where the record goes is not uploaded.
@@ -3633,7 +3645,7 @@ def test_audit_step_keeps_the_probe_s_record_only_on_main(tmp_path: Path, event:
 
     assert result.returncode == 0, result.stdout + result.stderr
     kept = runner_temp / "autoform-replay-record-out" / "record.json"
-    if event == "pull_request" or lakefile:
+    if event == "pull_request" or lakefile or after:
         assert not kept.exists()
     else:
         assert kept.read_text(encoding="utf-8") == record + "\n"
@@ -3765,6 +3777,7 @@ def test_a_record_lets_the_replay_skip_only_the_modules_it_covers(
     assert full.returncode == 0, full.stdout + full.stderr
     assert "kernel replay: all 3 root module(s) replayed" in full.stdout
     assert _ends_with_the_success_line(full.stdout), full.stdout
+    assert full.stdout.splitlines()[-2].startswith("replay record: "), full.stdout
     record = _printed_record(full.stdout)
     entries = {".".join(name): entry for name, entry in record["modules"]}
     assert set(entries) == {"Fixture.A", "Fixture.B", "Fixture.C"}
@@ -3776,6 +3789,8 @@ def test_a_record_lets_the_replay_skip_only_the_modules_it_covers(
     # B refers to Fixture.two, which A and C both declare, so it uses both.
     assert entries["Fixture.B"]["uses"] == [["Fixture", "A"], ["Fixture", "C"]]
     assert entries["Fixture.A"]["uses"] == entries["Fixture.C"]["uses"] == []
+    # A's copy of Fixture.two is C's, term for term, so the replay of C's copy checked A's too.
+    assert entries["Fixture.A"]["digest"] and entries["Fixture.C"]["digest"]
 
     def replayed(record: dict[str, object]) -> str:
         audited, _ = _replay_audit(helper, replay_project, record)
@@ -3786,11 +3801,11 @@ def test_a_record_lets_the_replay_skip_only_the_modules_it_covers(
 
     covered = "kernel replay: {} root module(s) replayed, {} covered by main's record of a full replay"
     assert replayed(record) == covered.format(0, 3)
-    # A changed module is replayed with every root module that imports it.
-    assert replayed(_with_entry(record, "Fixture.A", digest="0" * 64)) == covered.format(2, 1)
+    # A changed module is replayed with every root module that imports it, and with every other root
+    # module that declares one of its names: A and C both declare Fixture.two.
+    assert replayed(_with_entry(record, "Fixture.A", digest="0" * 64)) == covered.format(3, 0)
     assert replayed(_with_entry(record, "Fixture.B", imports=[])) == covered.format(1, 2)
-    # B also rests on C's copy of Fixture.two, the one the build keeps, so a change to C reaches B.
-    assert replayed(_with_entry(record, "Fixture.C", digest="0" * 64)) == covered.format(2, 1)
+    assert replayed(_with_entry(record, "Fixture.C", digest="0" * 64)) == covered.format(3, 0)
     assert replayed(_with_entry(record, "Fixture.B", pins=[])) == covered.format(1, 2)
     # Other dependencies, toolchain or helper: no module is covered.
     assert replayed({**record, "dependencies": "0" * 64}) == covered.format(3, 0)
@@ -3897,9 +3912,8 @@ def test_a_symbolic_link_on_the_search_path_leaves_no_record_matching(helper: Mo
 def test_a_definition_two_modules_declare_never_reaches_a_partial_replay(
     helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    # A theorem stated in two modules may be replayed from one copy; a definition's value can matter to
-    # definitional equality, so a record never covers one declarer without the other. Lean refuses the
-    # two copies on import before any replay.
+    # A record never covers one declarer of a name without the other. Lean refuses two copies of a
+    # definition on import before any replay.
     if not _REAL_LEAN:
         pytest.skip("needs lake and the fixture's Lean toolchain")
     project = tmp_path_factory.mktemp("replay-def") / "project"
@@ -4000,6 +4014,76 @@ def test_a_constant_an_uncovered_module_declares_is_replayed_whatever_its_name(
     output = audited.stdout + audited.stderr
     assert audited.returncode != 0, output
     assert "while replaying declaration 'Fixture.h._boxed'" in output
+
+
+# Fixture.t of type True, with a proof of type Nat, added with kernel checking off.
+_UNCHECKED_T = """import Lean.Elab.Command
+
+open Lean Elab Command
+
+set_option debug.skip""" + """KernelTC true in
+run_cmd liftCoreM <| addDecl (.thmDecl
+  { name := `Fixture.t, levelParams := [], type := mkConst ``True, value := mkNatLit 0 })
+"""
+
+
+def _build_roots(project: Path, roots: list[str], files: dict[str, str], archive: str) -> tuple[Path, Path]:
+    """Write *files* into *project*, build its library of *roots* and pack it as *archive*."""
+
+    _write(project / "lean-toolchain", _TOOLCHAIN)
+    _write(
+        project / "lakefile.toml",
+        'name = "Fixture"\ndefaultTargets = ["Fixture"]\n\n[[lean_lib]]\nname = "Fixture"\n'
+        f"roots = {json.dumps(roots)}\n",
+    )
+    for path, source in files.items():
+        _write(project / path, source)
+    built = _run(project, "lake", "build")
+    assert built.returncode == 0, built.stdout + built.stderr
+    packed = _run(project, "lake", "pack", str(project / archive))
+    assert packed.returncode == 0, packed.stdout + packed.stderr
+    return project, project / archive
+
+
+def test_a_record_never_covers_a_copy_main_s_replay_did_not_check(
+    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    project = tmp_path_factory.mktemp("replay-unkept") / "project"
+    roots = ["Fixture.A", "Fixture.C"]
+    proved = "theorem Fixture.t : True := trivial\ntheorem Fixture.c : True := trivial\n"
+    main = _build_roots(project, roots, {"Fixture/A.lean": _UNCHECKED_T, "Fixture/C.lean": proved}, "main.tgz")
+    # Lean keeps C's copy of Fixture.t, the later one, so the full replay checks only that copy.
+    full, _ = _replay_audit(helper, main, None)
+    assert full.returncode == 0, full.stdout + full.stderr
+    entries = {".".join(name): entry for name, entry in _printed_record(full.stdout)["modules"]}
+    assert entries["Fixture.A"]["digest"] == ""
+    assert entries["Fixture.C"]["digest"]
+    # Once C stops stating Fixture.t, A's copy is the one the build keeps, and it is replayed.
+    pull = _build_roots(project, roots, {"Fixture/C.lean": "theorem Fixture.c : True := trivial\n"}, "pull.tgz")
+    audited, _ = _replay_audit(helper, pull, _printed_record(full.stdout))
+    output = audited.stdout + audited.stderr
+    assert audited.returncode != 0, output
+    assert "while replaying declaration 'Fixture.t'" in output
+
+
+def test_a_new_copy_of_a_covered_theorem_is_replayed_with_the_covered_one(
+    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    project = tmp_path_factory.mktemp("replay-new-copy") / "project"
+    proved = {"Fixture/C.lean": "theorem Fixture.t : True := trivial\ntheorem Fixture.c : True := trivial\n"}
+    main = _build_roots(project, ["Fixture.C"], proved, "main.tgz")
+    full, _ = _replay_audit(helper, main, None)
+    assert full.returncode == 0, full.stdout + full.stderr
+    # A pull request adds Z, whose copy of Fixture.t Lean keeps, being the later one: C is replayed with Z.
+    pull = _build_roots(project, ["Fixture.C", "Fixture.Z"], {"Fixture/Z.lean": _UNCHECKED_T}, "pull.tgz")
+    audited, _ = _replay_audit(helper, pull, _printed_record(full.stdout))
+    output = audited.stdout + audited.stderr
+    assert audited.returncode != 0, output
+    assert "while replaying declaration 'Fixture.t'" in output
 
 
 def test_a_record_the_probe_cannot_read_means_a_full_replay(
