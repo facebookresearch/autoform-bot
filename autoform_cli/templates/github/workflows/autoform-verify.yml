@@ -520,10 +520,10 @@ jobs:
           # Push and weekly runs replay every root module, so their record is one
           # a later pull request may trust.
           event="${GITHUB_EVENT_NAME:-}"
-          if { [ "$event" = push ] || [ "$event" = schedule ]; } && [ ! -e lakefile.lean ]; then
+          if { [ "$event" = push ] || [ "$event" = schedule ]; } && [ ! -e lakefile.lean ] \
+            && line="$(grep '^replay record: ' "$output" | tail -n 1)" && [ -n "$line" ]; then
             mkdir -p "$RUNNER_TEMP/autoform-replay-record-out"
-            grep '^replay record: ' "$output" | tail -n 1 | cut -c 16- \
-              > "$RUNNER_TEMP/autoform-replay-record-out/record.json"
+            printf '%s\n' "${line#replay record: }" > "$RUNNER_TEMP/autoform-replay-record-out/record.json"
           fi
 
       # Thirty days: every push to main and the weekly run upload a new one.

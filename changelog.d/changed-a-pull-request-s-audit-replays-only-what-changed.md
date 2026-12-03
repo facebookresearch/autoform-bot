@@ -7,4 +7,4 @@
   weekly run, and its audit job uploads the record as the
   `autoform-replay-record` artifact. A project with a `lakefile.lean` replays
   in full and keeps no record. Every other check still runs on every module
-  (#PRNUM).
+  (#854).

@@ -459,7 +459,7 @@ def autoformAuditReplayEntries (env : Environment) (copies : Std.HashMap Name (A
         imports := imports.insert imported.module
     let mut shared : Std.HashSet Name := {}
     for info in data.constants do
-      for used in info.getUsedConstants do
+      for used in info.type.getUsedConstants ++ ((info.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[] do
         if copies.contains used then
           shared := shared.insert used
     let pins := (autoformAuditSortNames shared).filterMap fun declName =>

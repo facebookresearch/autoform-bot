@@ -700,7 +700,10 @@ def test_the_generated_verify_workflow_only_reads_the_repository(tmp_path: Path)
     verify = yaml.safe_load((tmp_path / ".github/workflows/autoform-verify.yml").read_text(encoding="utf-8"))
 
     assert verify["permissions"] == {"contents": "read"}
-    assert [name for name, job in verify["jobs"].items() if "permissions" in job] == []
+    # The audit job also reads Actions, to find main's replay record.
+    assert {name: job["permissions"] for name, job in verify["jobs"].items() if "permissions" in job} == {
+        "audit": {"contents": "read", "actions": "read"}
+    }
 
 
 def test_generated_ci_pins_the_checkout_that_scaffolded_it(

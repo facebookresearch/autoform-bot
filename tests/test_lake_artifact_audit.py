@@ -1110,8 +1110,9 @@ def test_workflows_audit_open_statements_only_when_the_roadmap_allows_them() -> 
     assert 'policy="$(python3 -I .github/autoform_audit.py --policy blueprint)"' in text
     assert 'if [ "$policy" = "allowed" ]; then' in text
     assert "autoform work assumptions blueprint --json > \"$contract\"" in text
-    assert 'python3 -I .github/autoform_audit.py --unpack "$unpacked" --open-statements "$contract"' in text
-    assert 'python3 -I .github/autoform_audit.py --unpack "$unpacked" --targets "$contract"' in text
+    helper = 'python3 -I .github/autoform_audit.py --unpack "$unpacked" "${replay[@]}"'
+    assert f'{helper} --open-statements "$contract"' in text
+    assert f'{helper} --targets "$contract"' in text
     # Both policies need the contract, so it is written before the branch.
     assert text.index("autoform work assumptions") < text.index('if [ "$policy" = "allowed" ]; then')
 
@@ -3642,7 +3643,7 @@ def test_the_audit_job_reads_records_on_pull_requests_and_keeps_them_from_main()
     # PyYAML reads the `on` key as True.
     triggers = workflow[True]
     assert set(triggers) == {"pull_request", "push", "schedule"}
-    assert workflow["concurrency"]["group"] == "autoform-verify-${ github.event_name }-${ github.ref }"
+    assert workflow["concurrency"]["group"] == "autoform-verify-$ github.event_name -$ github.ref "
     audit = workflow["jobs"]["audit"]
     assert audit["permissions"] == {"contents": "read", "actions": "read"}
     assert "permissions" not in workflow["jobs"]["compile"]
