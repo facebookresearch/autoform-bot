@@ -6347,7 +6347,8 @@ def test_an_old_address_loaded_directly_keeps_its_fragment_while_the_book_page_i
     assert held, "the stub never asked for the book page"
     held.pop().continue_()
     page.wait_for_url(f"{site_url}/{new}")
-    _ready_site(page)
+    # The book mounts the page's reading; a list view keeps the map hidden, so the map is not waited for.
+    playwright.expect(page.locator(".bp-reading-body > .bp-reading-source")).to_have_count(1)
 
 
 @pytest.mark.parametrize("width", (390, 1000, 1440))

@@ -230,7 +230,7 @@ def test_prose_only_leaf_article_remains_a_book_page(tmp_path: Path) -> None:
 
     epilogue = (output / "wiki/epilogue.md").read_text(encoding="utf-8")
     assert "Closing prose." in epilogue
-    assert "(roadmap/epilogue.md)" in (output / "SUMMARY.md").read_text(encoding="utf-8")
+    assert "(wiki/epilogue.md)" in (output / "SUMMARY.md").read_text(encoding="utf-8")
 
 
 def test_same_named_leaf_slots_are_scoped_to_their_container(tmp_path: Path) -> None:
@@ -371,7 +371,7 @@ def test_dependency_map_legends_leave_out_containers(tmp_path: Path) -> None:
     view = project_view(graph, derive(graph))
     assert sum(node.item_count for node in view.nodes) == 1
     assert [pair for node in view.nodes for pair in node.status_counts] == [("can_state", 1)]
-    for page in ("dependencies.md", "dependencies/full.md"):
+    for page in ("dependencies.html", "dependencies/full.html"):
         rendered = (output / page).read_text(encoding="utf-8")
         assert 'class="bp-legend-count"' not in rendered
     standalone = tmp_path / "standalone"

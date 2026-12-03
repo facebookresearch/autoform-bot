@@ -374,7 +374,7 @@ def test_small_and_large_chapters_use_the_same_json_payload(
 
     render_site(blueprint, tmp_path / "out")
 
-    page = (tmp_path / "out/dependencies/chapters/large.md").read_text(encoding="utf-8")
+    page = (tmp_path / "out/dependencies/chapters/large.html").read_text(encoding="utf-8")
     assert 'data-page-href="../../wiki/large/index.html"' in page
     assert "data-graph-src" not in page
     assert "```mermaid" not in page
@@ -416,23 +416,23 @@ def test_the_book_publishes_under_wiki_and_its_old_addresses_only_redirect(tmp_p
     out = tmp_path / "out"
     chapter = (out / "wiki/README.md").read_text(encoding="utf-8")
 
-    assert [path.relative_to(out).as_posix() for path in (out / "wiki").rglob("*")] == ["wiki/index.html"]
+    assert [path.relative_to(out).as_posix() for path in (out / "roadmap").rglob("*")] == ["roadmap/index.html"]
     for stub in out.rglob("*.html"):
         assert not stub.with_suffix(".md").exists(), stub
         assert not (stub.name == "index.html" and (stub.parent / "README.md").exists()), stub
     assert not [warning for warning in report.warnings if "itself, so the site leaves this" in warning]
     manifest = json.loads((out / PUBLICATION_MANIFEST).read_text(encoding="utf-8"))
-    assert {"wiki/index.html", "wiki/README.md", "dependencies.html", "structure.html"} <= set(manifest["files"])
+    assert {"roadmap/index.html", "wiki/README.md", "dependencies.html", "structure.html"} <= set(manifest["files"])
     assert manifest["inventory"]["published"]["roadmap/README.md"] == "wiki/index.html"
     assert manifest["inventory"]["published"]["roadmap/top.md"] == "wiki/index.html#top"
     graph = load_graph(project / "blueprint")
     published = set(site_files_module._published_paths(graph))
-    assert {"wiki/index.html", "wiki/README.md", "dependencies.html", "structure.html"} <= published
+    assert {"roadmap/index.html", "wiki/README.md", "dependencies.html", "structure.html"} <= published
     assert {path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file()} - published <= {
         "README.md", "coverage/README.md"
     }
     written_over = set(site_files_module._site_paths(graph))
-    assert "roadmap/README.md" in written_over and not {"wiki/index.html", "wiki/README.md"} & written_over
+    assert "roadmap/README.md" in written_over and not {"roadmap/index.html", "wiki/README.md"} & written_over
     summary = (out / "SUMMARY.md").read_text(encoding="utf-8")
     assert "Markdown source" not in summary
     assert summary.startswith("---\nsearch:\n  exclude: true\n---\n")
@@ -447,7 +447,7 @@ def test_a_stub_names_its_book_page_in_its_link_canonical_refresh_and_script(tmp
     _render(tmp_path)
     out = tmp_path / "out"
     for relative, href, title in (
-        ("wiki/index.html", "../wiki/index.html", "Roadmap"),
+        ("roadmap/index.html", "../wiki/index.html", "Roadmap"),
         ("dependencies.html", "wiki/index.html", "Dependency explorer"),
         ("dependencies/full.html", "../wiki/index.html", "Dependency explorer"),
         ("structure.html", "wiki/index.html", "Structure"),
@@ -475,7 +475,7 @@ def test_a_stub_names_its_book_page_in_its_link_canonical_refresh_and_script(tmp
 
 
 @pytest.mark.parametrize("folder", ["wiki", "Wiki"])
-def test_an_authored_wiki_folder_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str], folder: str) -> None:
+def test_an_authored_wiki_folder_is_refused(tmp_path: Path, folder: str) -> None:
     """The book publishes under wiki/, so check names an authored wiki/ folder,
     in any case, as a stop, and render refuses it."""
     project = _project(tmp_path)
@@ -487,8 +487,8 @@ def test_an_authored_wiki_folder_is_refused(tmp_path: Path, capsys: pytest.Captu
         else "refusing blueprint path Wiki: it differs only in case from the generated wiki"
     )
 
-    assert main(["check", str(project / "blueprint")]) == 0
-    assert expected in capsys.readouterr().out
+    issues = render_module.publication_issues(load_graph(project / "blueprint"), project / "blueprint")
+    assert any(expected in issue and issue.endswith("autoform render stops until this is fixed") for issue in issues)
     with pytest.raises(PublicationError) as refused:
         render_site(project / "blueprint", tmp_path / "out", lean_root=project)
     assert any(expected in issue for issue in refused.value.issues)
@@ -827,7 +827,7 @@ def _overview_rows() -> dict[str, dict[str, object]]:
     *(pytest.param(_OVERVIEW + f"- [Topic D]({written})\n",
                    {"chapter/d": {"kind": "scope", "title": "Topic D", "result": False, "scope": "chapter/d",
                                   "parent": "chapter", "navigation": None,
-                                  "route": f"../wiki/chapter/{route}/index.html"}},
+                                  "route": f"../roadmap/chapter/{route}/index.html"}},
                    True, id=name)
       for name, written, route in [("space_path", "<d d/README.md>", "d%20d"),
                                    ("accented_path", "café/README.md", "caf%C3%A9")]),
@@ -5636,7 +5636,7 @@ def test_implementation_notes_stay_out_of_the_published_wiki(tmp_path: Path) -> 
 
     assert not (tmp_path / "out/.implementation-notes").exists()
     assert (tmp_path / "out/agents.md").is_file()
-    assert ".implementation-notes" not in (tmp_path / "out/structure.md").read_text(
+    assert ".implementation-notes" not in (tmp_path / "out/structure.html").read_text(
         encoding="utf-8"
     )
     assert publication_source_revision(blueprint) == with_public_page
@@ -6928,7 +6928,7 @@ def test_the_hierarchical_explorer_indexes_nodes_without_a_full_graph(tmp_path: 
         for node_id in ("base", "top")
     }
     assert len(set(pages.values())) == 1
-    assert pages["base"] == destination / "dependencies/chapters/roadmap.html"
+    assert pages["base"] == destination / "dependencies/chapters/roadmap.md"
     assert not (destination / "dependencies/nodes").exists()
     index = json.loads((destination / "dependencies/index.json").read_text(encoding="utf-8"))
     assert index["schema"] == "autoform-dag-search/v1"

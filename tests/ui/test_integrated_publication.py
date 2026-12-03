@@ -104,7 +104,7 @@ def test_complete_book_content_and_authoritative_cards_survive_without_javascrip
 
     render.render_site(blueprint, output, lean_root=project)
 
-    for relative in ("README.md", "roadmap/README.md", "roadmap/chapter/README.md", "roadmap/chapter/note.md", f"roadmap/{group}/README.md"):
+    for relative in ("README.md", "wiki/README.md", "wiki/chapter/README.md", "wiki/chapter/note.md", f"wiki/{group}/README.md"):
         tree = _tree(output / relative)
         assert len(_class(tree, "bp-explorer-page")) == 1
         (reading,) = _class(tree, "bp-reading-source")
@@ -173,17 +173,17 @@ def test_each_page_first_paints_the_books_frame_with_the_trail_its_first_commit_
     # the project on a page outside a topic.
     assert first_paint("README.md", 0) == ([("Home", None, "page")], [], "Browse")
     # A topic's page says which topic it is only while its address names one of its statements, as the book does.
-    assert first_paint("roadmap/README.md", 1) == (
+    assert first_paint("wiki/README.md", 1) == (
         [("Home", "../index.html", None), ("All mathematics", None, "page")],
         [("← All mathematics", "index.html", "")], "Browse",
     )
-    assert first_paint("roadmap/chapter/README.md", 2) == (
+    assert first_paint("wiki/chapter/README.md", 2) == (
         [("Home", "../../index.html", None), ("All mathematics", "../index.html", None),
          ("Operator theory", None, "page")],
         [("← Operator theory", "index.html", "")], "Browse",
     )
     # A page in a topic links its topic in the trail and above its reading.
-    assert first_paint("roadmap/chapter/note.md", 2) == (
+    assert first_paint("wiki/chapter/note.md", 2) == (
         [
             ("Home", "../../index.html", None), ("All mathematics", "../index.html", None),
             ("Operator theory", "index.html", None), ("A mathematical note", None, "page"),
@@ -191,7 +191,7 @@ def test_each_page_first_paints_the_books_frame_with_the_trail_its_first_commit_
         [("← Operator theory", "index.html", None)], "Browse",
     )
     # A transparent group stands for its topic in the trail, as the book's trail flattens it.
-    assert first_paint(f"roadmap/{group}/README.md", 3) == (
+    assert first_paint(f"wiki/{group}/README.md", 3) == (
         [("Home", "../../../index.html", None), ("All mathematics", "../../index.html", None),
          ("Operator theory", "../index.html", None)],
         [("← Operator statements", "index.html", "")], "Statements",
@@ -228,18 +228,18 @@ def test_a_pages_frame_holds_the_trail_of_each_statement_address_and_the_marks_i
         ]
 
     # A transparent group's statements: Home and the topics, as on the page, then the statement's title.
-    assert statements(f"roadmap/{group}/README.md") == [
+    assert statements(f"wiki/{group}/README.md") == [
         ("Home", "../../../index.html", None, None), ("All mathematics", "../../index.html", None, None),
         ("Operator theory", "../index.html", None, None),
         ("Base", None, "page", "base"), ("Main theorem", None, "page", "main"),
     ]
     # A statement on its topic's own page links that topic too, as the book does once the address names it.
-    assert statements("roadmap/chapter/library/README.md") == [
+    assert statements("wiki/chapter/library/README.md") == [
         ("Home", "../../../index.html", None, None), ("All mathematics", "../../index.html", None, None),
         ("Operator theory", "../index.html", None, None), ("Library inventory", "index.html", None, None),
         ("Inspected module", None, "page", "module"),
     ]
-    assert statements("roadmap/chapter/README.md") is None and statements("roadmap/chapter/note.md") is None
+    assert statements("wiki/chapter/README.md") is None and statements("wiki/chapter/note.md") is None
 
     index = json.loads((output / graph_pages.SEARCH_INDEX).read_text(encoding="utf-8"))
     records = {record["id"]: record for record in index["nodes"]}
@@ -260,9 +260,9 @@ def test_a_pages_frame_holds_the_trail_of_each_statement_address_and_the_marks_i
     # A topic is its own scope, and neither a source track nor a module's inventory. A page with no node of its own,
     # Home or the coverage page, has the roadmap for its place.
     assert {page: topic for page, topic in topics.items() if not page.startswith("dependencies/")} == {
-        "README.md": True, "coverage/README.md": True, "roadmap/README.md": True, "roadmap/chapter/README.md": True,
-        f"roadmap/{group}/README.md": True, "roadmap/chapter/note.md": False,
-        "roadmap/chapter/library/README.md": False,
+        "README.md": True, "coverage/README.md": True, "wiki/README.md": True, "wiki/chapter/README.md": True,
+        f"wiki/{group}/README.md": True, "wiki/chapter/note.md": False,
+        "wiki/chapter/library/README.md": False,
     }
     assert results == {node_id: records[node_id]["result"] for node_id in results}
     assert results == {f"{group}/base": True, f"{group}/main": True, "chapter/library/module": False}
@@ -350,7 +350,7 @@ def test_book_pages_ask_early_for_the_maps_script_style_and_index(tmp_path: Path
 
     render.render_site(project / "blueprint", output, lean_root=project)
 
-    for relative, depth in (("README.md", 0), (f"roadmap/{group}/README.md", 3)):
+    for relative, depth in (("README.md", 0), (f"wiki/{group}/README.md", 3)):
         tree = _tree(output / relative)
         (frame,) = _class(tree, "bp-book-frame")
         early = [link for link in tree.iter("link") if link.get("rel") == "preload"]
@@ -392,7 +392,8 @@ def test_routes_preserve_encoded_book_anchors_and_real_scope_metadata(tmp_path: 
         assert ("data_url" in record) == (record["kind"] == "scope")
         if record["kind"] == "scope":
             assert (index_path.parent / unquote(record["data_url"])).resolve().is_file()
-    alias = _tree(output / "dependencies/scopes" / f"{group}.md")
+    alias = html5lib.parse((output / "dependencies/scopes" / f"{group}.html").read_text(encoding="utf-8"),
+                           treebuilder="etree", namespaceHTMLElements=False)
     (viewer,) = _class(alias, "bp-dag-viewer")
     assert viewer.get("data-page-href") == "../../../wiki/Analysis%20%25%20caf%C3%A9/part-01/index.html"
     assert "This final sentence" not in "".join(alias.itertext())

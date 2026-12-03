@@ -985,7 +985,7 @@ def test_a_link_that_could_run_script_is_never_published(
     assert main(["check", str(blueprint)]) == 0
     out = capsys.readouterr().out
     assert re.search(rf"{re.escape(where)}: lines? \d+.*: links are not allowed to {scheme}: addresses", out), out
-    page = _published(_render(blueprint) / ("roadmap/README.md" if where in {"base", "roadmap"} else where))
+    page = _published(_render(blueprint) / ("wiki/README.md" if where in {"base", "roadmap"} else where))
     assert f'="{scheme}' not in page.lower()
 
 
@@ -1701,7 +1701,7 @@ def test_a_link_to_a_read_back_card_keeps_only_its_text(tmp_path: Path, capsys: 
     assert "The main result, as read back." in chapter
     assert not (site / "readbacks").exists()
     # Nor is a card a row of the vault's structure page.
-    assert "Main.md" not in (site / "structure.md").read_text(encoding="utf-8")
+    assert "Main.md" not in (site / "structure.html").read_text(encoding="utf-8")
 
 
 def test_a_chapter_shown_as_typed_keeps_its_statements_outside_the_block(
