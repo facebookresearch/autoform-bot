@@ -114,7 +114,7 @@ def test_complete_book_content_and_authoritative_cards_survive_without_javascrip
         assert reading.get("data-page-title")
         assert viewer.get("data-graph-src") and viewer.get("data-catalog-src") and viewer.get("data-page-href")
         assert viewer.get("data-scope-id")
-    tree = _tree(output / "roadmap" / group / "README.md")
+    tree = _tree(output / "wiki" / group / "README.md")
     (reading,) = _class(tree, "bp-reading-source")
     text = "".join(reading.itertext())
     assert explanation.strip() in text
@@ -126,7 +126,7 @@ def test_complete_book_content_and_authoritative_cards_survive_without_javascrip
     assert [(card.get("data-autoform-node-id"), _class(card, "bp-thmheading")[0].get("id")) for card in cards] == [
         (f"{group}/base", "base"), (f"{group}/main", "main"),
     ]
-    assert not (output / "roadmap" / group / "main.md").exists()
+    assert not (output / "wiki" / group / "main.md").exists()
     assert not _class(tree, "bp-context-link")
     assert before == {path.relative_to(blueprint): path.read_bytes() for path in blueprint.rglob("*.md")}
 
@@ -335,10 +335,10 @@ def test_each_pages_map_path_leads_where_the_maps_first_view_lands(tmp_path: Pat
     region = "region:Analysis"
     # Every other page, the home page and the roadmap's among them, opens the whole project and carries no path.
     assert {page: parts for page, parts in paths.items() if not page.startswith("dependencies/")} == {
-        "roadmap/chapter/README.md": [region, "chapter"], f"roadmap/{group}/README.md": [region, "chapter"],
-        "roadmap/chapter/note.md": [region, "chapter"], "roadmap/chapter/library/README.md": [region, "chapter"],
-        "roadmap/chapter/advanced/README.md": [region, "chapter", "chapter/advanced"],
-        "roadmap/second/README.md": [region, "second"], "roadmap/third/README.md": ["third"],
+        "wiki/chapter/README.md": [region, "chapter"], f"wiki/{group}/README.md": [region, "chapter"],
+        "wiki/chapter/note.md": [region, "chapter"], "wiki/chapter/library/README.md": [region, "chapter"],
+        "wiki/chapter/advanced/README.md": [region, "chapter", "chapter/advanced"],
+        "wiki/second/README.md": [region, "second"], "wiki/third/README.md": ["third"],
     }
 
 
@@ -377,7 +377,7 @@ def test_routes_preserve_encoded_book_anchors_and_real_scope_metadata(tmp_path: 
     records = {record["id"]: record for record in index["nodes"]}
     theorem = records[f"{group}/main"]
     assert theorem["result"] is True and records[f"{group}/base"]["result"] is True
-    assert theorem["route"] == "../roadmap/Analysis%20%25%20caf%C3%A9/part-01/index.html#main"
+    assert theorem["route"] == "../wiki/Analysis%20%25%20caf%C3%A9/part-01/index.html#main"
     assert "url" not in theorem and "data_url" not in theorem  # The route and the page's own graph cover both.
     assert records[group]["data_url"] == "scopes/Analysis%20%25%20caf%C3%A9/part-01.json"
     assert theorem["scope"] == group and type(theorem["parent"]) is int
@@ -394,7 +394,7 @@ def test_routes_preserve_encoded_book_anchors_and_real_scope_metadata(tmp_path: 
             assert (index_path.parent / unquote(record["data_url"])).resolve().is_file()
     alias = _tree(output / "dependencies/scopes" / f"{group}.md")
     (viewer,) = _class(alias, "bp-dag-viewer")
-    assert viewer.get("data-page-href") == "../../../roadmap/Analysis%20%25%20caf%C3%A9/part-01/index.html"
+    assert viewer.get("data-page-href") == "../../../wiki/Analysis%20%25%20caf%C3%A9/part-01/index.html"
     assert "This final sentence" not in "".join(alias.itertext())
     assert urlsplit(theorem["route"]).fragment == "main"
 
@@ -458,13 +458,13 @@ def test_emitted_result_ids_and_book_anchors_preserve_reserved_looking_prefixes(
 
     index = json.loads((output / graph_pages.SEARCH_INDEX).read_text(encoding="utf-8"))
     records = {record["id"]: record for record in index["nodes"]}
-    chapter = _tree(output / "roadmap/README.md")
+    chapter = _tree(output / "wiki/README.md")
     cards = {card.get("data-autoform-node-id"): card for card in _class(chapter, "bp-thmwrapper")}
     assert len({records[node_id]["route"] for node_id in ids}) == len(ids)
     for node_id in ids:
         record, card = records[node_id], cards[node_id]
         assert record["id"] == node_id and record["result"] is True
-        assert record["route"] == "../roadmap/index.html#" + _class(card, "bp-thmheading")[0].get("id")
+        assert record["route"] == "../wiki/index.html#" + _class(card, "bp-thmheading")[0].get("id")
         assert record["scope"] == "roadmap" and type(record["parent"]) is int
         assert index["nodes"][record["parent"]]["id"] == "roadmap"
         assert "url" not in record
@@ -483,13 +483,13 @@ def test_shared_style_is_planned_written_and_not_duplicated_in_pages(tmp_path: P
     assert style.read_text(encoding="utf-8") == dag_viewer._style()
     manifest = json.loads((output / render.PUBLICATION_MANIFEST).read_text(encoding="utf-8"))
     assert dag_viewer.STYLE_PATH in manifest["files"]
-    page = output / "roadmap" / group / "README.md"
+    page = output / "wiki" / group / "README.md"
     assert '<style data-autoform-dag-style>' not in page.read_text(encoding="utf-8")
     links = [element for element in _tree(page).iter("link") if element.get("data-autoform-dag-style") is not None]
     # The first paint's frame links the stylesheet, and so does the container that outlasts it.
     assert len(links) == 2
     # An old dependency page only redirects, so it loads no stylesheet.
-    assert "data-autoform-dag-style" not in (output / "dependencies.md").read_text(encoding="utf-8")
+    assert "data-autoform-dag-style" not in (output / "dependencies.html").read_text(encoding="utf-8")
     summary = (output / "SUMMARY.md").read_text(encoding="utf-8")
     assert "- Mathematics" in summary and "- Graph" not in summary
     assert "Dependency explorer" not in summary
@@ -500,6 +500,12 @@ def test_legacy_aliases_keep_exact_canonical_links_in_a_strict_mkdocs_build(tmp_
     from mkdocs.config import load_config
 
     project, group, _explanation = _project(tmp_path)
+    # Links to the old generated pages name Markdown no longer published; they go where their stubs send readers.
+    note = project / "blueprint/roadmap/chapter/note.md"
+    _write(note, note.read_text(encoding="utf-8") + (
+        "\nSee the [dependency view](../../dependencies.md), the [explorer](../../dependencies/full.md#node=chapter) "
+        "and the [structure](../../structure.md).\n"
+    ))
     output, built = tmp_path / "out", tmp_path / "site"
     render.render_site(project / "blueprint", output, lean_root=project)
     config = tmp_path / "mkdocs.yml"
@@ -512,14 +518,22 @@ def test_legacy_aliases_keep_exact_canonical_links_in_a_strict_mkdocs_build(tmp_
     # route is not a missing Markdown source file. Do not suppress warnings.
     mkdocs_build.build(load_config(config_file=str(config)))
 
+    published = (output / "wiki/chapter/note.md").read_text(encoding="utf-8")
+    assert "[dependency view](../README.md)" in published and "[structure](../README.md)" in published
+    assert "[explorer](../README.md#node=chapter)" in published
     for relative, href in (
-        ("dependencies.html", "roadmap/index.html"),
-        (f"dependencies/scopes/{group}.html", "../../../roadmap/chapter/part-01/index.html"),
+        ("dependencies.html", "wiki/index.html"),
+        (f"dependencies/scopes/{group}.html", "../../../wiki/chapter/part-01/index.html"),
+        ("structure.html", "wiki/index.html"),
+        ("roadmap/index.html", "../wiki/index.html"),
+        (f"roadmap/{group}/index.html", "../../../wiki/chapter/part-01/index.html"),
+        ("roadmap/chapter/note.html", "../../wiki/chapter/note.html"),
     ):
         tree = html5lib.parse((built / relative).read_text(encoding="utf-8"), treebuilder="etree", namespaceHTMLElements=False)
         (viewer,) = _class(tree, "bp-dag-viewer")
         assert viewer.get("data-page-href") == href and viewer.get("data-graph-src") is None
-        assert any(link.get("href") == href and "Continue to the mathematical page" in "".join(link.itertext()) for link in tree.iter("a"))
+        assert [link.get("href") for link in tree.iter("a")] == [href]
+        assert [link.get("href") for link in tree.iter("link") if link.get("rel") == "canonical"] == [href]
         # The site check reads only the link, so the script and the refresh are checked against it here.
         (script,) = [element for element in tree.iter("script") if "location.replace(" in (element.text or "")]
         assert json.loads(re.search(r'new URL\(("[^"]*"),location\.href\)', script.text)[1]) == href
@@ -527,6 +541,9 @@ def test_legacy_aliases_keep_exact_canonical_links_in_a_strict_mkdocs_build(tmp_
         assert refresh.get("content") == f"0; url={href}"
         assert (built / relative).parent.joinpath(href).resolve().is_file()
     assert not (built / "dependencies/full.json").exists()
+    # MkDocs copies the stubs as they are: they stay out of site search.
+    search = (built / "search/search_index.json").read_text(encoding="utf-8")
+    assert "has moved" not in search and "Moved:" not in search
 
 
 def test_unpublished_reading_and_route_data_never_enter_the_site(tmp_path: Path) -> None:
@@ -535,12 +552,12 @@ def test_unpublished_reading_and_route_data_never_enter_the_site(tmp_path: Path)
 
     render.render_site(project / "blueprint", output, lean_root=project)
 
-    assert not (output / "roadmap/private").exists()
+    assert not (output / "wiki/private").exists()
     assert not (output / "atlas.json").exists()
     index = json.loads((output / graph_pages.SEARCH_INDEX).read_text(encoding="utf-8"))
     assert not any(record["id"].startswith("private") for record in index["nodes"])
     assert "Secret area" not in json.dumps(index)
-    for page in (output / "roadmap").rglob("*.md"):
+    for page in (output / "wiki").rglob("*.md"):
         assert "PRIVATE_READING_MARKER" not in page.read_text(encoding="utf-8")
 
 

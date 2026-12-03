@@ -154,8 +154,8 @@ def test_an_articles_page_is_kept_over_another_page_at_its_url(tmp_path: Path) -
         ),
     ]
     assert (inventory["published"]["roadmap/README.md"], inventory["published"]["roadmap/guide.md"]) == (
-        "roadmap/index.html",
-        "roadmap/guide.html",
+        "wiki/index.html",
+        "wiki/guide.html",
     )
     assert (
         inventory["omitted"]["roadmap/index.markdown"]
@@ -203,8 +203,8 @@ def test_a_page_at_a_leafs_name_is_no_twin(tmp_path: Path) -> None:
 
     assert warnings == []
     assert (inventory["published"]["roadmap/result.md"], inventory["published"]["roadmap/result.markdown"]) == (
-        "roadmap/index.html#result",
-        "roadmap/result.html",
+        "wiki/index.html#result",
+        "wiki/result.html",
     )
 
 
