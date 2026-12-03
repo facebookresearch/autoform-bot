@@ -309,7 +309,7 @@ def test_a_marker_the_site_reads_as_a_destination_is_placed(text: str) -> None:
     assert [(link.href, link.kind) for link in site_links(text)] == [("", "reference")]
 
 
-@pytest.mark.xfail(strict=True, reason="known limit: only a line that is the definition's own quote prefix is skipped")
+# Only a line that is the definition's own quote prefix takes no mark; a deeper one is read again without it.
 @pytest.mark.parametrize(
     "text",
     [
@@ -317,7 +317,7 @@ def test_a_marker_the_site_reads_as_a_destination_is_placed(text: str) -> None:
         pytest.param("> See [x].\n>\n> [x]:\n>    >\n", id="inner-quote-marker"),
     ],
 )
-def test_an_empty_quote_deeper_than_the_definition_still_takes_a_mark(text: str) -> None:
+def test_an_empty_quote_deeper_than_the_definition_links_nothing(text: str) -> None:
     _assert_inert_and_placed(text, verbatim=False)
 
 
