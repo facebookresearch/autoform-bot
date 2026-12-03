@@ -539,7 +539,10 @@ class GitHub:
         self, repository: str, *, base: str, head: str, title: str, body: str, draft: bool = False
     ) -> tuple[int, str]:
         refuse_secrets(title, body)
-        payload: dict[str, object] = {"base": base, "head": head, "title": title, "body": body, "draft": draft}
+        payload: dict[str, object] = {"base": base, "head": head, "title": title, "body": body, "draft": draft,
+                                      # The branch is on the operator's fork and the loop builds and runs what
+                                      # it holds, so nobody but the operator may push to it.
+                                      "maintainer_can_modify": False}
         data = self.api(f"repos/{repository}/pulls", method="POST", body=payload)
         if not isinstance(data, dict) or not isinstance(data.get("number"), int):
             raise GitHubError("GitHub did not return the new pull request")

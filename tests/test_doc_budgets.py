@@ -34,7 +34,9 @@ BUDGETS = {
     "autoform_cli/reference/site.md": 114,
     "autoform_cli/reference/skeleton-and-review.md": 191,
     "autoform_cli/reference/validation-and-audit.md": 246,  # #193's credit rule; #485's list of captioned commands.
-    "autoform_cli/reference/work-loop.md": 328,  # Queue and review jobs, what they trust and refuse, the hand-in table.
+    # Queue and review jobs, what they trust and refuse, the hand-in table; how the agent and the checks are
+    # confined and what that does not promise, what a change may not touch, and which heads are built.
+    "autoform_cli/reference/work-loop.md": 385,
     "autoform_cli/reference/work.md": 125,
     "servers/README.md": 121,
     "skills/agent-review/SKILL.md": 63,

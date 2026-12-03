@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -19,9 +20,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import lean_probe
 from ..claims import ClaimBoard, ClaimTransportError, author_claim_key
-from . import gitops, prstate, verify
-from .agents import AgentRunner, AgentSpec, Price, Stopped, Usage, agent_env, confined, read_report
+from . import gitops, prstate, sandbox, verify, workspace
+from .agents import AgentRunner, AgentSpec, Price, Stopped, Usage, agent_env, check_env, confined, read_report
 from .github import GitHub, GitHubError, SecretError, refuse_secrets
 from .gitops import GitError
 from .profile import Profile
@@ -139,6 +141,16 @@ class Settings:
     co_author: bool = True
     labels: tuple[str, ...] = ()
     jobs: frozenset[str] = frozenset(JOBS)
+    #: Variables the operator asked to keep in the agent's environment (``--agent-env``).
+    agent_env_extra: tuple[str, ...] = ()
+    #: Paths the operator asked to leave the agent inside its sandbox (``--agent-path``).
+    agent_paths: tuple[Path, ...] = ()
+    #: The operator chose to run the checks with no sandbox (``--unconfined-checks``).
+    unconfined_checks: bool = False
+    #: The operator chose to run the agent with no sandbox (``--unconfined-agent``).
+    unconfined_agent: bool = False
+    #: The operator chose to build a head this state directory has no record of pushing.
+    allow_unrecorded_heads: bool = False
     started: float = field(default_factory=time.time)
 
 
@@ -248,16 +260,32 @@ class Worker:
         self.state = state
         self.github = github
         self.env = dict(os.environ if env is None else env)
-        scratch = state.worker_dir() / "scratch"
+        # Three roots. `loop` is the loop's own and is never bound writable into a sandbox; `agent` and
+        # `checks` are, and each is recreated before the run that uses it (see work_loop.workspace).
+        scratch = state.worker_dir() / "loop"
         scratch.mkdir(parents=True, exist_ok=True)
         self.scratch = scratch
+        self.agent_dir = state.worker_dir() / "agent"
+        self.checks_dir = state.worker_dir() / "checks"
         path = os.pathsep.join([str(Path(sys.executable).parent), self.env.get("PATH", "")])
         self.agent_env = {**self.env, "PATH": path, "AUTOFORM_PLUGIN_ROOT": str(settings.plugin_root)}
-        # Agents, and the checks run on what they wrote, see no credentials (see agents.agent_env).
-        self.check_env = agent_env(self.agent_env, scratch=scratch, checkout=settings.checkout)
+        # The checks run the change's own code, so they see no credential and a home of their own
+        # (agents.check_env); the agent keeps its own login and nothing else (agents.backend_env).
+        self.check_env = check_env(self.agent_env, scratch=scratch, checkout=settings.checkout,
+                                   home_root=self.checks_dir)
         self.runner = runner or AgentRunner(env=self.agent_env, scratch=scratch, checkout=settings.checkout,
-                                            extra_args=settings.agent_args, price=settings.price)
+                                            home_root=self.agent_dir, prepare=self.prepare_agent_dir,
+                                            reap=self.reap,
+                                            extra_args=settings.agent_args,
+                                            extra_env=settings.agent_env_extra, price=settings.price)
         self.worktree = state.worker_dir() / "worktree"
+        self.box = self.checks_sandbox()
+        if hasattr(self.runner, "box"):
+            self.runner.box = self.agent_sandbox()
+        #: Whether this process is a child subreaper, so that everything a sandboxed run leaves behind
+        #: reparents to it and :meth:`reap` can stop it. The command sets it (`work run`); making a worker
+        #: does not, since that would change how the whole process raises its children.
+        self.subreaper = False
         self.board = ClaimBoard(settings.claims_repo, settings.worker_id,
                                 state.root / "claims-scratch" / settings.worker_id,
                                 host=settings.worker_id.rsplit("-w", 1)[0])
@@ -977,6 +1005,20 @@ class Worker:
             fetched = gitops.fetch_commit(self.s.checkout, push_url, str(pr["branch"]), env=self.env)
         if fetched != head:
             return {**out, "outcome": "moved", "detail": f"the branch is at {fetched}, GitHub said {head}"}
+        known = self.pushed_heads(number, str(pr["branch"]))
+        if known and head not in known:
+            # Someone else pushed to the branch, or the operator did: the loop builds and runs what a head
+            # holds, so it does not build one it did not write.
+            reason = "its head is not a commit this loop pushed"
+            return {**out, "outcome": "foreign-head" if self.park(pr, reason, public=reason) else "moved"}
+        if not known:
+            # No record of this pull request here (another machine's, or a state directory that was lost):
+            # there is nothing to compare the head with, so it is a person's unless the operator said
+            # otherwise with --allow-unrecorded-heads.
+            self.state.event("head-unrecorded", pr=number, head=head, allowed=self.s.allow_unrecorded_heads)
+            if not self.s.allow_unrecorded_heads:
+                reason = "this worker has no record of pushing its head"
+                return {**out, "outcome": "unrecorded-head" if self.park(pr, reason, public=reason) else "moved"}
         base_tip = self.fetch_base()
         self.ensure_worktree(base_tip)
         # The statements are read on the base the change is diffed against: the base tip after a merge of it,
@@ -987,7 +1029,7 @@ class Worker:
             parked = self.park(pr, problem, public="the base branch no longer has this task's wanted statement as it was")
             return {**out, "outcome": "parked" if parked else "moved", "reason": problem}
         gitops.reset_worktree(self.worktree, head)
-        gitops.prepare_lake(self.worktree, self.s.checkout)
+        self.prepare_lake()
         handled_key = {"merge-base": f"merge:{head}", "fix-ci": f"ci:{head}"}.get(action.kind)
         if action.kind == "fix-review":
             handled_key = str((action.data or {}).get("id"))  # type: ignore[union-attr]
@@ -1093,13 +1135,26 @@ class Worker:
         return {**out, **self.finish(pr, record, base, targets,
                                      str(report.get("commit_message") or "Address review findings"), handled_key)}
 
+    def pushed_heads(self, number: int, branch: str) -> set[str]:
+        """Every head this state directory recorded the loop pushing for a pull request: the one its record
+        holds and the ``pushed`` events for its number or its branch. Empty when it knows nothing of it,
+        which a pull request opened on another machine, or a state directory that was lost, both give."""
+
+        record = self.state.pr_record(number)
+        if not record.get("opened_at") and not record.get("pushed_head"):
+            return set()
+        found = {str(record.get("pushed_head") or "")}
+        for row in self.state.events(event="pushed"):
+            if row.get("pr") == number or (branch and row.get("branch") == branch):
+                found.add(str(row.get("head") or ""))
+        return {sha for sha in found if sha}
+
     def finish(self, pr: Mapping[str, object], record: Mapping[str, object], base: str,
                targets: dict[str, dict[str, object]] | None, message: str, handled_key: str | None) -> dict[str, object]:
         """Verify, commit and push a repair of a loop pull request, diffed against ``base``."""
 
         number = int(pr["number"])
-        check = verify.run_steps(self.worktree, base=base, profile=self.profile, env=self.check_env,
-                                 targets=targets, phase=str(record.get("phase") or "proof"))
+        check = self.verify_change(base, targets, str(record.get("phase") or "proof"))
         if not check.ok:
             if handled_key:
                 self.state.update_pr(number, add_handled=[handled_key])
@@ -1124,6 +1179,7 @@ class Worker:
         gitops.safe_push(self.worktree, url=gitops.remote_url(str(pr["head_repository"] or self.s.push_repository)),
                          commit_sha=sha, branch=str(pr["branch"]), old=str(pr["head"]), prefix=self.s.branch_prefix,
                          protected=protected, gh=self.github.gh, env=self.env)
+        self.state.update_pr(number, pushed_head=sha)
         if handled_key:
             self.state.update_pr(number, add_handled=[handled_key])
         self.state.event("pushed", pr=number, branch=pr["branch"], head=sha)
@@ -1498,8 +1554,8 @@ class Worker:
         assert isinstance(material, tuple)
         base_tip, merge_base, diff, files = material
         prompt = self.review_prompt(pr, record, merge_base=merge_base, mode=mode, to=to, diff=diff, files=files)
-        cwd = Path(tempfile.mkdtemp(prefix="review-", dir=self.scratch))
-        transcript = self.state.worker_dir() / "transcripts" / f"{time.strftime('%Y%m%d-%H%M%S')}-review-{number}.jsonl"
+        cwd = Path(tempfile.mkdtemp(prefix="review-", dir=self.prepare_agent_dir()))
+        transcript = self.transcripts / f"{time.strftime('%Y%m%d-%H%M%S')}-review-{number}.jsonl"
         try:
             usage = self.run_agent(self.s.agent, prompt, label=f"review-{number}", cwd=cwd, transcript=transcript,
                                    timeout=self.s.fix_timeout, budget_usd=self.s.attempt_budget, restricted=True)
@@ -1728,19 +1784,27 @@ class Worker:
 
     @property
     def report_path(self) -> Path:
-        return self.state.worker_dir() / "report.json"
+        """Where the agent writes its report: in its own directory, which is recreated for every run."""
+
+        return self.agent_dir / "report.json"
+
+    @property
+    def transcripts(self) -> Path:
+        """Where the loop keeps transcripts, prompts and standard error: its own, bound into no sandbox."""
+
+        return self.scratch / "transcripts"
 
     def agent_round(self, prompt_name: str, values: Mapping[str, str], *, label: str,
                     timeout: float | None = None, cwd: Path | None = None) -> tuple[Usage, dict[str, object]]:
-        self.report_path.unlink(missing_ok=True)
+        workspace.remove(self.report_path)
         merged = {**self.common_values(), **values}
         prompt = render("common.md", merged) + "\n" + render(prompt_name, merged)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        transcript = self.state.worker_dir() / "transcripts" / f"{stamp}-{label}.jsonl"
+        transcript = self.transcripts / f"{stamp}-{label}.jsonl"
         usage = self.run_agent(self.s.agent, prompt, label=label, cwd=cwd or self.worktree, transcript=transcript,
                                timeout=timeout or self.s.fix_timeout, budget_usd=self.s.attempt_budget)
         report = read_report(self.report_path)
-        self.report_path.unlink(missing_ok=True)
+        workspace.remove(self.report_path)
         return usage, report
 
     def account(self, usage: Usage, label: str, cap: float | None = None) -> None:
@@ -1761,7 +1825,8 @@ class Worker:
 
     def run_agent(self, spec: AgentSpec, prompt: str, *, label: str, **options: object) -> Usage:
         """Run an agent and account for its cost, a stopped run's included. Nothing is dispatched once the
-        worker should stop (a budget spent, a run-wide stop, a STOP file)."""
+        worker should stop (a budget spent, a run-wide stop, a STOP file). The repository's own settings are
+        read before and after: a run that changed one has it put back, and the round ends there."""
 
         reason = self.should_stop()
         if reason:
@@ -1769,14 +1834,96 @@ class Worker:
             raise Stopped(None)
         cap = options.get("budget_usd")
         cap = float(cap) if isinstance(cap, (int, float)) else None
+        settings = gitops.settings_snapshot(self.worktree if (self.worktree / ".git").exists() else self.s.checkout)
         try:
             usage = self.runner.run(spec, prompt, **options)  # type: ignore[arg-type]
         except Stopped as stop:
             if stop.usage is not None:
                 self.account(stop.usage, label, cap)
+            self.reap()  # before the settings are read back, as on the path that finishes
+            self.settings_back(settings, label, raising=False)
             raise
+        self.reap()  # before the report, the settings and the tree are read again
         self.account(usage, label, cap)
+        self.settings_back(settings, label)
         return usage
+
+    def verify_change(self, base: str, targets: dict[str, dict[str, object]] | None, phase: str | None):
+        """Run the harness's checks on the worktree, from a directory of the loop's own making.
+
+        The checks' directory is made again first, so nothing an earlier run left in it — a home replaced
+        by a link into the operator's own, above all — is there for this one, and everything the run
+        leaves behind is stopped afterwards, before the loop reads or writes what that run could reach.
+        """
+
+        self.prepare_checks_dir()
+        try:
+            return verify.run_steps(self.worktree, base=base, profile=self.profile, env=self.check_env,
+                                    targets=targets, phase=phase, box=self.box, repair=self.s.checkout,
+                                    reap=self.reap)
+        finally:
+            self.reap()
+
+    def prepare_checks_dir(self) -> Path:
+        """The checks' directory, made again, with the environment and the sandbox that name it."""
+
+        made = workspace.fresh_directory(self.checks_dir)
+        self.refresh_env()
+        return made
+
+    def prepare_lake(self) -> list[str]:
+        """Give the worktree its Lake packages, copying them inside the checks' own sandbox.
+
+        The copy writes into the worktree, which a check may write too, so it runs with the same
+        confinement: a link in its way can only name something that sandbox could already reach.
+        """
+
+        box = sandbox.choose(kind="" if self.s.unconfined_checks else None, home=self.checks_dir,
+                             writable=[self.worktree, self.checks_dir],
+                             readable=[self.s.checkout / ".lake"])
+        return gitops.prepare_lake(self.worktree, self.s.checkout, box)
+
+    def reap(self) -> None:
+        """Stop everything a sandboxed run left behind, before the loop touches what it could write."""
+
+        stopped = sandbox.reap_orphans()
+        if stopped:
+            self.state.event("run-left-processes", pids=stopped[:20], subreaper=self.subreaper)
+
+    def agent_workspace(self, prefix: str) -> Path:
+        """An empty directory under the agent's own, for a run that must not work in the worktree.
+
+        The triage and pull-request-text runs judge text, not code, so they are given a directory of
+        their own rather than the worktree. It has to be one the agent's sandbox can reach: the loop's
+        own directory is hidden there, and a run with its working directory missing cannot start.
+        """
+
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=self.prepare_agent_dir()))
+
+    def prepare_agent_dir(self) -> Path:
+        """Make the agent's directory again, so nothing an earlier run left in it is there for this one.
+
+        It is the only place besides the worktree that an agent may write, so a run that replaced it, or
+        one of the files in it, with a link into the operator's home would otherwise send the next run's
+        prompt, report or configuration there. The loop does this while no run of its own is going.
+        """
+
+        return workspace.fresh_directory(self.agent_dir)
+
+    def settings_back(self, before: Mapping[str, bytes | None], label: str, *, raising: bool = True) -> None:
+        """Put back any of the repository's settings the run changed; with ``raising``, end the round there.
+
+        A changed ``config``, ``info/attributes`` or ``config.worktree`` can make a later Git call of the
+        loop's, which carries the operator's credentials, run a program or reach another host.
+        """
+
+        moved = gitops.restore_settings(before, self.s.checkout)
+        if not moved:
+            return
+        self.state.event("git-settings-restored", label=label, files=moved[:20])
+        if raising:
+            raise WorkerError(f"the run {label} changed the repository's Git settings, which have been put "
+                              f"back: {', '.join(moved[:5])}")
 
     # ---------------------------------------------------------------- authoring
 
@@ -1796,9 +1943,71 @@ class Worker:
         checkout's and, once it exists, the worker worktree's own."""
 
         places = [self.s.checkout, *([self.worktree] if (self.worktree / ".git").exists() else [])]
-        self.check_env = agent_env(self.agent_env, scratch=self.scratch, checkout=places)
+        self.check_env = check_env(self.agent_env, scratch=self.scratch, checkout=places,
+                                   home_root=self.checks_dir)
+        self.box = self.checks_sandbox()
         if hasattr(self.runner, "env"):
-            self.runner.env = self.check_env
+            self.runner.env = agent_env(self.agent_env, scratch=self.scratch, checkout=places)
+        if hasattr(self.runner, "box"):
+            self.runner.box = self.agent_sandbox()
+
+    def checks_sandbox(self) -> sandbox.Sandbox:
+        """How the build, the statement probe and the profile's commands are confined: they see their own
+        home, the worktree and Lean's toolchain store (read-only), and no network.
+
+        The checkout's Git directory is read-only too, so a check can read the repository but cannot leave a
+        hook, a filter or a remote behind; the worktree's own Git directory stays writable, since Git writes
+        its index there to answer the simplest question about the tree.
+        """
+
+        readable, writable = [], [self.worktree]
+        elan = self.check_env.get("ELAN_HOME")
+        readable += sandbox.toolchain_paths(Path(elan) if elan else None)
+        readable += gitops.git_directories(self.s.checkout)
+        # The worktree's own Git directory is read-only as well, so no file of the repository's settings
+        # is left where a check could write one: a check that needs an index writes it in its own home.
+        own = gitops.git(self.worktree, "rev-parse", "--absolute-git-dir", check=False) \
+            if (self.worktree / ".git").exists() else None
+        if own is not None and own.returncode == 0 and own.stdout.strip():
+            readable.append(Path(own.stdout.strip()))
+        return sandbox.choose(kind="" if self.s.unconfined_checks else None,
+                              home=Path(self.check_env["HOME"]), writable=[*writable, self.checks_dir],
+                              readable=readable, hide=[self.state.root])
+
+    def agent_sandbox(self) -> sandbox.Sandbox:
+        """How a coding agent is confined: its own home and configuration, the worktree, the directory it
+        writes its report in, the programs it runs read-only, and the network, which its model is on.
+
+        What it must still find under the operator's home is bound back read-only: its own install, the
+        interpreter the loop runs under, this plugin, whose skills its prompt names, and Lean's toolchain.
+        Everything else of that home — ``~/.config/gh``, ``~/.git-credentials``, ``~/.ssh``, another
+        backend's login — is behind an empty filesystem, as are the temporary and runtime directories where
+        an agent socket would be, and the rest of the state directory, where the loop keeps what it knows
+        about its own pull requests.
+        """
+
+        home = Path(os.path.expanduser("~"))
+        # The interpreter this loop runs under, as it is and as it resolves: a virtual environment, a tool
+        # install (uv, pipx) or a symbolic link on PATH, each of which can live under the operator's home.
+        readable = [self.s.plugin_root, Path(sys.prefix), Path(sys.exec_prefix), Path(sys.base_prefix),
+                    # pip --user puts the modules here and the programs beside them, not in ~/.local itself.
+                    Path(sysconfig.get_path("purelib", "posix_user")), Path(sys.executable).parent,
+                    Path(sys.executable).resolve().parent,
+                    *sandbox.toolchain_paths(Path(self.check_env["ELAN_HOME"]) if self.check_env.get("ELAN_HOME")
+                                             else None),
+                    *gitops.git_directories(self.s.checkout)]
+        for name in ("claude", "codex", "node", "autoform", "gh"):
+            found = lean_probe.find_program(name)
+            if found:
+                # Where it sits and, only where that is what it is, its install root (sandbox.install_root).
+                readable += sandbox.install_root(Path(found))
+        for name in (".local/share/claude", ".claude/local", ".local/share/codex", ".nvm", ".volta", ".bun"):
+            if (home / name).exists():
+                readable.append(home / name)
+        readable = [path for path in dict.fromkeys(readable) if path != home and path not in (Path("/"), Path("/usr"))]
+        return sandbox.choose(kind="" if self.s.unconfined_agent else None, home=self.agent_dir,
+                              writable=[self.worktree, self.agent_dir, *self.s.agent_paths],
+                              readable=readable, hide=[self.state.root], network=True)
 
     def task_list(self, max_age: float = TASKS_SECONDS) -> TaskList:
         def fetch() -> dict[str, object]:
@@ -1996,9 +2205,9 @@ class Worker:
             "article_path": str(task.get("article_path") or ""),
             "statement": verify.statement_text(self.worktree, declarations(task)) or "(no statement found)",
         }
-        transcript = self.state.worker_dir() / "transcripts" / f"{time.strftime('%Y%m%d-%H%M%S')}-triage.jsonl"
+        transcript = self.transcripts / f"{time.strftime('%Y%m%d-%H%M%S')}-triage.jsonl"
         usage = self.run_agent(self.s.triage, render("triage.md", values), label=f"triage-{task_id(task)[:15]}",
-                               cwd=self.scratch, transcript=transcript, timeout=900)
+                               cwd=self.agent_workspace("triage-"), transcript=transcript, timeout=900)
         match = re.search(r"\{[^{}]*\}", usage.final_text)
         score: int | None = None
         reason = ""
@@ -2039,10 +2248,14 @@ class Worker:
         if missing:
             return f"the base's sources declare no buildable {', '.join(missing)}"
         wanted = sorted({module for module in modules.values() if module})
-        built = gitops.run_command(["lake", "build", *wanted], cwd=self.worktree, env=self.check_env, timeout=7200)
+        self.prepare_checks_dir()
+        built = gitops.run_command(verify.confine(self.box, ["lake", "build", *wanted], cwd=self.worktree),
+                                   cwd=self.worktree, env=self.check_env, timeout=7200)
+        self.reap()
         if built.returncode != 0:
             return "the base does not build: " + (built.stdout + built.stderr)[-1500:]
-        facts = verify.statement_facts(self.worktree, wanted, names, env=self.check_env)
+        facts = verify.statement_facts(self.worktree, wanted, names, env=self.check_env, box=self.box)
+        self.reap()
         absent = [name for name in names if not (facts.get(name) or {}).get("found")]
         if absent:
             return f"the statement probe found no {', '.join(absent)} on the base"
@@ -2069,7 +2282,7 @@ class Worker:
         task = {"article_id": record.get("task") or found.get("task"),
                 "lean_targets": [{"declaration": name} for name in names]}  # type: ignore[union-attr]
         gitops.reset_worktree(self.worktree, base)
-        gitops.prepare_lake(self.worktree, self.s.checkout)
+        self.prepare_lake()
         facts = self.base_facts(task, base)
         if isinstance(facts, str):
             return None, f"the base branch changed under it: {facts}"
@@ -2083,7 +2296,7 @@ class Worker:
             refused = self.open_draft(task, target, base_tip)
             if refused is not None:
                 return refused
-        lake = gitops.prepare_lake(self.worktree, self.s.checkout)
+        lake = self.prepare_lake()
         phase = str(task.get("phase") or "proof")
         facts: dict[str, dict[str, object]] | None = None
         if phase == "proof" and self.profile.statement_fidelity and declarations(task):
@@ -2115,8 +2328,7 @@ class Worker:
             outcome = "blocked" if status == "blocked" else "failed"
             notes = str(report.get("notes") or usage.error or ("timed out" if usage.timed_out else ""))
             return {**result, **self.abandon(task, target, outcome, notes)}
-        check = verify.run_steps(self.worktree, base=base_tip, profile=self.profile, env=self.check_env,
-                                 targets=facts, phase=phase)
+        check = self.verify_change(base_tip, facts, phase)
         rounds = [check.brief()]
         for attempt in range(2):
             if check.ok:
@@ -2128,8 +2340,7 @@ class Worker:
             if fix_usage.rate_limited or fixed.get("status") != "done":
                 break
             report = {**report, **{key: value for key, value in fixed.items() if value}}
-            check = verify.run_steps(self.worktree, base=base_tip, profile=self.profile, env=self.check_env,
-                                     targets=facts, phase=phase)
+            check = self.verify_change(base_tip, facts, phase)
             rounds.append(check.brief())
         result["verify"] = rounds
         if not check.ok:
@@ -2187,7 +2398,7 @@ class Worker:
             _, fixed = self.agent_round("fix_text.md", {
                 "task_block": "```json\n" + json.dumps(task, indent=1, sort_keys=True)[:20000] + "\n```",
                 "findings": ", ".join(f"`{name}`" for name in other_names[:20]) or ", ".join(others[:10]),
-            }, label=f"fixtext-{task_id(task)[:15]}", cwd=self.scratch)
+            }, label=f"fixtext-{task_id(task)[:15]}", cwd=self.agent_workspace("fixtext-"))
             if gitops.tree_of_worktree(self.worktree) != verified_tree:
                 return self.abandon(task, target, "changed-after-verification",
                                     "the text repair changed files after they were verified")
@@ -2405,6 +2616,7 @@ class Worker:
                 step, wrote = "", True
                 # safe_push read the branch back at the proof: the ref that held it goes.
                 gitops.git(self.s.checkout, "update-ref", "-d", f"{PROOF_REF}{number}", proof, check=False)
+                self.state.update_pr(number, pushed_head=proof)
                 self.state.event("pushed", pr=number, head=proof)
                 self.invalidate_pull_requests()
                 pr = read()
@@ -2541,6 +2753,7 @@ class Worker:
         owner = owner or self.s.worker_id
         self.state.event("pr-opened", pr=number, url=link, task=task_id(task), branch=branch, head=sha)
         self.state.update_pr(number, task=task_id(task), claim=target, branch=branch, opened_at=utc_now(),
+                             pushed_head=sha,
                              phase=task.get("phase"), declarations=list(names), agent=self.s.agent.label,
                              worker=owner, url=link, push_repository=self.s.push_repository,
                              claims_repo=str(self.s.claims_repo))

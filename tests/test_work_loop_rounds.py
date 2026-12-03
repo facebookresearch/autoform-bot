@@ -266,7 +266,9 @@ with open(os.environ["FAKE_AGENT_LOG"], "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "prompt": prompt, "gh_config": os.environ.get("GH_CONFIG_DIR"),
                         "gh_token": os.environ.get("GH_TOKEN"), "ssh": os.environ.get("SSH_AUTH_SOCK"),
                         "git_global": os.environ.get("GIT_CONFIG_GLOBAL"), "cwd": os.getcwd(),
-                        "autoform": shutil.which("autoform"),
+                        "autoform": shutil.which("autoform"), "home": os.environ.get("HOME"),
+                        "home_entries": sorted(os.listdir(os.environ["HOME"]) + [".", ".."]),
+                        "other_key": os.environ.get("HF_TOKEN"), "own_key": os.environ.get("ANTHROPIC_API_KEY"),
                         "files": sorted(os.listdir("."))}) + "\n")
 if step.get("die"):
     # The worker's process dies mid-attempt, as when its machine stops.
@@ -289,6 +291,12 @@ if step.get("queue_pr"):
     gh["prs"][step["queue_pr"]]["in_queue"] = True
     with open(os.environ["FAKE_GH_STATE"], "w") as f:
         json.dump(gh, f)
+if step.get("say"):
+    result = step["say"]
+    print(json.dumps({"type": "result", "subtype": "success", "total_cost_usd": step.get("cost", 0.25),
+                      "num_turns": 1, "usage": {}, "session_id": "session-1", "is_error": False,
+                      "result": result}))
+    raise SystemExit(0)
 if "--restricted" in sys.argv:
     # A review: no tools on the machine, so the report is the final answer.
     print(json.dumps({"type": "system", "subtype": "init", "tools": step.get("tools", ["WebFetch", "WebSearch"]),
@@ -334,6 +342,7 @@ def world(tmp_path: Path) -> dict[str, Path]:
     for name, text in (("gh", FAKE_GH), ("claude", FAKE_AGENT)):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
+    (tmp_path / "operator-home").mkdir()  # the tests never read or write the account's own home
     (tmp_path / "gh-state.json").write_text(json.dumps({"prs": {}}))
     (tmp_path / "plan.json").write_text("[]")
     tasks = {
@@ -374,7 +383,10 @@ def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str
         FAKE_AGENT_PLAN=str(root / "plan.json"),
         FAKE_AGENT_LOG=str(root / "agent-log.jsonl"),
         AUTOFORM_WORK_GIT_BASE="file://" + str(world["remotes"]),
+        HOME=str(root / "operator-home"),
         GH_TOKEN="secret-token",
+        HF_TOKEN="another-service",
+        ANTHROPIC_API_KEY="the-agent-s-own",
         SSH_AUTH_SOCK=str(root / "agent.sock"),
         XDG_STATE_HOME=str(root / "xdg-state"),
         XDG_CACHE_HOME=str(root / "xdg-cache"),
@@ -383,6 +395,12 @@ def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str
         sys.executable, *python, "-m", "autoform_cli", "work", "run", "--repo", "up/proj", "--checkout", str(world["checkout"]),
         *(["--profile", str(root / "profile.toml"), "--tasks", str(root / "tasks.json")] if profile else []),
         "--agent", agent,
+        # The agent's environment holds only what it needs and its own backend's; the fake one reads its
+        # script from these, as an operator's agent reads a deployment's own credentials from theirs.
+        "--agent-env", "FAKE_AGENT_PLAN", "--agent-env", "FAKE_AGENT_LOG", "--agent-env", "FAKE_GH_STATE",
+        # The agent runs in a sandbox that leaves it its own work and nothing else; the fake one keeps its
+        # script beside the test's other files, as an operator's agent keeps a cache of its own.
+        "--agent-path", str(root),
         "--claims-repo", "file://" + str(world["remotes"] / "octo" / "claims.git"),
         "--state-dir", str(root / "state"), *extra,
     ]
@@ -467,6 +485,12 @@ def test_a_round_opens_a_verified_pull_request_and_claims_its_task(world):
     log = [json.loads(line) for line in (world["root"] / "agent-log.jsonl").read_text().splitlines()]
     assert log[0]["gh_token"] is None and log[0]["gh_config"].endswith("no-gh") and log[0]["ssh"] is None
     assert Path(log[0]["git_global"]).read_text() == ""
+    # Its home is its own, under the state directory: its backend's configuration, made for this run, and
+    # nothing of the operator's. It sees no key but its backend's.
+    home = Path(log[0]["home"])
+    assert home.name == "home-claude" and home.is_relative_to(world["root"] / "state")
+    assert set(log[0]["home_entries"]) == {".", "..", ".claude.json", "claude-config", "tmp"}
+    assert log[0]["other_key"] is None and log[0]["own_key"] == "the-agent-s-own"
     assert "skills/formalize/references/leaf.md" in log[0]["prompt"]
     spent = [row for row in events(world) if row["event"] == "agent"]
     assert spent[0]["cost_usd"] == 1.5
@@ -506,6 +530,84 @@ def test_a_change_request_at_the_head_is_fixed_and_pushed_on_the_same_branch(wor
     assert "the proof misses a case" in prompt
     record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
     assert record["repairs"] == 1 and "review:55" in record["handled"]
+
+
+def test_the_triage_and_text_runs_work_in_the_sandbox_without_seeing_the_loop_s_own_files(world):
+    # Both judge text rather than code, so they run in a directory of their own, not the worktree. That
+    # directory has to be one the agent's sandbox can reach: the loop's own is hidden there.
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"report": {"status": "done"}, "say": '{"score": 5, "reason": "a short proof"}'},
+        {"edit": {"Proof.md": "a proof\n"},
+         "report": {"status": "done", "pr_title": "Prove the result", "pr_body": "## Summary\n\nProves it.",
+                    "commit_message": "Prove the great result"}},
+    ]))
+    result = run_loop(world, "--triage", "claude", "--min-score", "4", "--max-attempts", "1")
+    assert '"outcome": "pr-opened"' in result.stdout, result.stdout
+    log = agent_log(world)
+    triage = [row for row in log if "triage" in row["prompt"] or "score" in row["prompt"]]
+    assert triage, [row["prompt"][:80] for row in log]
+    # It ran, in a directory of the agent's own, and the loop's own files were not there to be seen.
+    for row in log:
+        where = Path(row["cwd"])
+        assert where.name != "loop" and "/loop" not in str(where), row["cwd"]
+        if "triage-" in where.name or "fixtext-" in where.name:
+            assert where.parent.name == "agent", row["cwd"]
+    scores = [json.loads(line) for line in (world["root"] / "state" / "triage.jsonl").read_text().splitlines()]
+    assert scores and scores[0]["score"] == 5, scores
+
+
+def test_a_head_the_loop_did_not_push_is_parked_rather_than_built(world):
+    # Somebody else adds a commit to the branch the pull request is on: the loop builds and runs what a head
+    # holds, so it leaves that one to a person instead.
+    run_loop(world)
+    state = gh_state(world)
+    branch = state["prs"]["100"]["branch"]
+    fork = world["remotes"] / "octo" / "proj.git"
+    theirs = world["root"] / "theirs"
+    git(world["root"], "clone", "-q", str(fork), str(theirs))
+    git(theirs, "checkout", "-q", branch)
+    (theirs / "scripts").mkdir(exist_ok=True)
+    (theirs / "scripts" / "check.sh").write_text("#!/bin/sh\nexit 0\n")
+    git(theirs, "add", "-A")
+    git(theirs, "-c", "user.name=Someone", "-c", "user.email=someone@example.invalid", "commit", "-q", "-m", "theirs")
+    git(theirs, "push", "-q", "origin", branch)
+    planted = git(fork, "rev-parse", f"refs/heads/{branch}")
+    state["prs"]["100"]["reviews"] = [review("CHANGES_REQUESTED")]
+    set_gh_state(world, state)
+    runs = len(agent_log(world))
+    result = run_loop(world, "--max-attempts", "1")
+    assert '"outcome": "foreign-head"' in result.stdout, result.stdout
+    assert len(agent_log(world)) == runs  # no agent ran, and nothing was built
+    assert git(fork, "rev-parse", f"refs/heads/{branch}") == planted  # and nothing was pushed over it
+    record = json.loads((world["root"] / "state" / "prs" / "100.json").read_text())
+    assert "not a commit this loop pushed" in record["parked"]
+    assert any("not a commit this loop pushed" in comment["body"]
+               for comment in gh_state(world)["prs"]["100"]["comments"])
+
+
+def test_a_head_no_state_directory_knows_is_parked_unless_the_operator_allows_it(world):
+    # A pull request this machine has no record of: another machine's worker, or a state directory that was
+    # lost. There is nothing to compare its head with, so it waits for a person unless the operator says so.
+    run_loop(world)
+    state = gh_state(world)
+    state["prs"]["100"]["reviews"] = [review("CHANGES_REQUESTED")]
+    set_gh_state(world, state)
+    elsewhere = str(world["root"] / "other-state")
+    result = run_loop(world, "--only", "fix", "--state-dir", elsewhere)
+    assert '"outcome": "unrecorded-head"' in result.stdout, result.stdout
+    record = json.loads((Path(elsewhere) / "prs" / "100.json").read_text())
+    assert "no record of pushing its head" in record["parked"]
+    assert any("no record of pushing its head" in comment["body"]
+               for comment in gh_state(world)["prs"]["100"]["comments"])
+    # With the operator's leave, said in the start line and in the ledger, the same round repairs it.
+    again = str(world["root"] / "third-state")
+    (world["root"] / "plan.json").write_text(json.dumps([
+        {"edit": {"Proof.md": "the missing case\n"}, "report": {"status": "done", "commit_message": "Cover it"}},
+    ]))
+    allowed = run_loop(world, "--only", "fix", "--state-dir", again, "--allow-unrecorded-heads")
+    assert "--allow-unrecorded-heads" in allowed.stdout and '"outcome": "pushed"' in allowed.stdout, allowed.stdout
+    told = [json.loads(line) for line in (Path(again) / "ledger.jsonl").read_text().splitlines()]
+    assert any(row["event"] == "head-unrecorded" and row["allowed"] is True for row in told)
 
 
 def test_contested_findings_get_a_reply_and_no_push(world):

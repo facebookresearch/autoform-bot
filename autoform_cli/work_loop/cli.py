@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .. import lean_probe
-from . import gitops
+from . import gitops, sandbox
 from .agents import AgentSpec, parse_agent_spec, parse_price
 from .github import GitHub, GitHubError
 from .gitops import GitError
@@ -92,6 +92,21 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--repo", metavar="OWNER/NAME", help="the repository pull requests target (default: origin's)")
     parser.add_argument("--fork", metavar="OWNER/NAME", help="where branches are pushed (default: your fork)")
     parser.add_argument("--claims-repo", metavar="URL", help="the claim board (default: the profile's, else your fork)")
+    parser.add_argument("--agent-env", metavar="NAME", action="append", default=[],
+                        help="keep this variable in the agent's environment, which holds only what it needs "
+                             "and its own backend's (repeatable; for a model deployment's own credentials)")
+    parser.add_argument("--unconfined-checks", action="store_true",
+                        help="run the build and the profile's commands with no sandbox, where this machine "
+                             "offers none; they then run the change's code with everything your account reaches")
+    parser.add_argument("--unconfined-agent", action="store_true",
+                        help="run the coding agent with no sandbox; it then reads everything your account "
+                             "reaches, on a prompt that carries other people's text")
+    parser.add_argument("--agent-path", metavar="PATH", action="append", default=[],
+                        help="let the agent reach this path inside its sandbox, writable (repeatable; for a "
+                             "cache or anything its own install needs)")
+    parser.add_argument("--allow-unrecorded-heads", action="store_true",
+                        help="repair a pull request whose head this state directory has no record of "
+                             "pushing, instead of parking it (another machine's, or a state directory lost)")
     parser.add_argument("--profile", type=Path, metavar="FILE", help="a work-loop profile (autoform-work-profile/v1)")
     parser.add_argument("--tasks", dest="tasks_override", metavar="FILE_OR_URL", help="read the task list from here")
     parser.add_argument("--task", dest="only_task", metavar="ID", help="work only this article id or node id")
@@ -301,6 +316,15 @@ def _run(args: argparse.Namespace) -> int:
     profile_prefix = args.branch_prefix or profile.branch_prefix
     if not profile_prefix.endswith("/"):
         raise WorkerError("--branch-prefix must end with '/'")
+    confinement = sandbox.mechanism()
+    unconfined = [name for name, said in (("--unconfined-checks", args.unconfined_checks),
+                                          ("--unconfined-agent", args.unconfined_agent)) if not said]
+    if not confinement and unconfined:
+        raise WorkerError(
+            "this machine offers no sandbox (neither bwrap nor user and mount namespaces with setpriv), and "
+            "the checks run the change's own code while the agent runs on other people's text: install "
+            f"bubblewrap, run the loop in a container, or say so with {' and '.join(unconfined)}"
+        )
     state = State(state_dir, worker=worker_id, run=run_id)
     if args.budget is None and args.loop:
         print("autoform work: no --budget: the agents run until you stop the loop", file=sys.stderr, flush=True)
@@ -345,16 +369,28 @@ def _run(args: argparse.Namespace) -> int:
         co_author=not args.no_co_author,
         labels=tuple(args.label),
         jobs=jobs,
+        agent_env_extra=tuple(getattr(args, "agent_env", []) or ()),
+        agent_paths=tuple(Path(name).resolve() for name in (getattr(args, "agent_path", []) or ())),
+        unconfined_checks=bool(getattr(args, "unconfined_checks", False)),
+        unconfined_agent=bool(getattr(args, "unconfined_agent", False)),
+        allow_unrecorded_heads=bool(getattr(args, "allow_unrecorded_heads", False)),
     )
     agent_env = dict(os.environ)
     # Claim-board pushes run git in this process's environment: take HTTPS credentials from gh, as pushes do.
     os.environ.update(gitops.credential_env(os.environ, github.gh))
     worker = Worker(settings, profile, state, github, env=agent_env)
+    # From here this process is the parent of anything a sandboxed run leaves behind, so the worker can
+    # stop it before it reads or writes what that run could reach.
+    worker.subreaper = sandbox.become_subreaper()
     worker.install_signal_handlers()
     print(
         f"autoform work: {worker_id} on {repository} ({profile.source}), agent {settings.agent.label}, "
         f"jobs {','.join(kind for kind in JOBS if kind in jobs)}, "
-        f"pushing to {fork}, claims on {settings.claims_repo}, state in {state_dir}",
+        f"pushing to {fork}, claims on {settings.claims_repo}, state in {state_dir}, "
+        f"checks confined by {'nothing (--unconfined-checks)' if args.unconfined_checks else confinement}, "
+        f"agent by {'nothing (--unconfined-agent)' if args.unconfined_agent else confinement}"
+        + (", heads it has no record of pushing allowed (--allow-unrecorded-heads)"
+           if args.allow_unrecorded_heads else ""),
         flush=True,
     )
     return worker.run()
