@@ -67,13 +67,13 @@ def test_the_old_map_address_opens_the_book_where_it_pointed(webkit_browser: obj
     the map shows that place beside the reading. A part the map made up, and no fragment, open the book's root page."""
     with _page(webkit_browser, viewport={"width": 1440, "height": 900}, reduced_motion="reduce") as page:
         page.route(lambda requested: not requested.startswith(map_url), lambda route: route.abort())
-        book = page.locator(".bp-dag-viewer")
+        book = page.locator(".bp-dag-viewer[data-catalog-src]")
         for suffix, start in (("", "roadmap"), ("#part=algebra", "algebra"), ("#result=algebra%2Flagrange", "algebra/lagrange"),
                               ("#part=~results", "roadmap")):
             page.goto(f"{map_url}/dependencies/map/{suffix}")
+            page.locator(".bp-whole-map .pm-part").first.wait_for(state="attached")
             playwright.expect(book).to_have_attribute("data-map-start", start)
             assert page.url.startswith(f"{map_url}/wiki/"), (suffix, page.url)
-            page.locator(".bp-whole-map .pm-part").first.wait_for(state="attached")
             if not suffix:
                 # The root page, where the map opens on every region with its size.
                 assert page.url == f"{map_url}/wiki/index.html"

@@ -628,13 +628,13 @@ def test_an_in_reading_link_to_the_old_map_is_a_full_load() -> None:
 
 def test_the_book_opens_the_node_the_old_map_address_names_and_its_root_page_for_an_unknown_one() -> None:
     _route(r"""
-      // Where the stub lands: the book's root page with #node=. A known node opens its page; an unknown one leaves the
-      // root page open, selecting nothing.
+      // Where the stub lands: the book's root page with #node=. A known node opens its page; with an unknown one the
+      // root page stays open, selecting nothing.
       const known=setup({url:rootSpec.route+'#node=a'}),opened=await known.nav.start();
       assert.equal(opened.nodeId,'a');assert.equal(opened.url,absolute('roadmap/a.html#theorem-a'));
       assert.equal(known.errors.length,0);known.nav.dispose();
       const unknown=setup({url:rootSpec.route+'#node=nowhere'}),root=await unknown.nav.start();
-      assert.equal(root.url,rootSpec.route);assert.equal(root.node,null);assert.equal(root.title,'Root');
+      assert.equal(root.url,rootSpec.route+'#node=nowhere');assert.equal(root.node,null);assert.equal(root.title,'Root');
       assert.equal(unknown.errors.length,0);unknown.nav.dispose();
     """)
 
