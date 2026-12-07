@@ -283,8 +283,8 @@ that); after
 `--max-hours`; and after 5 failed rounds in a row. With `--max-attempts N` it
 authors at most N tasks; with `--loop` it then follows their pull requests and
 exits once none needs work (with the queue job, once each merged or closed). A
-rate limit pauses authoring and reviewing for 15 minutes and resumes the agent's
-session.
+rate limit pauses authoring and reviewing for 15 minutes. The agent's directory is made again for every
+attempt, so a retry finds nothing the cut-short attempt left there, its backend's session record included.
 
 Bare `autoform work`, or `autoform work dashboard [--json]`
 (`autoform-work-dashboard/v1`), takes `work run`'s `--checkout`, `--repo`,

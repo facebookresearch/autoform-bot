@@ -4,7 +4,9 @@ The agent gets the prompt on standard input, works in the worktree, and writes
 its report file; it runs in a home of its own that holds its own login and no
 other credential. Its JSON event stream is kept as the transcript, from which
 :func:`parse_usage` reads turns, tokens and cost. A run cut short by a rate
-limit is resumed in the same session after a pause.
+limit is tried again after a pause with its session's id, in an agent directory
+made again for that attempt, so nothing the backend kept of that session is
+there; a run that works in a directory under the agent's own is not tried again.
 """
 
 from __future__ import annotations
