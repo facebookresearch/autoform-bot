@@ -591,6 +591,15 @@ def _line_links(lines: list[str], references: dict[str, str]) -> list[tuple[int,
     return found
 
 
+def _link_label(line: str, column: int) -> str:
+    """The label of the link whose ``[`` stands at *column* of *line*, as :func:`_line_links` places it, as written
+    between its brackets, which close as :func:`_links` matches them, past code, math and escapes."""
+
+    masked = _BRACKET_ESCAPE.sub(_blank, _INLINE_MATH.sub(_blank, INLINE_CODE.sub(_blank_code, line)))
+    close = _closing_brackets(masked).get(column)
+    return line[column + 1 : close].strip() if close is not None else ""
+
+
 @dataclass(frozen=True, slots=True)
 class _SiteLink:
     """An inline link whose destination the site reads past a quote in it,
