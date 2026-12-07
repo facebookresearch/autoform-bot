@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from pathlib import Path
 
 
@@ -49,6 +50,29 @@ def real_directory(path: Path) -> Path:
             raise UnsafePath(f"{parent} is a symbolic link")
     if not path.is_dir():
         raise UnsafePath(f"{path} is not a directory")
+    return path
+
+
+def make_directories(root: Path, *names: str, mode: int = 0o700) -> Path:
+    """``root / names...``, each component made where it is missing and checked with ``lstat``; the last.
+
+    ``Path.mkdir(parents=True)`` follows a link at any component, so a directory a run replaced with a link
+    would have the next one made wherever that link points. Here ``mkdir`` meets a link as something that
+    exists, and ``lstat`` then refuses it rather than descending through it: :class:`UnsafePath`.
+    """
+
+    path = real_directory(root)
+    for name in names:
+        path = path / name
+        try:
+            os.mkdir(path, mode)
+        except FileExistsError:
+            pass
+        found = os.lstat(path)
+        if stat.S_ISLNK(found.st_mode):
+            raise UnsafePath(f"{path} is a symbolic link")
+        if not stat.S_ISDIR(found.st_mode):
+            raise UnsafePath(f"{path} is not a directory")
     return path
 
 

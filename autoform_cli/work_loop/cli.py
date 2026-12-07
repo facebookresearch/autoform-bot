@@ -273,6 +273,23 @@ def run_command(args: argparse.Namespace) -> int:
 def _run(args: argparse.Namespace) -> int:
     if os.name != "posix":
         raise WorkerError("`autoform work run` needs Linux or macOS")
+    # Before anything else, a dry run and a supervisor included: no GitHub call, no fork, no worker.
+    confinement = sandbox.mechanism()
+    unconfined_checks = bool(getattr(args, "unconfined_checks", False))
+    unconfined_agent = bool(getattr(args, "unconfined_agent", False))
+    allow_unrecorded_heads = bool(getattr(args, "allow_unrecorded_heads", False))
+    refused = sandbox.refusal(found=confinement, unconfined_checks=unconfined_checks,
+                              unconfined_agent=unconfined_agent)
+    if refused:
+        raise WorkerError(refused)
+    # Each opt-out is the operator's own and is said out loud: here, in the start line and in the ledger.
+    for flag, said, what in (
+            ("--unconfined-checks", unconfined_checks, "the checks run the change's own code with no sandbox"),
+            ("--unconfined-agent", unconfined_agent, "the agent runs on other people's text with no sandbox"),
+            ("--allow-unrecorded-heads", allow_unrecorded_heads,
+             "a head this state directory has no record of pushing is built rather than parked")):
+        if said:
+            print(f"autoform work: {flag}: {what}", file=sys.stderr, flush=True)
     checkout = gitops.toplevel((args.checkout or Path.cwd()).resolve())
     if not (PLUGIN_ROOT / LEAF).is_file():
         raise WorkerError(f"run the loop from an AutoformBot plugin checkout: {PLUGIN_ROOT / LEAF} is missing")
@@ -316,15 +333,6 @@ def _run(args: argparse.Namespace) -> int:
     profile_prefix = args.branch_prefix or profile.branch_prefix
     if not profile_prefix.endswith("/"):
         raise WorkerError("--branch-prefix must end with '/'")
-    confinement = sandbox.mechanism()
-    unconfined = [name for name, said in (("--unconfined-checks", args.unconfined_checks),
-                                          ("--unconfined-agent", args.unconfined_agent)) if not said]
-    if not confinement and unconfined:
-        raise WorkerError(
-            "this machine offers no sandbox (neither bwrap nor user and mount namespaces with setpriv), and "
-            "the checks run the change's own code while the agent runs on other people's text: install "
-            f"bubblewrap, run the loop in a container, or say so with {' and '.join(unconfined)}"
-        )
     state = State(state_dir, worker=worker_id, run=run_id)
     if args.budget is None and args.loop:
         print("autoform work: no --budget: the agents run until you stop the loop", file=sys.stderr, flush=True)
@@ -371,9 +379,9 @@ def _run(args: argparse.Namespace) -> int:
         jobs=jobs,
         agent_env_extra=tuple(getattr(args, "agent_env", []) or ()),
         agent_paths=tuple(Path(name).resolve() for name in (getattr(args, "agent_path", []) or ())),
-        unconfined_checks=bool(getattr(args, "unconfined_checks", False)),
-        unconfined_agent=bool(getattr(args, "unconfined_agent", False)),
-        allow_unrecorded_heads=bool(getattr(args, "allow_unrecorded_heads", False)),
+        unconfined_checks=unconfined_checks,
+        unconfined_agent=unconfined_agent,
+        allow_unrecorded_heads=allow_unrecorded_heads,
     )
     agent_env = dict(os.environ)
     # Claim-board pushes run git in this process's environment: take HTTPS credentials from gh, as pushes do.
@@ -387,10 +395,10 @@ def _run(args: argparse.Namespace) -> int:
         f"autoform work: {worker_id} on {repository} ({profile.source}), agent {settings.agent.label}, "
         f"jobs {','.join(kind for kind in JOBS if kind in jobs)}, "
         f"pushing to {fork}, claims on {settings.claims_repo}, state in {state_dir}, "
-        f"checks confined by {'nothing (--unconfined-checks)' if args.unconfined_checks else confinement}, "
-        f"agent by {'nothing (--unconfined-agent)' if args.unconfined_agent else confinement}"
+        f"checks confined by {'nothing (--unconfined-checks)' if unconfined_checks else confinement}, "
+        f"agent by {'nothing (--unconfined-agent)' if unconfined_agent else confinement}"
         + (", heads it has no record of pushing allowed (--allow-unrecorded-heads)"
-           if args.allow_unrecorded_heads else ""),
+           if allow_unrecorded_heads else ""),
         flush=True,
     )
     return worker.run()

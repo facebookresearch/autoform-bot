@@ -8,6 +8,7 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -2607,3 +2608,181 @@ def test_the_loop_opens_pull_requests_nobody_else_may_push_to(tmp_path, monkeypa
     number, url = github.create_pull_request("up/proj", base="main", head="octo:b", title="T", body="B")
     assert number == 7 and url == "https://example.invalid/7"
     assert seen["body"]["maintainer_can_modify"] is False  # type: ignore[index]
+
+
+# ---------------------------------------------------------------- confinement before the loop starts
+
+
+def _no_github(*_args, **_kwargs):
+    raise AssertionError("the loop reached GitHub before deciding whether it may start")
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_without_a_sandbox_the_loop_refuses_to_start_before_anything_else(monkeypatch, capsys, dry_run):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    monkeypatch.setattr(sandbox, "mechanism", lambda: "")
+    monkeypatch.setattr(cli, "GitHub", _no_github)
+    monkeypatch.setattr(cli.gitops, "toplevel", _no_github)
+    status = main(["work", "run", *(["--dry-run"] if dry_run else [])])
+    told = capsys.readouterr().err
+    assert status == 2 and "no sandbox" in told and "--unconfined-checks and --unconfined-agent" in told, told
+    # One opt-out is not the other: each half still needs its own.
+    status = main(["work", "run", "--unconfined-checks", *(["--dry-run"] if dry_run else [])])
+    told = capsys.readouterr().err
+    assert status == 2 and "say so with --unconfined-agent," in told and "--unconfined-checks and" not in told, told
+
+
+def test_each_opt_out_is_said_out_loud_before_the_loop_goes_on(monkeypatch, capsys):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    monkeypatch.setattr(sandbox, "mechanism", lambda: "")
+
+    def stop_here(*_args, **_kwargs):
+        raise cli.WorkerError("stopped by the test after the confinement check")
+
+    monkeypatch.setattr(cli.gitops, "toplevel", stop_here)
+    status = main(["work", "run", "--dry-run", "--unconfined-checks", "--unconfined-agent",
+                   "--allow-unrecorded-heads"])
+    told = capsys.readouterr().err
+    assert status == 2 and "stopped by the test" in told, told
+    assert "autoform work: --unconfined-checks: the checks run the change's own code with no sandbox" in told
+    assert "autoform work: --unconfined-agent: the agent runs on other people's text with no sandbox" in told
+    assert "autoform work: --allow-unrecorded-heads: a head this state directory has no record of pushing" in told
+    # Where a sandbox exists, nothing is said that the operator did not ask for.
+    monkeypatch.setattr(sandbox, "mechanism", lambda: "unshare")
+    assert main(["work", "run", "--dry-run"]) == 2
+    told = capsys.readouterr().err
+    assert "stopped by the test" in told and "--unconfined" not in told and "--allow-unrecorded" not in told
+
+
+def test_macos_refuses_and_points_to_a_linux_machine_or_the_opt_outs(monkeypatch, capsys):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    # Whatever programs it finds there, macOS offers no mechanism the loop trusts.
+    monkeypatch.setattr(sandbox.sys, "platform", "darwin")
+    monkeypatch.setattr(sandbox.lean_probe, "find_program", lambda name: f"/usr/local/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == ""
+    monkeypatch.setattr(cli, "GitHub", _no_github)
+    monkeypatch.setattr(cli.gitops, "toplevel", _no_github)
+    assert main(["work", "run", "--dry-run"]) == 2
+    told = capsys.readouterr().err
+    assert "macOS offers no sandbox" in told and "Linux virtual machine or container" in told, told
+    assert "--unconfined-checks and --unconfined-agent" in told
+    assert sandbox.refusal(found="", unconfined_checks=True, unconfined_agent=True, platform="darwin") == ""
+
+
+def test_the_tested_namespace_mechanism_comes_before_bwrap(monkeypatch):
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox.lean_probe, "find_program", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == "unshare"
+    # bwrap only where the namespaces cannot be made without it.
+    monkeypatch.setattr(sandbox, "_works", lambda command: command[0] == "bwrap")
+    assert sandbox.mechanism() == "bwrap"
+    monkeypatch.setattr(sandbox.lean_probe, "find_program",
+                        lambda name: None if name == "setpriv" else f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == "bwrap"
+    monkeypatch.setattr(sandbox, "_works", lambda command: False)
+    assert sandbox.mechanism() == ""
+
+
+def test_a_key_or_a_token_of_the_operator_s_making_reaches_the_agent_and_the_loop_makes_none(tmp_path):
+    home = tmp_path / "operator-home"
+    home.mkdir()
+    base = agent_env({"PATH": "/bin", "HOME": str(home), "CLAUDE_CODE_OAUTH_TOKEN": "long-lived",
+                      "ANTHROPIC_API_KEY": "scoped", "DEPLOYMENT_KEY": "named", "OTHER_KEY": "not named"},
+                     scratch=tmp_path / "scratch")
+    env = backend_env(base, backend="claude", scratch=tmp_path / "scratch", extra=["DEPLOYMENT_KEY"])
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "long-lived" and env["ANTHROPIC_API_KEY"] == "scoped"
+    assert env["DEPLOYMENT_KEY"] == "named" and "OTHER_KEY" not in env
+    # With no login of the operator's, none is made: nothing in the agent's home holds a credential.
+    config = Path(env["CLAUDE_CONFIG_DIR"])
+    assert sorted(path.name for path in config.iterdir()) == ["settings.json"]
+    assert list(home.iterdir()) == []
+
+
+# ---------------------------------------------------------------- the agent's own directory
+
+
+@pytest.mark.parametrize("planted", ["home", "tmp", "config"])
+def test_a_link_in_place_of_the_agent_s_home_or_configuration_is_refused_not_followed(tmp_path, planted):
+    home = tmp_path / "operator-home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / ".credentials.json").write_text('{"token": "claude-login"}\n')
+    elsewhere = tmp_path / "operator-home" / ".config"
+    elsewhere.mkdir()
+    root = tmp_path / "state" / "workers" / "w1" / "agent"
+    root.mkdir(parents=True)
+    # What a run can leave in the directory it may write, if the loop did not make it again first.
+    if planted == "home":
+        (root / "home-claude").symlink_to(elsewhere)
+    else:
+        (root / "home-claude").mkdir()
+        (root / "home-claude" / ("tmp" if planted == "tmp" else "claude-config")).symlink_to(elsewhere)
+    base = agent_env({"PATH": "/bin", "HOME": str(home)}, scratch=tmp_path / "loop")
+    with pytest.raises(workspace.UnsafePath, match="symbolic link"):
+        backend_env(base, backend="claude", scratch=tmp_path / "loop", home_root=root)
+    # Nothing was made, copied or written where the link points, and the operator's login is as it was.
+    assert list(elsewhere.iterdir()) == []
+    assert json.loads((home / ".claude" / ".credentials.json").read_text()) == {"token": "claude-login"}
+
+
+def test_directories_are_made_one_component_at_a_time_without_following_a_link(tmp_path):
+    root = tmp_path / "agent"
+    root.mkdir()
+    made = workspace.make_directories(root, "home-claude", "tmp")
+    assert made == root / "home-claude" / "tmp" and made.is_dir()
+    assert workspace.make_directories(root, "home-claude", "tmp") == made  # already there: kept
+    (root / "a-file").write_text("x")
+    with pytest.raises(workspace.UnsafePath, match="not a directory"):
+        workspace.make_directories(root, "a-file", "tmp")
+    (root / "dangling").symlink_to(tmp_path / "nowhere")
+    with pytest.raises(workspace.UnsafePath, match="symbolic link"):
+        workspace.make_directories(root, "dangling", "tmp")
+    assert not (tmp_path / "nowhere").exists()
+
+
+@posix_only
+def test_a_run_in_the_agent_s_own_directory_is_never_resumed(tmp_path):
+    calls = tmp_path / "calls.txt"
+    script = tmp_path / "claude"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, sys
+        sys.stdin.read()
+        with open({str(calls)!r}, "a") as out:
+            out.write(" ".join(sys.argv[1:]) + "\\n")
+        print(json.dumps({{"type": "result", "total_cost_usd": 1.0, "num_turns": 1, "session_id": "s9",
+                          "usage": {{}}, "is_error": True, "api_error_status": 429, "result": "x"}}))
+        """))
+    script.chmod(0o755)
+    env = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    agent_dir = tmp_path / "state" / "agent"
+    prepared: list[str] = []
+    pauses: list[float] = []
+
+    def prepare() -> Path:
+        prepared.append("made again")
+        return workspace.fresh_directory(agent_dir)
+
+    runner = AgentRunner(env=env, scratch=tmp_path / "loop", home_root=agent_dir, prepare=prepare,
+                         sleep=pauses.append)
+    # A triage or a text repair: its working directory is one the caller made under the agent's own.
+    cwd = Path(tempfile.mkdtemp(prefix="triage-", dir=prepare()))
+    usage = runner.run(AgentSpec("claude"), "go", cwd=cwd, transcript=tmp_path / "t" / "a.jsonl", timeout=60)
+    assert usage.rate_limited and usage.resumes == 0 and not pauses
+    assert len(calls.read_text().splitlines()) == 1 and "--resume" not in calls.read_text()
+    assert prepared == ["made again"] and cwd.is_dir()  # its working directory was not removed under it
+    # A run in the worktree still makes its directory again for every attempt, a resumed one included.
+    calls.unlink()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    usage = runner.run(AgentSpec("claude"), "go", cwd=worktree, transcript=tmp_path / "t" / "b.jsonl", timeout=60)
+    assert usage.resumes == runner.max_resumes and len(prepared) == 1 + runner.max_resumes + 1
+    assert "--resume" in calls.read_text()

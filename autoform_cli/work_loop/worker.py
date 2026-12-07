@@ -326,7 +326,11 @@ class Worker:
 
     def run(self) -> int:
         self.state.event("worker-start", agent=self.s.agent.label, loop=self.s.loop, dry_run=self.s.dry_run,
-                         host=socket.gethostname(), pid=os.getpid())
+                         host=socket.gethostname(), pid=os.getpid(),
+                         # What confines the checks and the agent, and each opt-out the operator passed.
+                         checks_sandbox=self.box.kind or "none", agent_sandbox=self.agent_sandbox().kind or "none",
+                         unconfined_checks=self.s.unconfined_checks, unconfined_agent=self.s.unconfined_agent,
+                         allow_unrecorded_heads=self.s.allow_unrecorded_heads)
         if not self.s.dry_run and "author" in self.s.jobs:
             self.release_stale_claims()
         status = 0
@@ -1905,9 +1909,11 @@ class Worker:
 
         It is the only place besides the worktree that an agent may write, so a run that replaced it, or
         one of the files in it, with a link into the operator's home would otherwise send the next run's
-        prompt, report or configuration there. The loop does this while no run of its own is going.
+        prompt, report or configuration there. The loop does this while no run of its own is going, and
+        stops whatever an earlier run left behind first, so nothing can put a link back once it is made.
         """
 
+        self.reap()
         return workspace.fresh_directory(self.agent_dir)
 
     def settings_back(self, before: Mapping[str, bytes | None], label: str, *, raising: bool = True) -> None:

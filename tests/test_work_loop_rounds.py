@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from autoform_cli.work_loop import sandbox
+
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the work loop runs on Linux and macOS")
 
 ARTICLE = "af_0123456789abcdef01234567"
@@ -401,6 +403,9 @@ def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str
         # The agent runs in a sandbox that leaves it its own work and nothing else; the fake one keeps its
         # script beside the test's other files, as an operator's agent keeps a cache of its own.
         "--agent-path", str(root),
+        # A machine with no sandbox (a CI runner that refuses unprivileged namespaces, say) runs the rounds
+        # with the opt-outs the loop asks for there; the tests of the sandbox itself skip on it.
+        *([] if sandbox.mechanism() else ["--unconfined-checks", "--unconfined-agent"]),
         "--claims-repo", "file://" + str(world["remotes"] / "octo" / "claims.git"),
         "--state-dir", str(root / "state"), *extra,
     ]
@@ -606,8 +611,35 @@ def test_a_head_no_state_directory_knows_is_parked_unless_the_operator_allows_it
     ]))
     allowed = run_loop(world, "--only", "fix", "--state-dir", again, "--allow-unrecorded-heads")
     assert "--allow-unrecorded-heads" in allowed.stdout and '"outcome": "pushed"' in allowed.stdout, allowed.stdout
+    assert "autoform work: --allow-unrecorded-heads: a head this state directory" in allowed.stderr
     told = [json.loads(line) for line in (Path(again) / "ledger.jsonl").read_text().splitlines()]
     assert any(row["event"] == "head-unrecorded" and row["allowed"] is True for row in told)
+    assert [row["allow_unrecorded_heads"] for row in told if row["event"] == "worker-start"] == [True]
+    # The run that parked it was not given that leave, and its ledger says so too.
+    parked = [json.loads(line) for line in (Path(elsewhere) / "ledger.jsonl").read_text().splitlines()]
+    assert [row["allow_unrecorded_heads"] for row in parked if row["event"] == "worker-start"] == [False]
+
+
+def test_running_with_no_sandbox_is_said_on_standard_error_in_the_start_line_and_in_the_ledger(world):
+    result = run_loop(world, "--dry-run", "--unconfined-checks", "--unconfined-agent")
+    assert "autoform work: --unconfined-checks: the checks run the change's own code with no sandbox" in result.stderr
+    assert "autoform work: --unconfined-agent: the agent runs on other people's text with no sandbox" in result.stderr
+    assert "checks confined by nothing (--unconfined-checks), agent by nothing (--unconfined-agent)" in result.stdout
+    start = [row for row in events(world) if row["event"] == "worker-start"]
+    assert len(start) == 1 and start[0]["checks_sandbox"] == "none" and start[0]["agent_sandbox"] == "none"
+    assert start[0]["unconfined_checks"] is True and start[0]["unconfined_agent"] is True
+
+
+def test_a_run_on_a_machine_with_a_sandbox_names_it_and_needs_no_opt_out(world):
+    found = sandbox.mechanism()
+    if not found:
+        pytest.skip("this machine offers no sandbox")
+    result = run_loop(world, "--dry-run")
+    assert f"checks confined by {found}, agent by {found}" in result.stdout, result.stdout
+    assert "--unconfined" not in result.stderr
+    start = [row for row in events(world) if row["event"] == "worker-start"]
+    assert start[0]["checks_sandbox"] == found and start[0]["agent_sandbox"] == found
+    assert start[0]["unconfined_checks"] is False and start[0]["unconfined_agent"] is False
 
 
 def test_contested_findings_get_a_reply_and_no_push(world):

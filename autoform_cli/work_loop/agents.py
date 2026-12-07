@@ -303,22 +303,20 @@ def backend_env(base: Mapping[str, str], *, backend: str, scratch: Path, home_ro
            if name in _AGENT_VARIABLES or name in _CHECK_SETTINGS or name in wanted or name.startswith(allowed)}
     # Under the agent's own root, which the loop makes again for every run.
     root = home_root or scratch
-    root.mkdir(parents=True, exist_ok=True)
-    # The root was emptied for this run; what is made inside it must be real directories, not links.
-    workspace.real_directory(root)
-    home = root / f"home-{backend}"
-    (home / "tmp").mkdir(parents=True, exist_ok=True)
-    workspace.real_directory(home / "tmp")
-    env["HOME"], env["TMPDIR"] = str(home), str(home / "tmp")
+    if not os.path.lexists(root):
+        root.mkdir(parents=True)
+    # What is made inside it must be real directories: each component is checked with lstat and never
+    # followed, so a link a run left in place of its home or configuration is refused, not written through.
+    home = workspace.make_directories(root, f"home-{backend}")
+    tmp = workspace.make_directories(home, "tmp")
+    env["HOME"], env["TMPDIR"] = str(home), str(tmp)
     elan = env.get("ELAN_HOME") or (str(Path(base["HOME"]) / ".elan") if base.get("HOME") else "")
     if elan:
         env["ELAN_HOME"] = elan
     places = login_files(base, backend=backend, scratch=scratch, home_root=home_root)
     if places is not None:
         source, copy = places
-        config = copy.parent
-        config.mkdir(parents=True, exist_ok=True)
-        workspace.real_directory(config)
+        config = workspace.make_directories(home, copy.parent.name)
         # A copy, not a link: inside a sandbox a link would lead to a home that is not there, and a link
         # would let the agent write the operator's own file. Nothing goes back the other way.
         copy_login(source, copy)
@@ -557,6 +555,11 @@ class AgentRunner:
         session: str | None = None
         text = prompt
         usage = Usage(backend=spec.backend, model=spec.model, transcript=str(transcript))
+        # A run that works in a directory under the agent's own (a review, a triage, the repair of a pull
+        # request's text) is never resumed: that directory cannot be made again without removing the run's
+        # own working directory, and a resumed attempt would meet whatever the one before left in it. A
+        # rate-limited one ends, and the worker backs off as it does after any rate-limited run.
+        own_directory = Path(cwd).is_relative_to(self.home_root)
         for attempt in range(self.max_resumes + 1):
             if self._stopping:
                 raise Stopped(usage if attempt else None)
@@ -567,10 +570,10 @@ class AgentRunner:
             command = agent_command(spec, cwd=cwd, resume=session, extra_args=self.extra_args.get(spec.backend, ()),
                                     budget_usd=budget_usd, restricted=restricted)
             # Its directory is made again before every attempt, a resumed one included — unless this run
-            # works in a directory the caller made there (a review's empty one), which is never resumed.
-            # What the attempt before left running is stopped first, so nothing of it can put a link back
-            # between the remake and the writes that follow.
-            if not Path(cwd).is_relative_to(self.home_root):
+            # works in a directory the caller made there, which the caller made just now and which is never
+            # resumed. What the attempt before left running is stopped first, so nothing of it can put a
+            # link back between the remake and the writes that follow.
+            if not own_directory:
                 self.reap()
                 self.prepare()
             env = backend_env(self.env, backend=spec.backend, scratch=self.scratch, home_root=self.home_root,
@@ -584,8 +587,10 @@ class AgentRunner:
             if status is None:
                 usage.timed_out = True
                 break
-            # A restricted run is never resumed: each run is judged on its own transcript.
-            if restricted or not usage.rate_limited or not usage.session or attempt == self.max_resumes:
+            # A restricted run is never resumed: each run is judged on its own transcript. Nor is one in the
+            # agent's own directory (above).
+            if (restricted or own_directory or not usage.rate_limited or not usage.session
+                    or attempt == self.max_resumes):
                 break
             session, text = usage.session, _RESUME_PROMPT
             self.sleep(min(self.resume_pause * (attempt + 1), max(0.0, timeout - (time.monotonic() - start))))

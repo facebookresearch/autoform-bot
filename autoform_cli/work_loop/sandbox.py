@@ -4,14 +4,16 @@ An environment without credentials is not enough on its own. A program that
 runs as the operator can read an absolute path, find the account's home through
 ``getpwuid`` and look for an agent's socket in the temporary directory, so the
 checks need a boundary rather than a tidy environment. This module makes one
-from whatever the machine has: ``bwrap`` (bubblewrap) where it is installed,
-else Linux user and mount namespaces through ``unshare``. The commands then run
+from whatever the machine has: Linux user and mount namespaces through
+``unshare``, the mechanism exercised end to end, else ``bwrap`` (bubblewrap)
+where namespaces cannot be made without it. The commands then run
 with the operator's home, the temporary directory and the session's runtime
 directory replaced by empty ones, with the worktree, the scratch and Lean's
 toolchain bound back (the toolchain read-only), and with no network.
 
-Where the machine offers neither, :func:`choose` returns nothing and the loop
-refuses to run unless the operator passes ``--unconfined-checks``. That is a
+Where the machine offers neither, macOS always among them, :func:`mechanism`
+returns nothing and the loop refuses to start, a dry run included, unless the
+operator passes ``--unconfined-checks`` and ``--unconfined-agent``. That is a
 decision for the operator, not a default: without a boundary, a build runs with
 everything the account can reach.
 """
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -118,14 +121,42 @@ def pid_namespace_works() -> bool:
 
 
 def mechanism() -> str:
-    """The confinement this machine offers: ``"bwrap"``, ``"unshare"`` or ``""``."""
+    """The confinement this machine offers: ``"unshare"``, ``"bwrap"`` or ``""``.
 
-    if lean_probe.find_program("bwrap") and _works(["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--", "true"]):
-        return "bwrap"
+    The namespace mechanism comes first: it is the one a real Lean build and a project's whole preflight
+    have run inside. ``bwrap`` is taken only where that cannot work — a kernel or container that refuses an
+    unprivileged user namespace to ``unshare`` but not to a privileged ``bwrap``, or a machine without
+    util-linux's ``mount`` and ``setpriv``. macOS has neither, and no other mechanism is trusted there: a
+    ``sandbox-exec`` profile written without a way to test it would give assurance it may not deserve.
+    """
+
+    if sys.platform == "darwin":
+        return ""
     if all(lean_probe.find_program(name) for name in ("unshare", "mount", "setpriv")) and _works(
             ["unshare", "--user", "--map-root-user", "--mount", "--net", "--", "true"]):
         return "unshare"
+    if lean_probe.find_program("bwrap") and _works(["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--", "true"]):
+        return "bwrap"
     return ""
+
+
+def refusal(*, found: str, unconfined_checks: bool, unconfined_agent: bool, platform: str | None = None) -> str:
+    """Why the loop must not start, or ``""``: a run with no mechanism (``found`` is ``""``) needs the
+    operator to say so for the checks and for the agent, each with its own flag."""
+
+    missing = [name for name, said in (("--unconfined-checks", unconfined_checks),
+                                       ("--unconfined-agent", unconfined_agent)) if not said]
+    if found or not missing:
+        return ""
+    opt_out = " and ".join(missing)
+    if (platform or sys.platform) == "darwin":
+        return ("macOS offers no sandbox this loop can use, and the checks run the change's own code while the "
+                "agent runs on other people's text: run the loop in a Linux virtual machine or container, or "
+                f"say so with {opt_out}, which run them with everything your account reaches")
+    return ("this machine offers no sandbox (neither user and mount namespaces with util-linux's unshare, mount "
+            "and setpriv, nor bwrap), and the checks run the change's own code while the agent runs on other "
+            "people's text: allow unprivileged user namespaces, install bubblewrap, run the loop in a container, "
+            f"or say so with {opt_out}, which run them with everything your account reaches")
 
 
 @dataclass(frozen=True, slots=True)
