@@ -36,8 +36,9 @@ BUDGETS = {
     "autoform_cli/reference/validation-and-audit.md": 246,  # #193's credit rule; #485's list of captioned commands.
     # Queue and review jobs, what they trust and refuse, the hand-in table; how the agent and the checks are
     # confined and what that does not promise, what a change may not touch, which heads are built, where it
-    # refuses to start (macOS, no sandbox), which runs are never resumed, the mount check and linked state paths.
-    "autoform_cli/reference/work-loop.md": 398,
+    # refuses to start (macOS, root, no sandbox), which runs are never resumed, the mount check and linked
+    # state paths.
+    "autoform_cli/reference/work-loop.md": 400,
     "autoform_cli/reference/work.md": 125,
     "servers/README.md": 121,
     "skills/agent-review/SKILL.md": 63,

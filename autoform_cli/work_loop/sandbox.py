@@ -136,9 +136,10 @@ def mechanism() -> str:
     unprivileged user namespace to ``unshare`` but not to a privileged ``bwrap``, or a machine without
     util-linux's ``mount`` and ``setpriv``. macOS has neither, and no other mechanism is trusted there: a
     ``sandbox-exec`` profile written without a way to test it would give assurance it may not deserve.
+    Nor is anything offered to root: see :func:`running_as_root`.
     """
 
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" or running_as_root():
         return ""
     # The probe is the whole namespace script, the read-only check included: a machine where some mount
     # stays writable is one where that mechanism refuses every command, so it is not offered at all.
@@ -148,6 +149,18 @@ def mechanism() -> str:
     if lean_probe.find_program("bwrap") and _works(["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--", "true"]):
         return "bwrap"
     return ""
+
+
+def running_as_root() -> bool:
+    """Whether this process runs as the machine's root.
+
+    Both mechanisms map the account running them to the root of a user namespace. From an ordinary account
+    that root is the account itself; from root it is the machine's own, which owns the raw devices under
+    ``/dev``, the kernel settings under ``/proc/sys`` and the kernel filesystems the read-only check lets
+    stay writable, so dropping every capability no longer keeps a command from writing them.
+    """
+
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def refusal(*, found: str, unconfined_checks: bool, unconfined_agent: bool, platform: str | None = None) -> str:
@@ -163,6 +176,11 @@ def refusal(*, found: str, unconfined_checks: bool, unconfined_agent: bool, plat
         return ("macOS offers no sandbox this loop can use, and the checks run the change's own code while the "
                 "agent runs on other people's text: run the loop in a Linux virtual machine or container, or "
                 f"say so with {opt_out}, which run them with everything your account reaches")
+    if running_as_root():
+        return ("the loop runs as root, where a sandbox's root is the machine's own and confines nothing, and the "
+                "checks run the change's own code while the agent runs on other people's text: run the loop as an "
+                f"unprivileged account (a user of its own in the container or virtual machine), or say so with "
+                f"{opt_out}, which run them with everything your account reaches")
     return ("this machine offers no sandbox (neither user and mount namespaces with util-linux's unshare, mount "
             "and setpriv, nor bwrap), and the checks run the change's own code while the agent runs on other "
             "people's text: allow unprivileged user namespaces, install bubblewrap, run the loop in a container, "

@@ -357,6 +357,8 @@ and `--unconfined-agent`, which run them with everything your account reaches;
 each is named on standard error, in the start line and in the ledger's
 `worker-start` event. macOS has no mechanism the loop trusts, so there it always
 refuses: run the loop in a Linux virtual machine or container, or pass both.
+It refuses as root too, where a sandbox's root is the machine's own: run it as
+an unprivileged account, a user of its own in that container or machine.
 The namespace mechanism checks the mounts before a command starts and runs
 nothing if one is still writable, apart from kernel filesystems only the
 machine's root may write (`configfs`, `efivarfs` and the like).

@@ -2890,3 +2890,33 @@ def test_a_confined_command_finds_no_writable_mount_but_its_own_and_no_cgroup_tr
     done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     assert done.returncode == 125 and "started" not in done.stdout, (done.stdout, done.stderr)
     assert f"{sandbox.STAGE_ROOT}/.autoform-work-keep" in done.stderr
+
+
+def test_as_root_no_sandbox_is_offered_and_the_loop_refuses_until_told(monkeypatch, capsys):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    # As root, a namespace's root is the machine's own: whatever the machine offers, nothing is used.
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox.lean_probe, "find_program", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == "unshare"
+    monkeypatch.setattr(sandbox.os, "geteuid", lambda: 0)
+    assert sandbox.running_as_root() and sandbox.mechanism() == ""
+    monkeypatch.setattr(cli, "GitHub", _no_github)
+    monkeypatch.setattr(cli.gitops, "toplevel", _no_github)
+    assert main(["work", "run", "--dry-run"]) == 2
+    told = capsys.readouterr().err
+    assert "runs as root" in told and "unprivileged account" in told, told
+    assert "--unconfined-checks and --unconfined-agent" in told
+    # The opt-outs stay the operator's explicit choice, said out loud as everywhere else.
+    def stop_here(*_args, **_kwargs):
+        raise cli.WorkerError("stopped by the test after the confinement check")
+
+    monkeypatch.setattr(cli.gitops, "toplevel", stop_here)
+    assert main(["work", "run", "--dry-run", "--unconfined-checks", "--unconfined-agent"]) == 2
+    told = capsys.readouterr().err
+    assert "stopped by the test" in told and "--unconfined-checks: the checks run" in told, told
+    # An ordinary account is offered the sandbox again.
+    monkeypatch.setattr(sandbox.os, "geteuid", lambda: 1000)
+    assert not sandbox.running_as_root() and sandbox.mechanism() == "unshare"
