@@ -28,6 +28,8 @@ def test_the_stub_keeps_the_verify_workflow_name_triggers_and_jobs() -> None:
     # Parsed as GitHub would: a deploy or required check waits on the name, triggers and jobs.
     parsed, verify = yaml.safe_load(stub), yaml.safe_load(real.replace("{{", "").replace("}}", ""))
     surface = ("name", True, "permissions")  # PyYAML reads the `on` key as True.
+    # The weekly run only renews the audit's replay record, which the stub has no use for.
+    verify[True].pop("schedule")
     assert [parsed[key] for key in surface] == [verify[key] for key in surface]
     jobs = {job: (spec["name"], spec.get("needs")) for job, spec in verify["jobs"].items()}
     assert jobs == {"compile": ("compile", None), "audit": ("build", "compile")}
