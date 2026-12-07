@@ -5809,10 +5809,10 @@ def test_a_source_note_ends_with_the_articles_that_cite_it_by_the_heading_they_n
     tree = _cited_by(out / "sources/paper.md")
     assert [" ".join("".join(p.itertext()).split()) for p in tree.iter("p")] == ["2 articles cite this note."]
     assert _items(tree) == [
-        "Base: The paper; A heading it lacks -> ../roadmap/README.md#base",
+        "Base: The paper; A heading it lacks -> ../wiki/README.md#base",
         "Lemma 3 -> #lemma-3",
-        "Base: Paper, Lemma 3 -> ../roadmap/README.md#base",
-        "Top: Paper, Lemma 3 (p. 4); Stacks, tag 03H0 -> ../roadmap/README.md#top",
+        "Base: Paper, Lemma 3 -> ../wiki/README.md#base",
+        "Top: Paper, Lemma 3 (p. 4); Stacks, tag 03H0 -> ../wiki/README.md#top",
     ]
     assert "Cited by" not in (out / "sources/other.md").read_text(encoding="utf-8")
 
@@ -5858,16 +5858,16 @@ def test_a_citations_title_and_label_reach_the_note_only_as_their_text(tmp_path:
     assert all(attrib == {"class": "arithmatex"} and not children for attrib, children, _ in spans)
     assert ["".join(code.itertext()) for code in tree.iter("code")] == ["<b>x</b>"]
     assert _items(tree) == [
-        r"Top \(a`b\) and more: ![scan](../sources/scan.pdf) -> ../roadmap/README.md#top",
+        r"Top \(a`b\) and more: ![scan](../sources/scan.pdf) -> ../wiki/README.md#top",
         r"Lemma \(x`y\) -> #lemma-xy",
-        r"Top \(a`b\) and more: Tick, \(c`d\) (p. 2) -> ../roadmap/README.md#top",
+        r"Top \(a`b\) and more: Tick, \(c`d\) (p. 2) -> ../wiki/README.md#top",
         "Lemma 4 -> #lemma-4",
         'Top \\(a`b\\) and more: <span class="arithmatex"><script>alert(593)</script></span>'
-        " -> ../roadmap/README.md#top",
-        "Gons: Gons, p. 9 -> ../roadmap/README.md#%24n%24-gons",
+        " -> ../wiki/README.md#top",
+        "Gons: Gons, p. 9 -> ../wiki/README.md#%24n%24-gons",
         "Lemma 5 -> #lemma-5",
         'Top \\(a`b\\) and more: The <b>x</b> case; <span class="arithmatex"><img src="scan.pdf"></span>'
-        " -> ../roadmap/README.md#top",
+        " -> ../wiki/README.md#top",
     ]
 
 
