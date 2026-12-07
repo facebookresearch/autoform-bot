@@ -117,8 +117,7 @@ The audits' errors, each naming what to change:
   definition itself`, for a `lean:` name that is a `NAME._unsafe_rec` copy.
 - `kernel replay of the root package failed: ...`, naming the first
   declaration the kernel rejects.
-- `environment already contains 'propext'`: the build declares a core name
-  itself, differently from the toolchain.
+- `environment already contains 'propext'`: the build redeclares a core name.
 - `M declares a theorem N in place of the axiom K declares; rename one of them
   so the audit can run`.
 - `root module M shares its first component R with the toolchain's library;
@@ -133,20 +132,24 @@ symbolic links and deletes tracked files under `.lake` and the manifest's
 packages directory, then its Lean files but the top-level `lakefile.lean` and a
 required path dependency's. Of `compile`'s archive it takes only the root
 `.olean` files, whose structure Lean does not check; statement reviews stay in
-`compile`. It trusts the dependencies, Mathlib's cache, the workflow, Lake's
-configuration and manifest (a `lakefile.lean` and in-repository dependencies run
-there), GitHub, and the release `lean-toolchain` names, a fork's included.
+`compile`. It trusts the dependencies, Mathlib's cache, the workflow, the main
+build a pull request reuses and Lake's traces of it, Lake's configuration and
+manifest (a `lakefile.lean` and in-repository dependencies run there), GitHub,
+and the release `lean-toolchain` names, a fork's included.
+On pull requests, a root module whose bytes, root imports, used root modules
+and dependencies match main's last full replay (each push and weekly; artifact
+`autoform-replay-record`) is not replayed; a `lakefile.lean` project replays in
+full. Modules that declare one name replay together, always if copies differ.
 
-`autoform init` writes `.github/CODEOWNERS.autoform.example`; its comments say
-how to activate owner rules for the policy and `.github/`. Owner rules put
-changes in front of an owner; they do not stop project code on the CI runner.
+`autoform init` writes `.github/CODEOWNERS.autoform.example`, to put changes to
+the policy and `.github/` in front of an owner; it stops no code on the runner.
 
-To reproduce the CI audit locally after a build, with `ROOT_PACKAGE` the Lake
-package name the workflow reads from `lake translate-config toml`, and
-`--targets` in place of `--open-statements` under the strict policy:
+To reproduce the CI audit locally after `lake build`, with `ROOT_PACKAGE` the
+Lake package name the workflow reads from `lake translate-config toml`, and
+`--targets` in place of `--open-statements` under the strict policy (it passes
+only when `lean` exits 0 and prints the `kernel trust clean ...` line last):
 
 ```bash
-lake build
 lake pack /tmp/autoform-root.tgz
 autoform work assumptions blueprint --json > /tmp/autoform-assumptions.json
 python3 .github/autoform_audit.py --open-statements /tmp/autoform-assumptions.json \
@@ -154,6 +157,3 @@ python3 .github/autoform_audit.py --open-statements /tmp/autoform-assumptions.js
 AUTOFORM_AUDIT_LEAN_PATH="$(lake env printenv LEAN_PATH)" LEAN_ABORT_ON_PANIC=1 \
   lean /tmp/autoform-probe.lean
 ```
-
-The audit passes only when `lean` exits 0 and the last line it prints is the
-`kernel trust clean ...` line; the workflow fails the step otherwise.

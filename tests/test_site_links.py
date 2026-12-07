@@ -10,7 +10,10 @@ from __future__ import annotations
 import html
 import random
 import re
+import subprocess
+import sys
 from collections import Counter
+from pathlib import Path
 
 import html5lib
 import pytest
@@ -138,6 +141,83 @@ def test_destination_forms(text: str, expected: list[tuple[str, str | None, int 
     assert _read(text) == expected
 
 
+#: Pages on which a mark could change how the site reads them: a comment written as a destination, a destination on
+#: the next line where a block starts, a title the site cannot close, an autolink in an inline link's opening, and
+#: an empty text, ``[]``. Each with the site's links, each placed at its ``[``, or an autolink's ``<``.
+CHANGING_MARKS = [
+    pytest.param("See [Base](<!-- c -->base.md)\n", [("base.md", 1, 4)], id="comment-in-angle-brackets"),
+    pytest.param("See [Base]( <!-- c --> base.md)\n", [("base.md", 1, 4)], id="comment-before-destination"),
+    pytest.param("See [r].\n\n[r]: <!-- c -->base.md\n", [("base.md", 1, 4)], id="comment-in-definition"),
+    pytest.param("See [a](\n>)\n", [], id="next-line-quote-marker"),
+    pytest.param("[x]:\n## \n\n[b]: base.md\n[x]: lemma.md\n", [("lemma.md", 1, 0)], id="next-line-heading"),
+    pytest.param("[b]:\n- \n\n[b]: base.md\n[x]: lemma.md\n", [("base.md", 1, 0)], id="next-line-list-item"),
+    pytest.param("[](  \n<div>|[b]: \n\n[b]: base.md\n", [], id="next-line-html-block"),
+    pytest.param("See [a](x 't'[]()\n", [("x 't'[]", 1, 4)], id="title-cut"),
+    pytest.param("See [the paper](<https://arxiv.org/abs/1>.\n", [("https://arxiv.org/abs/1", 1, 16)], id="autolink"),
+    pytest.param("See [](\r\nbase.md)\r\n", [("base.md", 1, 4)], id="empty-text-crlf"),
+    pytest.param("See [](\u2028base.md)\n", [("base.md", 1, 4)], id="empty-text-line-separator"),
+    pytest.param("See []<!-- c -->(base.md)\n", [("base.md", 1, 4)], id="empty-text-comment"),
+    pytest.param("See [](\xa0base.md)\n", [("base.md", 1, 4)], id="empty-text-no-break-space"),
+    pytest.param("See `[](`[](base.md)\n", [("base.md", 1, 9)], id="empty-text-after-code"),
+    pytest.param("See [](<base.md)\n", [("<base.md", 1, 4)], id="empty-text-unclosed-angle"),
+]
+
+
+@pytest.mark.parametrize(("text", "expected"), CHANGING_MARKS)
+def test_a_mark_that_could_change_the_page_shows_the_site_s_links_placed(
+    text: str, expected: list[tuple[str, int, int]]
+) -> None:
+    links = site_links(text)
+    assert Counter((link.href, link.title) for link in links) == _site_anchors(text)
+    assert [(link.href, link.line, link.column) for link in links] == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](<base.md>)\n\n[x]: lemma.md\n", id="angle-brackets"),
+        pytest.param(
+            "- [](<base.md>)\n\nSee [x]<!-- c -->[](lemma.md)\n\n- [](<a.md>)\n\n[x]: lemma.md\n", id="each-kept-mark"
+        ),
+        pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](\n  base.md)\n\n[x]: lemma.md\n", id="next-line"),
+        pytest.param("See [x]<!-- c -->[](lemma.md)\n\n- [](<https://x.org/a>)\n\n[x]: lemma.md\n", id="autolink"),
+        pytest.param("[x][](base.md)\n[](\nbase.md)\n", id="collapsed-reference"),
+        pytest.param("[[b][](base.md)]\n\n[b]: base.md\n", id="inside-link-text"),
+        pytest.param("[b] [](base.md)\n\n[b]: lemma.md\n", id="after-a-blank"),
+    ],
+)
+def test_a_page_read_again_keeps_each_mark_that_changes_nothing(text: str) -> None:
+    # The page's first link is read otherwise with all its marks; a mark that changes nothing still places its link.
+    assert [(link.href, link.line, link.column) for link in site_links(text)] == [
+        (href, line, column) for line, column, href, *_ in markdown_links(text)
+    ]
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        pytest.param('Video: <iframe src="https://x.org/v">[Base](<base.md>)</iframe>', id="iframe"),
+        pytest.param("x <textarea>[Base](<base.md>)</textarea>", id="textarea"),
+        pytest.param('x <textarea>[Base](base.md)</textarea> <a href="base.md">raw</a>', id="raw-html-link"),
+    ],
+)
+def test_a_link_a_raw_text_element_hides_leaves_the_link_to_its_address_after_it_shown(hidden: str) -> None:
+    # A browser shows the first link to base.md as text, so the page shows the one under Depends on.
+    text = f"# T\n\n{hidden}\n\n## Depends on\n\n[Lemma](lemma.md) and [Base](<base.md>)\n"
+
+    assert [(link.href, link.section, link.line, link.column) for link in site_links(text)] == [
+        ("lemma.md", "Depends on", 7, 0),
+        ("base.md", "Depends on", 7, 22),
+    ]
+
+
+def test_an_empty_text_before_many_comments_is_read_in_time_linear_in_the_page() -> None:
+    # Each comment after the empty text matches one way, so a page of many cannot stall check.
+    text = "## Depends on\n\nThe empty list []<!-- see below --> is fine.\n\n" + "<!-- a --><!-- b -->\n" * 40
+    code = f"from autoform_cli.markdown import site_links\nassert site_links({text!r}) == []\n"
+    subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parents[1], check=True, timeout=60)
+
+
 def test_lines_are_the_page_s_own_past_frontmatter_comments_and_crlf() -> None:
     text = "---\ntitle: x\n---\n<!-- a comment\n[hidden](no.md)\nover lines -->\n# T\r\n\r\n[a](a.md)\r\n[b][r]\r\n\r\n[r]:\r\n  r.md\r\n"
 
@@ -260,7 +340,7 @@ def test_a_marker_the_site_reads_as_a_destination_is_placed(text: str) -> None:
     assert [(link.href, link.kind) for link in site_links(text)] == [("", "reference")]
 
 
-@pytest.mark.xfail(strict=True, reason="known limit: only a line that is the definition's own quote prefix is skipped")
+# Only a line that is the definition's own quote prefix takes no mark; a deeper one is read again without it.
 @pytest.mark.parametrize(
     "text",
     [
@@ -268,7 +348,7 @@ def test_a_marker_the_site_reads_as_a_destination_is_placed(text: str) -> None:
         pytest.param("> See [x].\n>\n> [x]:\n>    >\n", id="inner-quote-marker"),
     ],
 )
-def test_an_empty_quote_deeper_than_the_definition_still_takes_a_mark(text: str) -> None:
+def test_an_empty_quote_deeper_than_the_definition_links_nothing(text: str) -> None:
     _assert_inert_and_placed(text, verbatim=False)
 
 

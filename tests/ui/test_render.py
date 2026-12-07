@@ -3924,7 +3924,7 @@ def test_a_reference_image_takes_the_last_definition_of_its_label(tmp_path: Path
 def test_a_source_note_holding_markup_keeps_its_heading_ids(tmp_path: Path) -> None:
     """Links into a note name its headings' ids. A note holding a `<` is
     converted to HTML whole, and the site still gives its headings their ids,
-    a repeated one with a suffix (#593)."""
+    a repeated one with a suffix, and the Cited by section follows them (#593)."""
     project = _with_source_notes(tmp_path)
     (project / "blueprint/sources/paper.md").write_text(
         "# Paper\n\n## Lemma 3\n\nWhen $a < b$, the map is open.\n\n## Lemma 3\n\nAgain.\n", encoding="utf-8"
@@ -3935,7 +3935,7 @@ def test_a_source_note_holding_markup_keeps_its_heading_ids(tmp_path: Path) -> N
 
     body = (tmp_path / "out/sources/paper.md").read_text(encoding="utf-8").split("---\n", 2)[2]
     tree = html5lib.parse(site_converter().convert(body), treebuilder="etree", namespaceHTMLElements=False)
-    assert [el.get("id") for el in tree.iter() if el.tag == "h2"] == ["lemma-3", "lemma-3_1"]
+    assert [el.get("id") for el in tree.iter() if el.tag == "h2"] == ["lemma-3", "lemma-3_1", "cited-by"]
 
 
 def test_the_coverage_page_shows_its_contract_as_the_coverage_view(tmp_path: Path) -> None:
@@ -5753,6 +5753,122 @@ def test_source_notes_are_pages_and_their_scans_stay_in_the_repository(tmp_path:
     assert "/blueprint/sources/paper.md" not in chapter
     note = (out / "sources/paper.md").read_text(encoding="utf-8")
     assert f"From the [scan]({_REPOSITORY}/blob/{ref}/blueprint/sources/scan.pdf): ![A figure](figure.png)" in note
+
+
+def _cited_by(note: Path) -> object:
+    """The Cited by section a rendered note ends with, as the site converts it."""
+    text = note.read_text(encoding="utf-8")
+    section = text[text.index("## Cited by") :].split("\n\n\n", 1)[0]
+    return html5lib.parse(site_converter().convert(section), treebuilder="etree", namespaceHTMLElements=False)
+
+
+def _items(tree: object) -> list[str]:
+    """Each list item's own line, as a reader sees it, and where its first link goes."""
+    return [
+        " ".join(((item.text or "") + "".join("".join(child.itertext()) + (child.tail or "") for child in item
+                  if child.tag != "ul")).split()) + " -> " + next(item.iter("a")).get("href")
+        for item in tree.iter("li")
+    ]
+
+
+def test_a_source_note_ends_with_the_articles_that_cite_it_by_the_heading_they_name(tmp_path: Path) -> None:
+    """A note's page lists each article whose `## Sources` links it, under the heading the link names, in the
+    page's order, after the articles that cite the note as a whole or name a heading it lacks, in the book's reading
+    order, each with its links' labels as the locator. A note holding a `<`, published as HTML, still groups by its
+    headings. One article's links to one place, however spelt, give one entry with each label. A chapter page, which
+    lists its part's notes, is left out, and a note nothing cites ends as written (#593)."""
+    project = _with_source_notes(tmp_path)
+    blueprint = project / "blueprint"
+    (blueprint / "sources/paper.md").write_text(
+        "---\n---\n\n# Paper\n\nTranscribed statements.\n\n## Lemma 2\n\nA lemma.\n\n"
+        "## Lemma 3\n\nWhen $a < b$, the map is open.\n",
+        encoding="utf-8",
+    )
+    (blueprint / "sources/other.md").write_text("# Other\n\nNothing cites this.\n", encoding="utf-8")
+    _edit(
+        blueprint / "roadmap/top.md",
+        "- [Paper](../sources/paper.md#lemma-3)",
+        "- [Paper, Lemma 3 (p. 4)](../sources/paper.md#lemma-3)\n- [Stacks, tag 03H0](./../sources/paper.md#lemma-3)",
+    )
+    _edit(
+        blueprint / "roadmap/base.md",
+        "## Depends on\n",
+        "## Sources\n\n- [The paper](../sources/paper.md)\n- [Paper, Lemma 3](../sources/paper.md#lemma-3)\n"
+        "- [A heading it lacks](../sources/paper.md#lemma-9)\n\n## Depends on\n",
+    )
+    _edit(
+        blueprint / "roadmap/README.md",
+        "## Definitions\n",
+        "## Sources\n\n- [Paper source notes](../sources/paper.md#lemma-2)\n\n## Definitions\n",
+    )
+    ref = _commit_project(project)
+    out = tmp_path / "out"
+
+    render_site(blueprint, out, lean_root=project, repository_url=_REPOSITORY, ref=ref)
+
+    tree = _cited_by(out / "sources/paper.md")
+    assert [" ".join("".join(p.itertext()).split()) for p in tree.iter("p")] == ["2 articles cite this note."]
+    assert _items(tree) == [
+        "Base: The paper; A heading it lacks -> ../roadmap/README.md#base",
+        "Lemma 3 -> #lemma-3",
+        "Base: Paper, Lemma 3 -> ../roadmap/README.md#base",
+        "Top: Paper, Lemma 3 (p. 4); Stacks, tag 03H0 -> ../roadmap/README.md#top",
+    ]
+    assert "Cited by" not in (out / "sources/other.md").read_text(encoding="utf-8")
+
+
+def test_a_citations_title_and_label_reach_the_note_only_as_their_text(tmp_path: Path) -> None:
+    """The Cited by section is written after the site's checks of each page, so a title and a label go into it only
+    as the parts the site reads in them: each formula whole, as one formula, even with a backtick in its TeX; code as
+    code; and the rest as text. Raw HTML, a span posing as a formula, code holding HTML and an image are text as
+    typed, and add no element. A statement link's fragment reaches the site as written, and a target that names no
+    file, as one holding a NUL, is passed over (#593)."""
+    project = _with_source_notes(tmp_path)
+    blueprint = project / "blueprint"
+    (blueprint / "sources/paper.md").write_text(
+        "# Paper\n\n## Lemma $x`y$\n\nText.\n\n## Lemma 4\n\nText.\n\n## Lemma 5\n\nText.\n", encoding="utf-8"
+    )
+    (blueprint / "sources/scan.pdf").write_bytes(b"%PDF-1.4\n")
+    _edit(blueprint / "roadmap/top.md", "# Top", "# Top $a`b$ and *more*")
+    _edit(
+        blueprint / "roadmap/top.md",
+        "- [Paper](../sources/paper.md#lemma-3)",
+        "- [Tick, $c`d$ (p. 2)](../sources/paper.md#lemma-xy)\n"
+        "- [The `<b>x</b>` case](../sources/paper.md#lemma-5)\n"
+        '- [<span class="arithmatex"><script>alert(593)</script></span>](../sources/paper.md#lemma-4)\n'
+        '- [<span class="arithmatex"><img src="scan.pdf"></span>](../sources/paper.md#lemma-5)\n'
+        "- [![scan](../sources/scan.pdf)](../sources/paper.md)\n"
+        "- [Bad](../sources/paper.md%00)",
+    )
+    write_annotated(
+        blueprint / "roadmap/$n$-gons.md",
+        "---\ndeclaration: def\n---\n\n# Gons\n\nPolygons.\n\n"
+        "## Sources\n\n- [Gons, p. 9](../sources/paper.md#lemma-4)\n",
+    )
+    _edit(blueprint / "roadmap/README.md", "- [Top](top.md)\n", "- [Top](top.md)\n- [Gons](<$n$-gons.md>)\n")
+    ref = _commit_project(project)
+    out = tmp_path / "out"
+
+    render_site(blueprint, out, lean_root=project, repository_url=_REPOSITORY, ref=ref)
+
+    tree = _cited_by(out / "sources/paper.md")
+    assert not [element for element in tree.iter() if element.tag in {"script", "img", "b"}]
+    spans = [(span.attrib, list(span), "".join(span.itertext())) for span in tree.iter("span")]
+    assert {text for _, _, text in spans} == {r"\(a`b\)", r"\(c`d\)", r"\(x`y\)"}
+    assert all(attrib == {"class": "arithmatex"} and not children for attrib, children, _ in spans)
+    assert ["".join(code.itertext()) for code in tree.iter("code")] == ["<b>x</b>"]
+    assert _items(tree) == [
+        r"Top \(a`b\) and more: ![scan](../sources/scan.pdf) -> ../roadmap/README.md#top",
+        r"Lemma \(x`y\) -> #lemma-xy",
+        r"Top \(a`b\) and more: Tick, \(c`d\) (p. 2) -> ../roadmap/README.md#top",
+        "Lemma 4 -> #lemma-4",
+        'Top \\(a`b\\) and more: <span class="arithmatex"><script>alert(593)</script></span>'
+        " -> ../roadmap/README.md#top",
+        "Gons: Gons, p. 9 -> ../roadmap/README.md#%24n%24-gons",
+        "Lemma 5 -> #lemma-5",
+        'Top \\(a`b\\) and more: The <b>x</b> case; <span class="arithmatex"><img src="scan.pdf"></span>'
+        " -> ../roadmap/README.md#top",
+    ]
 
 
 def test_render_and_check_without_site_warnings_print_every_site_warning(tmp_path: Path) -> None:
