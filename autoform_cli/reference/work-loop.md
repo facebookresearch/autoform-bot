@@ -344,7 +344,7 @@ Every key is optional:
 Both run inside a sandbox: Linux user and mount namespaces through util-linux's
 `unshare` and `setpriv`, else `bwrap` where namespaces cannot be made without
 it. Your home, the temporary directories, the
-shared memory filesystem and the session's runtime directory are replaced by
+shared memory filesystem, the session's runtime directory and the cgroup tree are replaced by
 empty ones, every other mount is read-only, no capability is left, and only
 these are bound back: the worktree (writable), the worker's own directory,
 Lean's toolchain store and the checkout's Git directory (read-only), and, for
@@ -357,6 +357,9 @@ and `--unconfined-agent`, which run them with everything your account reaches;
 each is named on standard error, in the start line and in the ledger's
 `worker-start` event. macOS has no mechanism the loop trusts, so there it always
 refuses: run the loop in a Linux virtual machine or container, or pass both.
+The namespace mechanism checks the mounts before a command starts and runs
+nothing if one is still writable, apart from kernel filesystems only the
+machine's root may write (`configfs`, `efivarfs` and the like).
 
 A run that judges text rather than code — the triage of a task, the repair of a pull request's wording —
 works in a directory of its own under the agent's, never in the worktree and never in the loop's own
@@ -368,7 +371,8 @@ model key and shares the machine's network stack, a path outside your home that
 anyone may read stays readable, and a socket outside the hidden directories (a
 container daemon's, a system bus) is still a socket. Where a process table of
 its own cannot be had, a command inside can also signal your other processes. Run the loop under an account or in a container holding nothing
-else you value.
+else you value. The worker's directories are checked for links all the way up, so a state directory
+reached through one (a home that is itself a link, say) is refused: name its real path with `--state-dir`.
 
 The agent's directory is made again before every attempt, a resumed one included, and the checks' before
 every verification; a run that works in a directory under the agent's (a review, a triage, the repair of a

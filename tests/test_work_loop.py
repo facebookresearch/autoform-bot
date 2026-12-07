@@ -2786,3 +2786,107 @@ def test_a_run_in_the_agent_s_own_directory_is_never_resumed(tmp_path):
     usage = runner.run(AgentSpec("claude"), "go", cwd=worktree, transcript=tmp_path / "t" / "b.jsonl", timeout=60)
     assert usage.resumes == runner.max_resumes and len(prepared) == 1 + runner.max_resumes + 1
     assert "--resume" in calls.read_text()
+
+
+# ---------------------------------------------------------------- what stays writable inside the sandbox
+
+
+_MOUNTINFO = """\
+20 1 0:20 / / ro,relatime shared:1 - btrfs /dev/root rw
+21 20 0:21 / /proc rw,nosuid shared:2 - proc proc rw
+22 20 0:22 / /dev rw,nosuid shared:3 - tmpfs tmpfs rw
+23 22 0:23 / /dev/shm rw shared:4 - tmpfs tmpfs rw
+24 20 0:24 / /sys ro,nosuid - sysfs sysfs rw
+25 24 0:25 / /sys/firmware/efi/efivars rw,nosuid master:5 - efivarfs efivarfs rw
+26 24 0:26 / /sys/kernel/config rw,nosuid - configfs configfs rw
+27 24 0:27 /.. /sys/fs/cgroup rw,nosuid master:6 - cgroup2 cgroup2 rw,nsdelegate
+28 27 0:27 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw,nsdelegate
+29 28 0:28 / /sys/fs/cgroup ro,relatime - tmpfs tmpfs rw
+30 20 0:29 / /home/me rw,relatime - btrfs /dev/root rw
+31 30 0:30 / /home/me ro,relatime - tmpfs tmpfs rw
+32 31 0:29 /state/w1/agent /home/me/state/w1/agent rw,relatime - btrfs /dev/root rw
+33 32 0:31 / /home/me/state/w1/agent/cache rw - tmpfs tmpfs rw
+34 31 0:29 /my\\040work /home/me/my\\040work rw - btrfs /dev/root rw
+"""
+
+
+def _check(tmp_path: Path, mountinfo: str, writable: list[Path]) -> subprocess.CompletedProcess[str]:
+    source = tmp_path / "mountinfo"
+    source.write_text(mountinfo)
+    script = "\n".join(["set -e", *sandbox.read_only_check(writable, source=str(source)), "echo started"])
+    return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True)
+
+
+@posix_only
+def test_the_read_only_check_passes_only_what_is_covered_expected_or_root_s_own(tmp_path):
+    writable = [Path("/home/me/state/w1/agent"), Path("/home/me/my work")]
+    done = _check(tmp_path, _MOUNTINFO, writable)
+    # Mounts with another over them, /proc and /dev, the paths bound back writable and what lies under
+    # them, and the kernel filesystems only root may write: nothing here stops the command.
+    assert done.returncode == 0 and done.stdout.strip() == "started", done.stderr
+    # Nor does a mount under one that something is mounted over: no path reaches it any more.
+    under = "43 30 0:32 / /home/me/data rw,relatime - ext4 /dev/sdc1 rw\n"
+    done = _check(tmp_path, _MOUNTINFO + under, writable)
+    assert done.returncode == 0 and done.stdout.strip() == "started", done.stderr
+
+
+@posix_only
+@pytest.mark.parametrize("planted", [
+    "40 20 0:40 / /srv/data rw,relatime - ext4 /dev/sdb1 rw",  # a disk the walk could not remount
+    "41 20 0:27 / /cgroup2 rw,nosuid - cgroup2 cgroup2 rw",  # a cgroup tree outside the hidden one
+    "42 31 0:29 /state /home/me/state rw - btrfs /dev/root rw",  # bound back over the hidden home, writable
+])
+def test_the_read_only_check_stops_the_command_when_a_mount_stays_writable(tmp_path, planted):
+    writable = [Path("/home/me/state/w1/agent"), Path("/home/me/my work")]
+    done = _check(tmp_path, _MOUNTINFO + planted + "\n", writable)
+    point = planted.split()[4]
+    assert done.returncode == 125 and "started" not in done.stdout, (done.stdout, done.stderr)
+    assert f"still writable, so nothing runs: {point}" in done.stderr
+    # Without the writable paths named, the agent's own directory is one of them too.
+    done = _check(tmp_path, _MOUNTINFO, [])
+    assert done.returncode == 125 and "/home/me/state/w1/agent" in done.stderr
+
+
+@posix_only
+def test_a_confined_command_finds_no_writable_mount_but_its_own_and_no_cgroup_tree(tmp_path):
+    if sandbox.mechanism() != "unshare":
+        pytest.skip("this checks the namespace mechanism's own read-only walk")
+    home = tmp_path / "home"
+    home.mkdir()
+    box = sandbox.choose(kind="unshare", home=home, writable=[home])
+    probe = ("cat /proc/self/mountinfo; echo cgroup-entries: $(ls -A /sys/fs/cgroup 2>/dev/null | wc -l); "
+             "touch /sys/fs/cgroup/planted 2>/dev/null && echo cgroup-writable || echo cgroup-read-only")
+    done = subprocess.run(box.wrap(["/bin/sh", "-c", probe], cwd=home), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "cgroup-entries: 0" in done.stdout and "cgroup-read-only" in done.stdout
+    # The same rule as the script's own check, read from outside it: every writable mount is out of reach
+    # (something is mounted over it or over a mount it sits under), under /proc or /dev, the home bound
+    # back, or a filesystem only the machine's root may write.
+    rows = {line.split()[0]: line.split() for line in done.stdout.splitlines() if " - " in line}
+    over = {(row[1], row[4]): mount for mount, row in rows.items()}
+
+    def out_of_reach(mount: str) -> bool:
+        below = None
+        while mount in rows:
+            cover = over.get((mount, rows[mount][4]))
+            if cover is not None and cover != below:
+                return True
+            below, mount = mount, rows[mount][1]
+        return False
+
+    for mount, row in rows.items():
+        kind = row[row.index("-") + 1]
+        if "rw" not in row[5].split(",") or out_of_reach(mount):
+            continue
+        point = row[4]
+        assert (point.startswith(("/proc", "/dev")) or point == str(home) or point.startswith(f"{home}/")
+                or kind in sandbox.ROOT_ONLY_FILESYSTEMS), row
+    # And a writable mount that appears before the command starts stops it there.
+    argv = box.wrap(["/bin/sh", "-c", "echo started"], cwd=home)
+    script = argv[argv.index("-c") + 1]
+    assert script.count("still=$(") == 1
+    planted = script.replace("still=$(", f"mount -t tmpfs tmpfs {sandbox.STAGE_ROOT}/.autoform-work-keep\nstill=$(", 1)
+    argv[argv.index("-c") + 1] = planted
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 125 and "started" not in done.stdout, (done.stdout, done.stderr)
+    assert f"{sandbox.STAGE_ROOT}/.autoform-work-keep" in done.stderr

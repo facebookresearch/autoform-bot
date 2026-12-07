@@ -34,6 +34,14 @@ from .. import lean_probe
 RUNTIME_DIR = "/run/user/{uid}"
 #: Where the namespace mechanism stages the paths it keeps; hidden from the commands like the rest.
 STAGE_ROOT = "/var/tmp"
+#: The cgroup tree, hidden like the home: a delegated cgroup's files belong to the operator, and a remount
+#: cannot always make that filesystem read-only from inside a user namespace.
+CGROUP_ROOT = "/sys/fs/cgroup"
+#: Kernel filesystems whose files only the machine's own root may write. Inside the sandbox that root is
+#: unmapped and no capability is left, so one of these that cannot be remounted read-only is allowed to stay
+#: as it is; any other mount still writable after the read-only walk stops the command before it starts.
+ROOT_ONLY_FILESYSTEMS = ("configfs", "efivarfs", "securityfs", "debugfs", "tracefs", "pstore", "bpf", "fusectl",
+                         "binfmt_misc")
 #: Linux's ``prctl`` option that makes a process the parent of its escaped descendants.
 PR_SET_CHILD_SUBREAPER = 36
 _PROBED: dict[str, bool] = {}
@@ -132,8 +140,10 @@ def mechanism() -> str:
 
     if sys.platform == "darwin":
         return ""
-    if all(lean_probe.find_program(name) for name in ("unshare", "mount", "setpriv")) and _works(
-            ["unshare", "--user", "--map-root-user", "--mount", "--net", "--", "true"]):
+    # The probe is the whole namespace script, the read-only check included: a machine where some mount
+    # stays writable is one where that mechanism refuses every command, so it is not offered at all.
+    if all(lean_probe.find_program(name) for name in ("unshare", "mount", "setpriv", "awk")) and _works(
+            Sandbox(kind="unshare", hidden=(Path(CGROUP_ROOT),)).wrap(["true"], cwd=Path("/"))):
         return "unshare"
     if lean_probe.find_program("bwrap") and _works(["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--", "true"]):
         return "bwrap"
@@ -208,8 +218,10 @@ class Sandbox:
         Each path to keep is bound into a staging tree on a temporary filesystem of its own first, since the
         home that holds it is about to be replaced by an empty one. Every mount is then made read-only, so
         what the command may write is exactly what is bound back after that; the staging mounts go, so a
-        read-only path cannot be reached under another name; and the command runs through ``setpriv`` with
-        no capability left, so it cannot undo any of it.
+        read-only path cannot be reached under another name; the mount table is then read again, and a
+        mount the walk could not make read-only stops the script before the command starts
+        (:func:`read_only_check`); and the command runs through ``setpriv`` with no capability left, so it
+        cannot undo any of it.
         """
 
         kept = [(path, False) for path in self.writable if path.exists()]
@@ -253,6 +265,8 @@ class Sandbox:
             lines.append(f"umount -l {stage}/{index}")
         lines += [
             f"mount -o remount,bind,ro {STAGE_ROOT} 2>/dev/null || true",
+            # A remount the walk could not make is not taken on trust: nothing starts while one is left.
+            *read_only_check([path for path, read_only in kept if not read_only]),
             f"cd {shlex.quote(str(cwd))}",
             # No capability survives into the command, so it cannot unmount what hides the account's files.
             'exec setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- "$@"',
@@ -264,6 +278,68 @@ class Sandbox:
         if not self.network:
             command.append("--net")
         return command + ["--", "/bin/sh", "-c", "\n".join(lines), "autoform-work-sandbox", *argv]
+
+
+def _mountinfo_path(path: Path) -> str:
+    """``path`` as ``/proc/self/mountinfo`` spells a mount point, with its octal escapes."""
+
+    return "".join({" ": "\\040", "\t": "\\011", "\n": "\\012", "\\": "\\134"}.get(char, char)
+                   for char in str(path))
+
+
+# What the read-only check runs over the mount table: a mount is out of reach when it, or a mount it sits
+# under, has another mounted over it by a mount that is not on its own way down; of the rest, a writable one
+# is printed unless it is expected. `keep` holds the paths bound back writable, one per line, spelled as
+# the mount table spells them; `root_only` the filesystem types only the machine's root may write.
+_STILL_WRITABLE = r"""
+{
+    parent[$1] = $2; point[$1] = $5; options[$1] = $6; order[++count] = $1
+    for (field = 7; field <= NF; field++) if ($field == "-") { kind[$1] = $(field + 1); break }
+    over[$2 SUBSEP $5] = $1
+}
+END {
+    split(ENVIRON["keep"], kept, "\n"); split(ENVIRON["root_only"], types, " ")
+    for (name in types) root_only[types[name]] = 1
+    for (index_ = 1; index_ <= count; index_++) {
+        mount = order[index_]
+        if (options[mount] !~ /(^|,)rw(,|$)/) continue
+        hidden = 0; below = ""; at = mount; steps = 0
+        while ((at in parent) && steps++ < 10000) {
+            if (((at SUBSEP point[at]) in over) && over[at SUBSEP point[at]] != below) { hidden = 1; break }
+            below = at; at = parent[at]
+        }
+        if (hidden) continue
+        where = point[mount]
+        if (where == "/proc" || index(where, "/proc/") == 1 || where == "/dev" || index(where, "/dev/") == 1) continue
+        expected = 0
+        for (name in kept) if (kept[name] != "" && (where == kept[name] || index(where, kept[name] "/") == 1)) expected = 1
+        if (expected || (kind[mount] in root_only)) continue
+        printf " %s", where
+    }
+}
+"""
+
+
+def read_only_check(writable: Sequence[Path], *, source: str = "/proc/self/mountinfo") -> list[str]:
+    """Shell lines that stop the namespace script if a mount the command could reach is still writable.
+
+    The read-only walk ignores a remount that fails, since some mounts refuse one from inside a user
+    namespace. Here every mount still writable is looked at again: one that something is mounted over, or
+    that sits under such a mount, is out of reach, and ``/proc``, ``/dev``, the paths bound back writable
+    (with what lies under them) and the kernel filesystems only the machine's root may write
+    (:data:`ROOT_ONLY_FILESYSTEMS`) are expected. Any other is named on standard error and the script exits
+    with status 125 before the command runs; so does a check that cannot run at all.
+    """
+
+    keep = "\n".join(_mountinfo_path(path) for path in writable)
+    return [
+        f"still=$(keep={shlex.quote(keep)} root_only={shlex.quote(' '.join(ROOT_ONLY_FILESYSTEMS))} "
+        f"LC_ALL=C awk {shlex.quote(_STILL_WRITABLE)} {shlex.quote(source)}) || exit 125",
+        'if [ -n "$still" ]; then',
+        '  echo "autoform-work-sandbox: these mounts are still writable, so nothing runs:$still" >&2',
+        "  exit 125",
+        "fi",
+    ]
 
 
 def toolchain_paths(elan_home: Path | None) -> list[Path]:
@@ -332,7 +408,7 @@ def choose(*, kind: str | None = None, home: Path, writable: Sequence[Path] = ()
     pids = found == "unshare" and pid_namespace_works()
     operator = Path(os.path.expanduser("~"))
     # /dev/shm is a filesystem anyone on the machine can write and read, and it outlives the command.
-    hidden = [operator, Path("/tmp"), Path(STAGE_ROOT), Path("/dev/shm"), *hide]
+    hidden = [operator, Path("/tmp"), Path(STAGE_ROOT), Path("/dev/shm"), Path(CGROUP_ROOT), *hide]
     runtime = Path(RUNTIME_DIR.format(uid=os.getuid()))
     if runtime.is_dir():
         hidden.append(runtime)
