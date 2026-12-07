@@ -76,7 +76,7 @@ from ..review import (
 from ..scaffold import autoform_revision
 from ..skeleton import SkeletonReport
 from ..tex_macros import TEX_MACROS, project_macros
-from . import _page_pool, dag_viewer, graph_pages, mathjax
+from . import _page_pool, dag_viewer, graph_pages, mathjax, source_citations
 from .book_order import _book_page_order, _containment_chain, _reading_order, _reading_walk, _written
 from .capture import (
     _FOLDER_REASONS,
@@ -603,6 +603,17 @@ def _render_pages(
         ),
         encoding="utf-8",
     )
+    # Each note's page ends with the articles that cite it, by the heading their link names (#593).
+    cited = source_citations.cited_notes(graph, targets)
+    for note in notes:
+        page = destination / note
+        citations = cited.get((blueprint / note).resolve())
+        if citations and note.suffix.lower() in PAGE_SUFFIXES and page.is_file():
+            text = page.read_text(encoding="utf-8")
+            section = source_citations.cited_by(
+                text, citations, graph=graph, links=_anchored_links(targets, page, extension=".md"), order=order
+            )
+            page.write_text(text.rstrip("\n") + "\n\n" + section, encoding="utf-8")
 
     contexts: dict[str, tuple[Path, str]] = {}
     records: dict[str, dict[str, object]] = {}

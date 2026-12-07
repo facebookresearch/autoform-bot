@@ -297,9 +297,8 @@ runs with their cost, pushes, rounds, stops), `prs/<number>.json`,
 
 A profile, `autoform-work-profile/v1` TOML, says what the loop knows about a
 project. The first found is used: `--profile FILE`, `.autoform/work.toml` as
-the base branch's tip has it (never the working tree's), the profile
-AutoformBot ships for the repository (facebookresearch/atlas-lean has one),
-else the defaults. Every key is optional:
+the base branch's tip has it (never the working tree's), else the defaults.
+Every key is optional:
 
 - `[tasks]`: `command`, run from the base checkout, printing the tasks as
   `autoform work list --json` does, or a picker's `{"next": [...], "tasks": ...}`
