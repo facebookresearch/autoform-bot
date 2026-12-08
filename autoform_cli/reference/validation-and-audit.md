@@ -64,6 +64,7 @@ and a list nested hundreds of levels deep, past what the site's converter reads.
 turns off ([MathJax](site.md#mathjax) lists them), and about a quote in a
 link's destination that the site reads as the start of a title; the page is
 published as written. Put the project's notation in `blueprint/tex-macros.json`.
+It warns about [`exclude_docs`](site.md#files-render-writes) as `render` does.
 
 `check --no-site-warnings` leaves these warnings, and what would stop `render`,
 to `render`, which prints the same.

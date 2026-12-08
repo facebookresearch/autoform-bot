@@ -7,6 +7,8 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from pathspec.gitignore import GitIgnoreSpec
+
 from .._fs import is_within as _is_within
 from .._fs import relative as _relative
 from .._fs import resolve as _resolve
@@ -81,6 +83,9 @@ class _Publication:
     linked: dict[Path, str] = field(default_factory=dict)
     #: The captured files the site leaves out, and why, as a reason code.
     omitted: dict[Path, str] = field(default_factory=dict)
+    #: The folders ``mkdocs.yml``'s ``exclude_docs`` leaves out as a whole,
+    #: each of whose captured files is left out for it: outermost first.
+    excluded_folders: tuple[Path, ...] = ()
 
 
 def _publication(
@@ -91,10 +96,14 @@ def _publication(
     destination: Path,
     sources_base: "_SourceBase | None",
     unpublished: tuple[Path, ...] = (),
+    excluded: GitIgnoreSpec | None = None,
 ) -> _Publication:
     """The pages and files the site for ``graph`` gets from ``snapshot``, the
     bytes render captured by path, and the warnings about them: each page's,
     named by its node or its file, then the MathJax configuration's.
+    ``excluded`` is the project's ``exclude_docs``: MkDocs leaves out the
+    files it matches, and so does the site, but for an article's page, which
+    stays with a warning, since the graph and the pages link to it.
 
     Every page an author wrote is untrusted, so each is published as the
     text :func:`~autoform_cli.ui.publishable.publishable_article` returns for it
@@ -139,6 +148,16 @@ def _publication(
     written_over = set(_site_paths(graph))
     # Without a narrative, as a roadmap with no README.md has, render writes the chapter's page itself.
     written_pages = _written_pages(written_over, (group for group in groups if group in graph.nodes))
+    # What exclude_docs matches, which MkDocs leaves out: not an article, nor a
+    # file render writes its own over or reads, as the project's MathJax script.
+    excluded_files = frozenset(
+        source
+        for source in snapshot
+        if excluded is not None
+        and _resolve(source) not in node_sources
+        and _relative(source, blueprint).as_posix() not in written_over
+        and excluded.match_file(_relative(source, blueprint).as_posix())
+    )
     # The files the site would copy as they are, by their folded paths: a disk
     # that ignores case writes render's file over a vault's spelled in another case.
     written_files = {
@@ -159,6 +178,7 @@ def _publication(
             # A page MkDocs would publish where render writes a page of its own.
             or _page_url(_relative(source, blueprint).as_posix()) in written_pages
             or _folded(_relative(source, blueprint).as_posix()) in written_files
+            or source in excluded_files
         )
     )
     # MkDocs builds each page at its name, README's at its folder's index, and
@@ -378,6 +398,8 @@ def _publication(
     files: dict[Path, str | bytes] = {}
     linked: dict[Path, str] = {}
     omitted: dict[Path, str] = {}
+    # The article pages exclude_docs matches, which the site keeps.
+    kept_pages: list[str] = []
     for source in sorted(snapshot):
         relative = _relative(source, blueprint)
         # With the commit verified, a source note is a page and its images are
@@ -408,9 +430,19 @@ def _publication(
         if relative.parts[0].casefold() == LINKS_DIR:
             omitted[source] = "graph-input"
             continue
+        if source in excluded_files:
+            # MkDocs would leave the copy out, so the site makes none.
+            if sources_base is not None and relative.parts[:1] == (SOURCES_DIR,):
+                linked[source] = _source_href(sources_base, relative.parts[1:])
+            else:
+                omitted[source] = "mkdocs-excluded"
+            continue
         if _resolve(source) in node_sources:
             if _resolve(source) in articles:
                 files[source] = articles[_resolve(source)]
+                # The graph and the pages link to it, so it stays, with a warning.
+                if excluded is not None and excluded.match_file(relative.as_posix()):
+                    kept_pages.append(f"{node_sources[_resolve(source)]} ({relative.as_posix()})")
         elif (generated := written_pages.get(_page_url(relative.as_posix()))) is not None:
             omitted[source] = "generated"
             warnings.append(
@@ -479,6 +511,12 @@ def _publication(
                 "save it as an image (PNG, JPEG, GIF, WebP), a PDF or plain text, "
                 "or keep it outside blueprint/"
             )
+    if kept_pages:
+        shown = ", ".join(kept_pages[:3]) + (f" and {len(kept_pages) - 3} more" if len(kept_pages) > 3 else "")
+        warnings.append(
+            f"article pages exclude_docs matches ({len(kept_pages)}): {shown}; the site keeps them, since the graph "
+            "and other pages link to them, but MkDocs leaves them out, so those links lead nowhere; narrow the pattern"
+        )
     # A note the site leaves out publishes nothing, whatever it sets; a README's setting is about its folder.
     named = [
         (_relative(source, blueprint).as_posix(), data)
@@ -497,7 +535,42 @@ def _publication(
     return _Publication(
         groups, targets, node_sources, files, statements, macros, warnings, frozenset(typed),
         frozenset(unavailable_source_ids), linked, omitted,
+        _excluded_folders(
+            excluded,
+            snapshot,
+            blueprint,
+            {source for source, reason in omitted.items() if reason == "mkdocs-excluded" and source in excluded_files},
+        ),
     )
+
+
+def _excluded_folders(
+    excluded: GitIgnoreSpec | None, snapshot: Collection[Path], blueprint: Path, left_out: Collection[Path]
+) -> tuple[Path, ...]:
+    """The outermost folders ``excluded`` matches as folders, as ``/modules/``
+    or ``modules`` does and ``*.json`` does not, whose every captured file is
+    one of *left_out*, the files the site leaves out for it: each is one entry
+    of the inventory, as a folder capture leaves out is."""
+
+    if excluded is None or not left_out:
+        return ()
+    # Of each folder, the captured files below it, and how many of them are left out.
+    tallies: dict[PurePosixPath, list[int]] = {}
+    for source in snapshot:
+        for folder in PurePosixPath(_relative(source, blueprint).as_posix()).parents[:-1]:
+            tally = tallies.setdefault(folder, [0, 0])
+            tally[0] += 1
+            tally[1] += source in left_out
+    chosen: set[PurePosixPath] = set()
+    for folder in sorted(tallies, key=lambda folder: (len(folder.parts), folder)):
+        files, out = tallies[folder]
+        if (
+            files == out
+            and not any(parent in chosen for parent in folder.parents)
+            and excluded.match_file(f"{folder.as_posix()}/")
+        ):
+            chosen.add(folder)
+    return tuple(blueprint / folder for folder in sorted(chosen, key=lambda folder: (len(folder.parts), folder)))
 
 
 def _is_utf8(data: bytes) -> bool:

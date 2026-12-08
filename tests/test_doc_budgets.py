@@ -29,9 +29,9 @@ BUDGETS = {
     "autoform_cli/reference/pinned-names.md": 41,
     "autoform_cli/reference/project-inspection.md": 120,
     "autoform_cli/reference/project-setup.md": 97,
-    "autoform_cli/reference/runtime-and-publication.md": 122,
+    "autoform_cli/reference/runtime-and-publication.md": 119,
     "autoform_cli/reference/search.md": 173,
-    "autoform_cli/reference/site.md": 114,
+    "autoform_cli/reference/site.md": 117,  # What exclude_docs leaves out; runtime-and-publication.md fell by as much.
     "autoform_cli/reference/skeleton-and-review.md": 191,
     "autoform_cli/reference/validation-and-audit.md": 246,  # #193's credit rule; #485's list of captioned commands.
     # Queue and review jobs, what they trust and refuse, the hand-in table; how the agent and the checks are

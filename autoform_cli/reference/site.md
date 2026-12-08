@@ -47,13 +47,16 @@ Besides its Markdown pages, a vault publishes only images (`.png`, `.jpg`,
 `.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico`), `.pdf`, and `.txt`, `.csv`,
 `.json`, `.bib`, `.tex`, and `.lean` files, whatever the case of the suffix;
 `check` and `render` warn by path about any other file, such as an `.html` page
-or an `.svg`. An Obsidian `.canvas` file, a top-level `templates/` folder (as in
+or an `.svg`. An Obsidian `.canvas` file, a top-level `templates/` folder, what
+`exclude_docs` in the project's `mkdocs.yml` or `mkdocs.yaml` matches (as in
 MkDocs), a [pinned name list](pinned-names.md) and [`links/`](links.md) are left
-out silently, as `.obsidian` is, and a non-UTF-8 page with a warning. At a
-verified commit, `sources/` publishes only notes and images and links any other
-file the commit holds there. A link to a file the site leaves out or a hidden
-path outside `sources/` keeps only its text; `check` and `render` warn about
-each one into a hidden path, a `published: false` folder or `templates/`.
+out silently, as `.obsidian` is, and a non-UTF-8 page with a warning; an
+article's page it matches stays, with a warning, as does all when render cannot
+read it. With `INHERIT`, only the project's own patterns apply. At a verified
+commit, `sources/` publishes only notes and images and links any other file the
+commit holds there. A link to a file the site leaves out or a hidden path
+outside `sources/` keeps only its text; `check` and `render` warn about each one
+into a hidden path, a `published: false` folder or `templates/`.
 
 ## MathJax
 

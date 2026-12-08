@@ -92,13 +92,15 @@ def _inventory(
     or why the site leaves it out. Every file the verified commit holds, by
     Git's spelling of its name, when there is one (basis ``commit``), else
     every file render captured and each entry it skipped (basis ``capture``).
-    On either basis a hidden folder, or one capture leaves out, is one key,
-    naming nothing in it, and so is each place in ``links/`` and
-    ``links/mathlib/`` where a left-out folder's annotations are kept, and in
-    ``readbacks/`` its cards under node ids.
+    On either basis a hidden folder, one capture leaves out, or one the
+    project's ``exclude_docs`` leaves out as a whole, is one key, naming
+    nothing in it, and so is each place in ``links/`` and ``links/mathlib/``
+    where a left-out folder's annotations are kept, and in ``readbacks/`` its
+    cards under node ids.
 
     The reasons: ``hidden``, ``unpublished``, ``mkdocs-excluded`` (a top-level
-    ``templates/``, or a page MkDocs builds at the URL of another it keeps),
+    ``templates/``, a file ``mkdocs.yml``'s ``exclude_docs`` matches, or a page
+    MkDocs builds at the URL of another it keeps),
     ``generated`` (a name render writes or has retired, or a page at the URL
     of one of render's pages), ``mathjax-config`` (read into the
     site's script), ``review-testimony`` (read-back cards), ``graph-input``
@@ -125,21 +127,34 @@ def _inventory(
         and (relative := _relative(node.path, blueprint).as_posix()) not in omitted
     )
     linked = {_relative(source, blueprint).as_posix(): href for source, href in site.linked.items()}
+    excluded = {
+        unicodedata.normalize("NFC", _relative(folder, blueprint).as_posix()) for folder in site.excluded_folders
+    }
     # Shortest first, so a folder inside an unpublished one goes under the outer folder's key.
     folders = dict(
         sorted(
-            {(unicodedata.normalize("NFC", name), kind) for name, kind in left_out if kind in _FOLDER_REASONS},
+            {(unicodedata.normalize("NFC", name), kind) for name, kind in left_out if kind in _FOLDER_REASONS}
+            | {(folder, "mkdocs-excluded") for folder in excluded},
             key=lambda folder: len(folder[0]),
         )
     )
+    # The folders capture leaves out, whose articles the graph lacks; exclude_docs leaves out no article.
+    captured_out = {folder: kept for folder, kept in folders.items() if folder not in excluded}
 
-    def entry(name: str) -> tuple[str, str]:
-        """The key and reason for a file render did not capture: its left-out or hidden folder's, else its own."""
+    def inside(name: str) -> tuple[str, str] | None:
+        """The key and reason of the left-out folder that holds *name*, if one does."""
         parts = name.split("/")
         composed = unicodedata.normalize("NFC", name)
         for folder, reason in folders.items():
             if composed == folder or composed.startswith(f"{folder}/"):
                 return "/".join(parts[: folder.count("/") + 1]), reason
+        return None
+
+    def entry(name: str) -> tuple[str, str]:
+        """The key and reason for a file render did not capture: its left-out or hidden folder's, else its own."""
+        if (folder := inside(name)) is not None:
+            return folder
+        parts = name.split("/")
         for depth, part in enumerate(parts, 1):
             if part.startswith("."):
                 return "/".join(parts[:depth]), "hidden"
@@ -152,15 +167,18 @@ def _inventory(
         parts = name.split("/")
         composed = unicodedata.normalize("NFC", name)
         for place in (f"{LINKS_DIR}/{MATHLIB_DIR}/", f"{LINKS_DIR}/"):
-            for folder, kept in folders.items():
+            for folder, kept in captured_out.items():
                 if composed.startswith(f"{place}{folder}/"):
                     return "/".join(parts[: place.count("/") + folder.count("/") + 1]), kept
         # A node id is the article's path below roadmap/.
-        for folder, kept in folders.items():
+        for folder, kept in captured_out.items():
             if folder.startswith("roadmap/") and composed.startswith(f"{READBACKS_DIR}/{folder[len('roadmap/') :]}/"):
                 return "/".join(parts[: folder.count("/") + 1]), kept
         return name, reason
 
+    # The files the site leaves out in a folder exclude_docs leaves out as a whole go under its key.
+    if excluded:
+        omitted = dict(inside(name) or (name, reason) for name, reason in omitted.items())
     if tracked is None:
         omitted.update(entry(name) for name, _kind in left_out)
         basis = "capture"

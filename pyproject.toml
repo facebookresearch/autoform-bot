@@ -25,6 +25,10 @@ dependencies = [
     # construction, not tokenising: browsers repair malformed markup rather than
     # reject it, and the repair decides what stays hidden.
     "html5lib>=1.1,<2",
+    # Render leaves out what the project's mkdocs.yml excludes (exclude_docs). It reads the file with PyYAML,
+    # which pymdown-extensions already needs, and matches with pathspec's GitIgnoreSpec, as MkDocs itself does.
+    "pathspec>=0.11.1,<2",
+    "pyyaml>=6,<7",
     # Reads blueprint/links/, the literature-links annotations that carry articles' facts (#601).
     "literature-links @ git+https://github.com/mathlib-initiative/literature-links@e7eeafb823eb3bc64a8ab2077cd3569f572d459f",
 ]
