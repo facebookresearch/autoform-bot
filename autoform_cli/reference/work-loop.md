@@ -10,7 +10,8 @@ what it needs. The [CLI reference](../README.md#work-run) gives the synopsis.
 
 ## Requirements and authority
 
-The loop runs only on Linux and macOS. Set Git's `user.name` and `user.email`.
+The loop runs on Linux, confined ([below](#what-the-agent-and-the-checks-can-reach)); on macOS it refuses to
+start, so run it in a Linux virtual machine or container. Set Git's `user.name` and `user.email`.
 Sign in to `gh` with your PR account and to `claude` or `codex`.
 In your Lean project clone (`origin` on GitHub, or pass `--repo OWNER/NAME`),
 run `lake build` (`lake exe cache get` first for Mathlib). Then follow the
@@ -87,17 +88,33 @@ round, so an outage never reads as having nothing to do.
 4. **Agent.** The agent gets the [prompts](../work_loop/prompts/), the task
    item, the path of the Formalize skill's one-article procedure, and the
    profile's instructions, with `--claude-arg` or `--codex-arg` added to its
-   command line. It runs without credentials (no `GH_TOKEN`, an empty
-   `GH_CONFIG_DIR`, no SSH agent or SSH transport, Git reading neither your nor
-   the system's configuration, and every credential setting of the checkout and
-   of its worktree, URL-scoped ones included, emptied), as do the checks run on its change, and
-   is told never to commit or push. It writes a
-   report: `done` with a title, a pull-request body and a commit message, or
-   `blocked` with its evidence, as for a false or vacuous statement.
-5. **Verify.** The harness then checks, against the merge base: the change is
+   command line. Its prompt carries text anyone can write, so it runs confined
+   (below), with the network its model needs, in a home of its own holding a
+   copy of its backend's login and a configuration written again for every run:
+   no MCP server, no hook, none of your history. Nothing is written back to
+   your own files, so a login that expires is one you renew yourself. Give the
+   loop a scoped API key or a long-lived token instead, which you create: the
+   loop creates none. Its backend's own variables reach the agent
+   (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`,
+   `OPENAI_API_KEY`); pass any other with `--agent-env`. Its environment is a named
+   list of variables and its backend's own;
+   `--agent-env NAME` keeps one more, which is how a Bedrock, Vertex or Azure
+   deployment's credentials reach it, and `--agent-path PATH` leaves it a path
+   its own install needs. Told never to commit or push, it writes a report:
+   `done` with a title, a pull-request body and a commit message, or `blocked`
+   with its evidence, as for a false or vacuous statement.
+5. **Verify.** The checks build and run the change's own code, so they run
+   confined too (below) and with no network, their environment a named list of
+   variables and a home of their own. The harness
+   checks, against the merge base: the change is
    not empty; added Lean lines, outside comments and literals, hold no
    `sorry`, `admit`, `axiom` declaration, `native_decide`, `implemented_by`,
-   `unsafe` or `debug.skipKernelTC`; nothing imports a deleted module; every
+   `unsafe` or `debug.skipKernelTC`; nothing imports a deleted module; the
+   change leaves alone what decides the build, whose own copies the harness runs
+   (a `lakefile`, `lake-manifest.json`, `lean-toolchain`, `scripts/`, `.lake/`,
+   compared with case folded); the checks left the repository's own settings as
+   they were, since a changed `config` or `info/attributes` would reach a later
+   Git call of the loop's; every
    changed module builds; for a proof task, each target declaration is now a
    theorem whose elaborated statement and universe parameters equal the base's,
    whose statement uses the same project definitions with the same types and
@@ -266,8 +283,8 @@ that); after
 `--max-hours`; and after 5 failed rounds in a row. With `--max-attempts N` it
 authors at most N tasks; with `--loop` it then follows their pull requests and
 exits once none needs work (with the queue job, once each merged or closed). A
-rate limit pauses authoring and reviewing for 15 minutes and resumes the agent's
-session.
+rate limit pauses authoring and reviewing for 15 minutes. The agent's directory is made again for every
+attempt, so a retry finds nothing the cut-short attempt left there, its backend's session record included.
 
 Bare `autoform work`, or `autoform work dashboard [--json]`
 (`autoform-work-dashboard/v1`), takes `work run`'s `--checkout`, `--repo`,
@@ -322,6 +339,62 @@ Every key is optional:
 - `[agent]`: `instructions`, a text file beside the profile added to every
   prompt.
 
-The agent runs with the permissions of your account and without a sandbox; the
-missing credentials keep honest mistakes off GitHub, not a hostile agent. Run
-the loop under an account or in a container holding nothing else you value.
+## What the agent and the checks can reach
+
+Both run inside a sandbox: Linux user and mount namespaces through util-linux's
+`unshare` and `setpriv`, else `bwrap` where namespaces cannot be made without
+it. Your home, the temporary directories, the
+shared memory filesystem, the session's runtime directory and the cgroup tree are replaced by
+empty ones, every other mount is read-only, no capability is left, and only
+these are bound back: the worktree (writable), the worker's own directory,
+Lean's toolchain store and the checkout's Git directory (read-only), and, for
+the agent, its own install, the interpreter the loop runs under and this
+plugin. The checks get no network (their loopback is brought up, since a
+project's own checks may serve on it), the agent keeps one, and the rest of the
+state directory is hidden from the agent. Where neither mechanism is available
+the loop refuses to start, a dry run included, until you pass `--unconfined-checks`
+and `--unconfined-agent`, which run them with everything your account reaches;
+each is named on standard error, in the start line and in the ledger's
+`worker-start` event. macOS has no mechanism the loop trusts, so there it always
+refuses: run the loop in a Linux virtual machine or container, or pass both.
+It refuses as root too, where a sandbox's root is the machine's own: run it as
+an unprivileged account, a user of its own in that container or machine.
+The namespace mechanism checks the mounts before a command starts and runs
+nothing if one is still writable, apart from kernel filesystems only the
+machine's root may write (`configfs`, `efivarfs` and the like).
+
+A run that judges text rather than code — the triage of a task, the repair of a pull request's wording —
+works in a directory of its own under the agent's, never in the worktree and never in the loop's own
+directory, which its sandbox does not show it.
+
+That is a boundary on the filesystem, not a guarantee: the head's own Lean code
+still runs inside the sandbox, the agent still has the network and its own
+model key and shares the machine's network stack, a path outside your home that
+anyone may read stays readable, and a socket outside the hidden directories (a
+container daemon's, a system bus) is still a socket. Where a process table of
+its own cannot be had, a command inside can also signal your other processes. Run the loop under an account or in a container holding nothing
+else you value. The worker's directories are checked for links all the way up, so a state directory
+reached through one (a home that is itself a link, say) is refused: name its real path with `--state-dir`.
+
+The agent's directory is made again before every attempt, a resumed one included, and the checks' before
+every verification; a run that works in a directory under the agent's (a review, a triage, the repair of a
+pull request's text) is never resumed, and a link found in place of the agent's home or configuration
+directory is refused rather than followed. What only the loop writes — transcripts, prompts, the Git configuration the checks
+read — lives where no sandbox may write, and so does every file of the repository's settings but the
+worktree's own `.git`. Every read and write the loop makes under a path a sandbox could write follows no
+link and refuses a parent that is not a real directory; a link found in place of a settings file is
+removed rather than written through, and Git puts a worktree's `.git` back itself. What writes into the
+worktree, the copy of the Lake packages, runs inside the checks' own sandbox. The loop is a child
+subreaper: a process a run leaves behind reparents to it and is killed, in a loop until none is left,
+before the loop reads or writes anything that process could reach. One that dodges even that can still
+race those reads and writes, which is why each of them follows no link.
+
+Beside the sandbox: every Git call of the loop and of its claim board sets
+`core.hooksPath=/dev/null` and `core.fsmonitor=false`, calls in a worker's
+worktree name the Git directories recorded when it was made rather than reading
+its `.git` file, and the settings a run changed — `config`, `info/*`,
+`config.worktree`, the `.git` file, `commondir` — are put back, ending the
+round. A pull request the loop opens has maintainer edits off, and a head this
+state directory has no record of pushing is parked for a person rather than
+built; `--allow-unrecorded-heads` builds it instead, and standard error, the
+start line and the ledger say so.
