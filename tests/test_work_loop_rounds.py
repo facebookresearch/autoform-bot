@@ -256,7 +256,7 @@ sys.stderr.write("HTTP 404: unsupported " + path); sys.exit(1)
 '''
 
 FAKE_AGENT = r'''#!/usr/bin/env python3
-import json, os, re, shutil, sys
+import json, os, re, shutil, sys, time
 prompt = sys.stdin.read()
 plan_path = os.environ["FAKE_AGENT_PLAN"]
 with open(plan_path) as f:
@@ -273,8 +273,15 @@ with open(os.environ["FAKE_AGENT_LOG"], "a") as f:
                         "other_key": os.environ.get("HF_TOKEN"), "own_key": os.environ.get("ANTHROPIC_API_KEY"),
                         "files": sorted(os.listdir("."))}) + "\n")
 if step.get("die"):
-    # The worker's process dies mid-attempt, as when its machine stops.
-    os.kill(os.getppid(), 9)
+    # The worker's process dies mid-attempt, as when its machine stops. From inside its sandbox the agent cannot
+    # reach the worker, nor should it, so it asks the test, which stops the worker from outside (see run_loop),
+    # and waits until it has.
+    dying = os.environ["FAKE_AGENT_LOG"] + ".dying"
+    with open(dying, "w") as f:
+        f.write("stop the worker\n")
+    deadline = time.monotonic() + 120
+    while os.path.exists(dying) and time.monotonic() < deadline:
+        time.sleep(0.05)
     sys.exit(1)
 if step.get("republish"):
     with open(step["republish"], "w") as f:
@@ -375,7 +382,12 @@ def world(tmp_path: Path) -> dict[str, Path]:
 
 def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str = "claude",
              extra_env: dict[str, str] | None = None, profile: bool = True, cwd: Path | None = None,
-             python: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+             python: tuple[str, ...] = (), worker_dies: bool = False) -> subprocess.CompletedProcess[str]:
+    # The rounds run the agent and the checks in a sandbox, as the loop does: a machine that offers none (a CI
+    # runner that refuses unprivileged namespaces and has no bwrap, say) skips them rather than run them with
+    # the opt-outs on.
+    if not sandbox.mechanism():
+        pytest.skip("this machine offers no sandbox")
     root = world["root"]
     env = dict(os.environ, **(extra_env or {}))
     env.update(
@@ -403,16 +415,38 @@ def run_loop(world: dict[str, Path], *extra: str, check: bool = True, agent: str
         # The agent runs in a sandbox that leaves it its own work and nothing else; the fake one keeps its
         # script beside the test's other files, as an operator's agent keeps a cache of its own.
         "--agent-path", str(root),
-        # A machine with no sandbox (a CI runner that refuses unprivileged namespaces, say) runs the rounds
-        # with the opt-outs the loop asks for there; the tests of the sandbox itself skip on it.
-        *([] if sandbox.mechanism() else ["--unconfined-checks", "--unconfined-agent"]),
         "--claims-repo", "file://" + str(world["remotes"] / "octo" / "claims.git"),
         "--state-dir", str(root / "state"), *extra,
     ]
-    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300, cwd=cwd)
+    if worker_dies:
+        result = run_until_the_worker_is_stopped(command, env=env, cwd=cwd, dying=root / "agent-log.jsonl.dying")
+    else:
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300, cwd=cwd)
     if check and result.returncode != 0:
         raise AssertionError(f"exit {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result
+
+
+def run_until_the_worker_is_stopped(command: list[str], *, env: dict[str, str], cwd: Path | None,
+                                    dying: Path) -> subprocess.CompletedProcess[str]:
+    """Run the loop until the fake agent's ``die`` step asks for its worker to be stopped, then stop the worker
+    with SIGKILL from outside the agent's sandbox, as when the worker's machine stops, and let the agent go."""
+
+    out, err = dying.with_name("loop.stdout"), dying.with_name("loop.stderr")
+    with out.open("w") as stdout, err.open("w") as stderr:
+        process = subprocess.Popen(command, env=env, cwd=cwd, stdout=stdout, stderr=stderr, text=True)
+        deadline = time.monotonic() + 300
+        while not dying.exists():
+            if process.poll() is not None or time.monotonic() > deadline:
+                process.kill()
+                process.wait(timeout=60)
+                raise AssertionError(f"the agent never asked for its worker to be stopped (exit {process.returncode})"
+                                     f"\n{out.read_text()}\n{err.read_text()}")
+            time.sleep(0.05)
+        process.kill()
+        process.wait(timeout=60)
+    dying.unlink()  # the agent, which has no worker left, may finish
+    return subprocess.CompletedProcess(command, process.returncode, out.read_text(), err.read_text())
 
 
 def decoy_engine(directory: Path) -> Path:
@@ -1356,7 +1390,7 @@ def test_a_draft_left_by_a_stopped_attempt_is_closed_only_while_unchanged(world,
     with_draft_claim(world)
     # The worker dies mid-attempt, as when its machine stops: nothing closes the draft then.
     (world["root"] / "plan.json").write_text(json.dumps([{"die": True}]))
-    run_loop(world, check=False)
+    run_loop(world, check=False, worker_dies=True)
     pr = gh_state(world)["prs"]["100"]
     assert pr["draft"] is True and pr.get("state", "OPEN") == "OPEN"
     state = gh_state(world)
