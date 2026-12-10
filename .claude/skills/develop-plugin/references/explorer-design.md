@@ -1,7 +1,7 @@
 # Explorer ownership and failure model
 
-The mathematical reader and the whole-project map share one page. Old dependency-page and `roadmap/` URLs are
-stubs that redirect to canonical reading pages under `wiki/`, not a second renderer. Payloads/controller hooks are internal, not a public viewer API.
+The mathematical reader and the whole-project map share one page; the map runs nowhere else. Old dependency-page,
+`roadmap/` and map URLs are stubs to canonical reading pages under `wiki/` (the map's turns `#part=`/`#result=` into `#node=`), not a second renderer. Payloads/controller hooks are internal, not a public viewer API.
 
 ## Evidence and publication
 
