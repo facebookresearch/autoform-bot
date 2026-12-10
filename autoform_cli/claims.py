@@ -163,6 +163,11 @@ _REPOSITORY_GIT_ENV = (_LOCAL_GIT_ENV - {"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", 
     "GIT_QUARANTINE_PATH"
 }
 
+# A claim board's pushes run in the operator's environment with their credentials, and its scratch
+# repository lives beside a worktree an agent can write, so its calls take the work loop's safe settings too:
+# no repository hook, and no filesystem monitor to run.
+_SAFE_GIT_OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "autoform",
     "GIT_AUTHOR_EMAIL": "autoform@localhost",
@@ -612,7 +617,7 @@ class ClaimBoard:
         env = {name: value for name, value in os.environ.items() if name not in _REPOSITORY_GIT_ENV}
         try:
             process = subprocess.Popen(
-                ["git", *args],
+                ["git", *_SAFE_GIT_OPTIONS, *args],
                 cwd=self.scratch,
                 stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -635,7 +640,8 @@ class ClaimBoard:
         except BaseException:
             _stop(process, group=isolated)
             raise
-        proc = subprocess.CompletedProcess(["git", *args], process.returncode, stdout, stderr)
+        proc = subprocess.CompletedProcess(["git", *_SAFE_GIT_OPTIONS, *args], process.returncode, stdout,
+                                           stderr)
         if check and proc.returncode != 0:
             detail = _readable(proc.stderr or proc.stdout).strip()[:300]
             command = _readable(" ".join(args[:2]))

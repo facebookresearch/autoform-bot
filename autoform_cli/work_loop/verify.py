@@ -3,8 +3,12 @@
 Each step records a name, whether it passed, a detail tail and its time. The
 agent's word is never enough: the harness diffs against the merge base, scans
 the added Lean lines (comments and literals removed) for proof holes and
-escapes, builds every changed module, compares the target declarations'
-elaborated statements with the base's, and runs the profile's commands.
+escapes, refuses a change to the files that decide what a build runs, builds
+every changed module, compares the target declarations' elaborated statements
+with the base's, runs the profile's commands and checks that none of it changed
+the repository's own settings. The steps that run the change's code do so inside
+the sandbox the worker passes (``sandbox.Sandbox``), with an environment that
+holds none of the operator's credentials (``agents.check_env``).
 """
 
 from __future__ import annotations
@@ -12,14 +16,16 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..lean import _without_lean_comments, index_project_names
 from ..lean_probe import lean_libraries, module_of
+from . import gitops
 from .gitops import GitError, added_lines, changed_files, git, read_blob, run_command, tree_of_worktree
 from .profile import Profile
+from .sandbox import Sandbox
 
 PROBE = Path(__file__).resolve().parent / "statement_facts.lean"
 STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
@@ -30,6 +36,11 @@ FORBIDDEN = (
     r"\bdebug\.skipKernelTC\b", r"(?<![\w.'])axiom(?![\w'!?])",
 )
 _PRIVATE = re.compile(r"_private\.[\w.'«»]+?\.0\.")
+# The files that decide what a build runs. The harness builds and runs the change's own copies of them, so a
+# change to one is a person's to review: the loop's own work never needs it. Names are compared with case
+# folded, since a disk that ignores case gives `Lakefile.lean` to a build that asks for `lakefile.lean`.
+BUILD_FILES = ("lake-manifest.json", "lean-toolchain")
+BUILD_DIRECTORIES = ("scripts", ".lake")
 
 
 @dataclass(slots=True)
@@ -66,6 +77,22 @@ def forbidden_hits(text: str, lines: Iterable[int], patterns: Sequence[str]) -> 
         if 1 <= number <= len(masked) and any(pattern.search(masked[number - 1]) for pattern in compiled):
             hits.append((number, original[number - 1].strip() if number <= len(original) else ""))
     return hits
+
+
+def build_changes(changes: Iterable[tuple[str, str]]) -> list[str]:
+    """The changed paths that decide what the build and the profile's commands run: a lakefile, the
+    manifest, the toolchain pin, a tracked ``.lake`` path, and the project's scripts, which those commands
+    run from the worktree. Compared with case folded, as a disk that ignores case reads them, and a
+    directory matches only as a whole."""
+
+    found = []
+    for status, path in changes:
+        parts = path.casefold().split("/")
+        name = parts[-1]
+        if (parts[0] in BUILD_DIRECTORIES and len(parts) > 1) or name in BUILD_FILES \
+                or name.startswith("lakefile.") or name in BUILD_DIRECTORIES:
+            found.append(f"{path} ({status})")
+    return sorted(found)
 
 
 def lean_modules(worktree: Path, paths: Iterable[str]) -> list[str]:
@@ -133,15 +160,20 @@ def statement_text(worktree: Path, names: Sequence[str], *, limit: int = 6000) -
     return "\n\n".join(parts)[:limit]
 
 
+def confine(box: Sandbox | None, command: Sequence[str], *, cwd: Path) -> list[str]:
+    """``command`` as the sandbox runs it, or as it is where there is none."""
+
+    return [str(part) for part in command] if box is None else box.wrap(command, cwd=cwd)
+
+
 def statement_facts(worktree: Path, modules: Sequence[str], declarations: Sequence[str], *,
-                    env: Mapping[str, str], timeout: float = 3600) -> dict[str, dict[str, object]]:
+                    env: Mapping[str, str], box: Sandbox | None = None,
+                    timeout: float = 3600) -> dict[str, dict[str, object]]:
     roots = project_roots(worktree)
     if not roots:
         raise GitError("the project's lakefile names no library root")
-    result = run_command(
-        ["lake", "env", "lean", "--run", str(PROBE), ",".join(roots), *modules, "--", *declarations],
-        cwd=worktree, env=env, timeout=timeout,
-    )
+    probe = ["lake", "env", "lean", "--run", str(PROBE), ",".join(roots), *modules, "--", *declarations]
+    result = run_command(confine(box, probe, cwd=worktree), cwd=worktree, env=env, timeout=timeout)
     if result.returncode != 0:
         raise GitError(f"the statement probe failed: {(result.stderr or result.stdout).strip()[-3000:]}")
     lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
@@ -305,6 +337,8 @@ def _linked_sources_changed(worktree: Path, tree: str, changed: set[str], base: 
 
 def run_steps(worktree: Path, *, base: str, profile: Profile, env: Mapping[str, str],
               targets: Mapping[str, Mapping[str, object]] | None, phase: str | None,
+              box: Sandbox | None = None, repair: Path | None = None,
+              reap: Callable[[], object] | None = None,
               build_timeout: float = 7200, command_timeout: float = 10800) -> Verification:
     """Verify the worktree's change from ``base``: what a pull request may contain before it is pushed.
 
@@ -314,6 +348,7 @@ def run_steps(worktree: Path, *, base: str, profile: Profile, env: Mapping[str, 
     """
 
     result = Verification()
+    settings = gitops.settings_snapshot(worktree)
     try:
         # One snapshot: the file list, the scanned text and the added lines all come from this tree, which is
         # what a commit of the change holds.
@@ -341,10 +376,15 @@ def run_steps(worktree: Path, *, base: str, profile: Profile, env: Mapping[str, 
             continue
         for number, line in forbidden_hits(text, added, patterns):
             hits.append(f"{path}:{number}: {line}")
-    hits += _linked_sources_changed(worktree, verified_tree, {path for _, path in result.changes}, base)
+    try:
+        hits += _linked_sources_changed(worktree, verified_tree, {path for _, path in result.changes}, base)
+    except GitError as error:  # a tree Git cannot read in full is a failed step, not a stopped round
+        hits.append(f"the change's tree could not be read in full: {error}")
     result.step("no proof holes or escapes in added Lean lines", not hits, "\n".join(hits))
     deleted = [path for status, path in result.changes if path.endswith(".lean") and status.startswith("D")]
     importers: list[str] = []
+    # Reading a worktree that holds a repository of its own, or one Git refuses, fails the step below
+    # rather than stopping the round: the harness reports, and the operator decides.
     try:
         libraries = lean_libraries(worktree) if deleted else ()
     except Exception:  # noqa: BLE001 - without a readable lakefile, a module is named after its path
@@ -354,18 +394,30 @@ def run_steps(worktree: Path, *, base: str, profile: Profile, env: Mapping[str, 
         # `[public] [meta] import [all] Module`, the module system's forms included.
         space = "[[:space:]]"
         pattern = rf"^{space}*(public{space}+)?(meta{space}+)?import{space}+(all{space}+)?{re.escape(module)}({space}|$)"
-        found = git(worktree, "grep", "-l", "-z", "-E", pattern, verified_tree, "--", "*.lean", check=False)
+        try:
+            found = git(worktree, "grep", "-l", "-z", "-E", pattern, verified_tree, "--", "*.lean", check=False)
+        except GitError as error:
+            importers.append(f"the sources could not be searched for importers of {module}: {error}")
+            continue
         importers += [f"{name.split(':', 1)[-1]} imports the deleted {module}"
                       for name in found.stdout.split("\0") if name]
     result.step("nothing imports a deleted module", not importers, "\n".join(importers))
+    building = build_changes(result.changes)
+    if not result.step(
+        "the change leaves the files that decide what the build runs alone", not building,
+        "the harness builds and runs the change's own copies of these, so a change to one of them is a "
+        "person's to review:\n" + "\n".join(building) if building else "",
+    ):
+        return result
     modules = lean_modules(worktree, lean_files)
     if modules:
-        built = run_command(["lake", "build", *modules], cwd=worktree, env=env, timeout=build_timeout)
+        built = run_command(confine(box, ["lake", "build", *modules], cwd=worktree), cwd=worktree, env=env,
+                            timeout=build_timeout)
         result.step(f"lake build {' '.join(modules)[:300]}", built.returncode == 0,
                     (built.stdout or "")[-4000:] + (built.stderr or "")[-3000:])
     if targets and result.ok:
         try:
-            head_facts = statement_facts(worktree, modules, list(targets), env=env) if modules else {}
+            head_facts = statement_facts(worktree, modules, list(targets), env=env, box=box) if modules else {}
         except GitError as error:
             result.step("statement fidelity", False, str(error))
         else:
@@ -376,11 +428,22 @@ def run_steps(worktree: Path, *, base: str, profile: Profile, env: Mapping[str, 
                         "\n".join(problems))
     if result.ok:
         for command in profile.verify_commands:
-            done = run_command(list(command), cwd=worktree, env=env, timeout=command_timeout)
+            done = run_command(confine(box, list(command), cwd=worktree), cwd=worktree, env=env,
+                               timeout=command_timeout)
             result.step(" ".join(command), done.returncode == 0,
                         (done.stdout or "")[-4000:] + (done.stderr or "")[-2000:])
             if done.returncode != 0:
                 break
+    # Nothing of the checks is still running from here: what they left behind is stopped first, so the
+    # reads and writes below cannot race a process swapping a link into the worktree.
+    if reap is not None:
+        reap()
+    # A check that changed the repository's own settings could make a later Git call of the loop's, which
+    # carries the operator's credentials, run a program or reach another host: they are put back.
+    moved = gitops.restore_settings(settings, repair)
+    if moved:
+        result.step("the checks left the repository's settings as they were", False,
+                    "these were changed and have been put back:\n" + "\n".join(moved))
     # The build and the commands read the worktree: it must still be the snapshot.
     if tree_of_worktree(worktree) != verified_tree:
         now = git(worktree, "-c", "core.quotePath=false", "diff", "--cached", "--name-status", "--no-renames",
