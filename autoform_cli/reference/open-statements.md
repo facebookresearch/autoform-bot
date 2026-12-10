@@ -124,6 +124,9 @@ The audits' errors, each naming what to change:
   rename the module so the audit can run`, or `root module M shares its first
   component R with another library on the search path (DIRS); rename the module
   so the audit can run`, where DIRS lists the library directories that hold R.
+- `the build imports M, which is no plain module name; ...` or `the build loads
+  M from the root package's build, but the audit was not given that module;
+  ...`: rebuild from a clean checkout.
 - `AUTOFORM_AUDIT_LEAN_PATH is not set; ...` or `LEAN_PATH is set, ...`: run
   the probe as the local reproduction below does.
 
