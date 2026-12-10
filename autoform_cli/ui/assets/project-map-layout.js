@@ -408,7 +408,7 @@
         return Math.min(strips[key].w / (MIN_W * unit), strips[key].h / (MIN_H * unit));
       }).sort(function (a, b) { return a - b; });
       if (layered.readable < LAYERS_READ * Math.min(1, reads[reads.length >> 1]) ||
-          (own && cardScale(own, layered.boxes[ownId]) < LAYERS_READ * cardScale(own, strips[ownId]))) layered = null;
+          (own && cardScale(partData, layered.boxes[ownId]) < LAYERS_READ * cardScale(partData, strips[ownId]))) layered = null;
     }
     var packed = layered ? layered.boxes : strips;
     for (var child in packed) {
@@ -417,20 +417,53 @@
     }
     // The at-rest links, routed once here, as the boxes never move.
     var area = Object.assign(layered ? layered.area : Object.assign({}, content), {trunks: true});
-    Object.defineProperty(boxes, "$routes", {value: dag.length ? bundleEdges(boxes, dag, area, true) : []});
+    Object.defineProperty(boxes, "$routes", {value: dag.length ? clearRoutes(boxes, dag, area) : []});
     return boxes;
   }
 
-  // How large `count` result cards come out in a part's own-results box, as layoutCommunity fits them
-  // folded into rows, against their size with the part fitted to the stage: at most 1.
-  function cardScale(count, box) {
-    var room = contentOf(box), fit = 0;
-    for (var cols = 1; cols <= Math.max(1, Math.min(count, 12)); cols++) {
-      var rows = Math.ceil(count / cols);
-      fit = Math.max(fit, Math.min(room.w / (cols * CARD_W + (cols - 1) * COL_GAP + 2 * PAD),
-        room.h / (rows * CARD_H + (rows - 1) * ROW_GAP + 2 * PAD)));
+  // The routes of a part's kept links, each with its stroke's `width` in pixels at the part's fit, thicker for more
+  // links. Where two routes between four different boxes run along one axis, closer than a lane end to end, their
+  // strokes keep at least a pixel apart: on one line they would read as a link that isn't there, and side by side as
+  // one band. Of two that would not, the heavier keeps its place and the lighter goes, and the rest are routed again.
+  function clearRoutes(boxes, edges, area) {
+    var unit = boxes[Object.keys(boxes)[0]].unit;
+    for (;;) {
+      var routes = bundleEdges(boxes, edges, area, true), kept = [], gone = new Set();
+      var most = routes.reduce(function (top, route) { return Math.max(top, route.weight); }, 1);
+      routes.forEach(function (route) { route.width = 1 + 2 * Math.sqrt(route.weight / most); });
+      routes.slice().sort(function (p, q) { return q.weight - p.weight || byKey(p.from + p.to, q.from + q.to); }).forEach(function (route) {
+        if (kept.some(function (other) { return crowds(route, other, unit); })) gone.add(route.to + "\u0000" + route.from);
+        else kept.push(route);
+      });
+      if (!gone.size) return routes;
+      edges = edges.filter(function (edge) { return !gone.has(edge[0] + "\u0000" + edge[1]); });
     }
-    return Math.min(fit / box.unit, 1);
+  }
+  function crowds(p, q, unit) {
+    if (p.from === q.from || p.from === q.to || p.to === q.from || p.to === q.to) return false;
+    var room = ((p.width + q.width) / 2 + 1) * unit, mine = legsOf(p.points), theirs = legsOf(q.points);
+    return mine.some(function (a) {
+      return theirs.some(function (b) {
+        return a.axis === b.axis && Math.abs(a.at - b.at) < room && Math.min(a.hi, b.hi) - Math.max(a.lo, b.lo) > -LANE * unit;
+      });
+    });
+  }
+  // An orthogonal polyline's legs, each as the axis it runs along, where it lies across it, and its span along it.
+  function legsOf(points) {
+    var legs = [];
+    for (var k = 0; k + 3 < points.length; k += 2) {
+      var x0 = points[k], y0 = points[k + 1], x1 = points[k + 2], y1 = points[k + 3];
+      legs.push(Math.abs(x1 - x0) <= Math.abs(y1 - y0) ? {axis: "y", at: x0, lo: Math.min(y0, y1), hi: Math.max(y0, y1)}
+        : {axis: "x", at: y0, lo: Math.min(x0, x1), hi: Math.max(x0, x1)});
+    }
+    return legs;
+  }
+
+  // How large a part's own result cards come out in its own-results box, as the map lays them out (layoutCommunity),
+  // against their size with the part fitted to the stage: at most 1.
+  function cardScale(partData, box) {
+    var cards = layoutCommunity(partData.results, partData.result_edges || [], [], box).cards;
+    return cards[partData.results[0].id].unit / box.unit;
   }
 
   // The links between a part's own results and its children, as edges [user, used, statement,
@@ -695,22 +728,22 @@
         points.push(e[0], y0);
       }
       points.push(e[0], e[1]);
-      route.points = simplify(points);
+      route.points = simplify(points, 1e-6 * unit);
       route.radius = RADIUS * unit;
       delete route.startPort; delete route.endPort; delete route.legs; delete route.sides; delete route.direct;
     });
   }
 
-  // Drop repeated and collinear points from an orthogonal polyline.
-  function simplify(points) {
+  // Drop repeated and collinear points from an orthogonal polyline, to within `near`.
+  function simplify(points, near) {
     var out = [];
     for (var i = 0; i < points.length; i += 2) {
       var n = out.length;
-      if (n >= 2 && Math.abs(out[n - 2] - points[i]) < 1e-6 && Math.abs(out[n - 1] - points[i + 1]) < 1e-6) continue;
+      if (n >= 2 && Math.abs(out[n - 2] - points[i]) < near && Math.abs(out[n - 1] - points[i + 1]) < near) continue;
       if (n >= 4) {
         var ax = out[n - 4], ay = out[n - 3], bx = out[n - 2], by = out[n - 1];
-        if ((Math.abs(ax - bx) < 1e-6 && Math.abs(bx - points[i]) < 1e-6) ||
-            (Math.abs(ay - by) < 1e-6 && Math.abs(by - points[i + 1]) < 1e-6)) { out[n - 2] = points[i]; out[n - 1] = points[i + 1]; continue; }
+        if ((Math.abs(ax - bx) < near && Math.abs(bx - points[i]) < near) ||
+            (Math.abs(ay - by) < near && Math.abs(by - points[i + 1]) < near)) { out[n - 2] = points[i]; out[n - 1] = points[i + 1]; continue; }
       }
       out.push(points[i], points[i + 1]);
     }

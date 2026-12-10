@@ -698,9 +698,9 @@
     // Titles keep below the pinned title, in the room the layout module leaves for it.
     var pinnedPart = pinned(), slots = L.placeLabels(labelBoxes, cornerCamera(),
       pinnedPart ? {w: size.w, h: size.h, top: L.constants.TITLE_ROOM, pinned: pinnedPart.id} : size, closed);
-    layered.forEach(drawPartRoutes);
+    var arrowed = drawLinks(tiles);
+    layered.forEach(function (record) { drawPartRoutes(record, arrowed); });
     communities.forEach(function (record) { if (drawCommunity(record)) drawn.add(record.id + "#results"); });
-    drawLinks(tiles);
     drawLabels(slots);
     drawPin(pinnedPart);
     explainEmpty(drawn);
@@ -809,8 +809,8 @@
     return titleOf(route.to) + " uses " + titleOf(route.from) + ": " + num(main) + (main === 1 ? " link" : " links") +
       (route.both ? "; " + titleOf(route.from) + " uses " + titleOf(route.to) + ": " + num(back) + (back === 1 ? " link" : " links") : "");
   }
-  // The arrows of the picked part, or of the part a second click opened, every link it has between parts where the map
-  // draws only a few at rest (drawPartRoutes): straight to each neighbour the map has a box for, in from what it
+  // The arrows of the picked part, or of the part a second click opened, to the parts its reading pane lists, beside
+  // the few links drawn at rest (drawPartRoutes): straight to each neighbour the map has a box for, in from what it
   // builds on, out to what uses it, thicker for more results. Dots flow along each from what is used to what uses it.
   // A pair linked both ways gets two arrows, kept apart. A part inside a closed tile shows only as that tile, on the
   // stage or off it, so its arrows end there: the arrows that end on one tile become one, and one whose ends both fall
@@ -818,11 +818,12 @@
   // is the one part a row names and that row counts all of it: a row names a part at the picked part's depth, counting
   // everything inside it, or, when the other part is shallower, that part's own results. The arrows of the part the
   // view is in, as an opened part is, show on the stage (armsBox). Tiles are the boxes of the parts this frame drew or
-  // left off the stage, which an arrow between neighbours keeps out of (bow).
+  // left off the stage, which an arrow between neighbours keeps out of (bow). Returns the arrows drawn, as "uses:" or
+  // "used-by:" and the tile's id.
   function drawLinks(tiles) {
     var opened = state.opened && viewPart() === part(state.opened) ? state.opened : null;
     var record = state.selected ? null : part(state.picked || opened), links = record && record.data && record.data.links;
-    if (!links || !record.box) return;
+    if (!links || !record.box) return new Set();
     function shownAs(id) {
       return part(chainOf(id).filter(function (p) { return !isOpen(part(p), screenBox(part(p).box)); })[0] || id);
     }
@@ -851,6 +852,7 @@
       setText(path.firstChild || path.appendChild(svg("title")),
         end.role === "uses" ? title + " uses " + count + " in " + name : count + " in " + name + (end.count === 1 ? " uses " : " use ") + title);
     });
+    return new Set(ends.keys());
   }
   // The box a picked or opened part's arrows leave from. The part the view is in can fill the stage, with its neighbours
   // off it, so a side keeps 40 px inside the stage, and the top and the foot 84 px, clear of the title that pins at the
@@ -1041,21 +1043,24 @@
     return shown > 0;
   }
   // The links an open part's children show at rest, the few the layout keeps of the many between them (partDag), each
-  // from a child to what uses it, thicker for more links. The part a reader picks, or opens with a second click,
-  // draws its own arrows instead (drawLinks), so its links here go and the others stay faint behind, drawn in a pale
-  // colour rather than translucent, since the paths of a trunk share pixels and would add up; a selected result shows
-  // its own links, so none show here. partDag keeps one side of a pair linked both ways, so each has one head.
-  function drawPartRoutes(record) {
+  // from a child to what uses it, as wide as the layout spaced it for (clearRoutes). Where the part a reader picks, or
+  // opens with a second click, draws an arrow for one of its links (drawLinks, `arrowed`), that link goes here. A pick
+  // turns the other parts' links faint behind, drawn in a pale colour rather than translucent, since the paths of a
+  // trunk share pixels and would add up; an opened part's links between its children stay as they are. A selected
+  // result shows its own links, so none show here. partDag keeps one side of a pair linked both ways, so each has one
+  // head.
+  function drawPartRoutes(record, arrowed) {
     if (state.selected) return;
-    var most = record.routes.reduce(function (top, route) { return Math.max(top, route.weight); }, 1);
-    var own = state.picked || (state.opened && viewPart() === part(state.opened) ? state.opened : null);
+    var picked = state.picked, own = picked || (state.opened && viewPart() === part(state.opened) ? state.opened : null);
     function titleOf(id) { var p = part(id); return plain(p ? p.summary.title : id); }
     record.routes.forEach(function (route) {
-      if (!route.points || route.from === own || route.to === own || !routeVisible(route.points)) return;
+      var mine = route.from === own ? "used-by:" + route.to : route.to === own ? "uses:" + route.from : null;
+      if (!route.points || mine && arrowed.has(mine) || !routeVisible(route.points)) return;
+      var faint = picked && !mine;
       var path = keep(cardRouteLayer, "proute:" + route.from + ">" + route.to, "path", {
         d: routePath(route.points, route.radius),
-        class: "pm-route pm-part-route" + (route.kind === "proof" ? " pm-proof" : "") + (own ? " pm-dimmed" : ""),
-        "stroke-width": (1 + 2 * Math.sqrt(route.weight / most)).toFixed(2), "marker-end": own ? "url(#pm-arrow-faint)" : arrow(false)});
+        class: "pm-route pm-part-route" + (route.kind === "proof" ? " pm-proof" : "") + (faint ? " pm-dimmed" : ""),
+        "stroke-width": route.width.toFixed(2), "marker-end": faint ? "url(#pm-arrow-faint)" : arrow(false)});
       setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf));
     });
   }

@@ -889,8 +889,9 @@ def test_a_picked_sections_arrows_to_a_neighbour_run_along_the_gap(
 def test_a_chapters_linked_sections_show_their_heaviest_links_at_rest(tmp_path: Path) -> None:
     """Sections 0.1 to 0.4 use Section 0.0, and Section 0.3 also uses Section 0.1, which uses Section 0.0: the chapter
     lays its sections out in layers and draws, at rest, the links the layout keeps, leaving out 0.0 to 0.3, which the
-    chain through 0.1 implies (#906). A picked section's own arrows replace its links there, and the others go faint; a
-    result the reader arrives at shows its own links, so none show there."""
+    chain through 0.1 implies (#906). The chapter opened by a second click keeps them as they are. A picked section's
+    own arrows replace its links there, and the others go faint; a result the reader arrives at shows its own links, so
+    none show there."""
     path = tmp_path / "layers"
     relations = [(f"c0/s{k}/r0", "c0/s0/r0", 1, 0) for k in range(1, 5)] + [("c0/s3/r1", "c0/s1/r1", 1, 0)]
     project_map.write_project_map(path, project_map.build_project_map(_sectioned(((3, 3, 3, 3, 3),)), relations))
@@ -909,10 +910,34 @@ def test_a_chapters_linked_sections_show_their_heaviest_links_at_rest(tmp_path: 
       assert(box('c0/s0').y + box('c0/s0').h < box('c0/s1').y && box('c0/s1').y + box('c0/s1').h < box('c0/s3').y);
       const title = $('path[data-key="proute:c0/s1>c0/s3"] title').textContent;
       assert.strictEqual(title, 'Section 0.3 uses Section 0.1: 1 link');
+      await tap('c0'); await tap('c0');
+      assert.strictEqual(location.hash, '#part=c0');
+      assert.deepStrictEqual(routes(), ['proute:c0/s0>c0/s1', 'proute:c0/s0>c0/s2', 'proute:c0/s0>c0/s4', 'proute:c0/s1>c0/s3']);
       await tap('c0/s1');
       assert.deepStrictEqual(routes(), ['proute:c0/s0>c0/s2 faint', 'proute:c0/s0>c0/s4 faint']);
       await open('Section 0.3, result 0');
       assert.deepStrictEqual(routes(), []);
+    """, path)
+
+
+def test_a_picked_part_keeps_the_links_at_rest_its_arrows_leave_out(tmp_path: Path) -> None:
+    """Sections 0.1 to 0.10 each use Section 0.0. Picked, Section 0.0 draws arrows to the 8 its reading pane lists, and
+    its links at rest to those go; its links to the other two stay, as they were, since no arrow replaces them."""
+    path = tmp_path / "hub"
+    relations = [(f"c0/s{k}/r0", "c0/s0/r0", 1, 0) for k in range(1, 11)]
+    project_map.write_project_map(path, project_map.build_project_map(_sectioned(((3,) * 11,)), relations))
+    _walk(tmp_path, _PICKED_ARROWS + r"""
+      await wait(30);
+      const routes = () => $$('path[data-key^="proute:"]').filter(path => !path.closest('.pm-ghost'));
+      const users = Array.from({length: 10}, (_, k) => 'c0/s' + (k + 1));
+      assert.deepStrictEqual(routes().map(path => path.dataset.key).sort(), users.map(id => 'proute:c0/s0>' + id).sort());
+      await tap('c0/s0');
+      const drawn = arrows('c0/s0').map(a => a.to), kept = routes().map(path => path.dataset.key.split('>')[1]);
+      assert.strictEqual(drawn.length, 8, drawn.join());
+      assert.deepStrictEqual(drawn.concat(kept).sort(), users.slice().sort());
+      for (const path of routes()) {
+        assert(!path.getAttribute('class').includes('pm-dimmed') && path.getAttribute('marker-end') === 'url(#pm-arrow)', path.dataset.key);
+      }
     """, path)
 
 

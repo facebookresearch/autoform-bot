@@ -35,43 +35,62 @@ function readingOrder(boxes) {
     (boxes[p].axis === 'columns' ? boxes[p].y - boxes[q].y : boxes[p].x - boxes[q].x));
 }
 // An axis-aligned segment crosses a box's interior.
-function crosses(x1, y1, x2, y2, box) {
+function crosses(x1, y1, x2, y2, box, e = EPS) {
   const lo = (a, b) => Math.min(a, b), hi = (a, b) => Math.max(a, b);
-  return hi(x1, x2) > box.x + EPS && lo(x1, x2) < box.x + box.w - EPS && hi(y1, y2) > box.y + EPS && lo(y1, y2) < box.y + box.h - EPS;
+  return hi(x1, x2) > box.x + e && lo(x1, x2) < box.x + box.w - e && hi(y1, y2) > box.y + e && lo(y1, y2) < box.y + box.h - e;
 }
-function onBorder(x, y, box) {
-  const inX = x >= box.x - EPS && x <= box.x + box.w + EPS, inY = y >= box.y - EPS && y <= box.y + box.h + EPS;
-  return (inX && (Math.abs(y - box.y) < EPS || Math.abs(y - box.y - box.h) < EPS)) ||
-    (inY && (Math.abs(x - box.x) < EPS || Math.abs(x - box.x - box.w) < EPS));
+function onBorder(x, y, box, e = EPS) {
+  const inX = x >= box.x - e && x <= box.x + box.w + e, inY = y >= box.y - e && y <= box.y + box.h + e;
+  return (inX && (Math.abs(y - box.y) < e || Math.abs(y - box.y - box.h) < e)) ||
+    (inY && (Math.abs(x - box.x) < e || Math.abs(x - box.x - box.w) < e));
 }
-function checkRoutes(routes, boxes) {
+// A route's legs, each as the coordinate it keeps ('x' for an upright leg), its value and its span along the other.
+function legs(route, e) {
+  const p = route.points, out = [];
+  for (let k = 0; k + 3 < p.length; k += 2) {
+    out.push(Math.abs(p[k] - p[k + 2]) < e ? {axis: 'x', at: p[k], lo: Math.min(p[k + 1], p[k + 3]), hi: Math.max(p[k + 1], p[k + 3])}
+      : {axis: 'y', at: p[k + 1], lo: Math.min(p[k], p[k + 2]), hi: Math.max(p[k], p[k + 2])});
+  }
+  return out;
+}
+// Lengths in pixels at the part's fit, where a pixel is `unit`.
+function checkRoutes(routes, boxes, unit = 1) {
+  const e = EPS * unit;
   routes.forEach(route => {
     const p = route.points, n = p.length;
     assert(n >= 4 && n % 2 === 0, JSON.stringify(route));
-    assert(onBorder(p[0], p[1], boxes[route.from]) && onBorder(p[n - 2], p[n - 1], boxes[route.to]), JSON.stringify(route));
+    assert(onBorder(p[0], p[1], boxes[route.from], e) && onBorder(p[n - 2], p[n - 1], boxes[route.to], e), JSON.stringify(route));
     for (let k = 0; k + 3 < n; k += 2) {
-      assert(Math.abs(p[k] - p[k + 2]) < EPS || Math.abs(p[k + 1] - p[k + 3]) < EPS, 'Routes run straight along gaps');
+      assert(Math.abs(p[k] - p[k + 2]) < e || Math.abs(p[k + 1] - p[k + 3]) < e, 'Routes run straight along gaps');
       for (const [id, box] of Object.entries(boxes)) {
-        assert(!crosses(p[k], p[k + 1], p[k + 2], p[k + 3], box), route.from + ' -> ' + route.to + ' crosses ' + id);
+        assert(!crosses(p[k], p[k + 1], p[k + 2], p[k + 3], box, e), route.from + ' -> ' + route.to + ' crosses ' + id);
       }
     }
   });
   // Routes shown at rest between four different boxes never run along one line, or they read as a link between boxes
   // that aren't linked. Routes sharing a box may bundle beside it.
-  const resting = routes.filter(route => route.rest), segments = resting.map(route => {
-    const p = route.points, out = [];
-    for (let k = 0; k + 3 < p.length; k += 2) {
-      out.push(Math.abs(p[k] - p[k + 2]) < EPS ? {axis: 'x', at: p[k], lo: Math.min(p[k + 1], p[k + 3]), hi: Math.max(p[k + 1], p[k + 3])}
-        : {axis: 'y', at: p[k + 1], lo: Math.min(p[k], p[k + 2]), hi: Math.max(p[k], p[k + 2])});
-    }
-    return out;
-  });
+  const resting = routes.filter(route => route.rest), segments = resting.map(route => legs(route, e));
   for (let i = 0; i < resting.length; i++) for (let j = i + 1; j < resting.length; j++) {
     if ([resting[j].from, resting[j].to].some(id => id === resting[i].from || id === resting[i].to)) continue;
     for (const a of segments[i]) for (const b of segments[j]) {
       // Collinear and closer than a lane end to end still reads as one line.
-      const shared = a.axis === b.axis && Math.abs(a.at - b.at) < 0.5 && Math.min(a.hi, b.hi) - Math.max(a.lo, b.lo) > -5;
+      const shared = a.axis === b.axis && Math.abs(a.at - b.at) < 0.5 * unit && Math.min(a.hi, b.hi) - Math.max(a.lo, b.lo) > -5 * unit;
       assert(!shared, [resting[i].from, resting[i].to, 'and', resting[j].from, resting[j].to, 'share', a.axis, '=', a.at.toFixed(1)].join(' '));
+    }
+  }
+}
+// A part's links at rest are 1 to 3 pixels wide by weight, and where two between four different boxes run along one
+// axis, closer than a lane end to end, a pixel shows between their strokes: side by side they would read as one band,
+// on one line as a link that isn't there.
+function checkStrokes(routes, unit = 1) {
+  const most = routes.reduce((top, route) => Math.max(top, route.weight), 1), all = routes.map(route => legs(route, EPS * unit));
+  for (const route of routes) assert(Math.abs(route.width - 1 - 2 * Math.sqrt(route.weight / most)) < EPS, JSON.stringify(route));
+  for (let i = 0; i < routes.length; i++) for (let j = i + 1; j < routes.length; j++) {
+    const p = routes[i], q = routes[j], room = ((p.width + q.width) / 2 + 1) * unit;
+    if ([q.from, q.to].some(id => id === p.from || id === p.to)) continue;
+    for (const a of all[i]) for (const b of all[j]) {
+      const crowd = a.axis === b.axis && Math.abs(a.at - b.at) < room && Math.min(a.hi, b.hi) - Math.max(a.lo, b.lo) > -5 * unit;
+      assert(!crowd, [p.from, p.to, 'and', q.from, q.to, 'crowd', a.axis, '=', a.at.toFixed(1)].join(' '));
     }
   }
 }
@@ -195,7 +214,7 @@ def test_every_part_at_every_depth_keeps_room_for_what_it_holds() -> None:
         edges, results: own, result_edges: resultEdges, boundary_edges: []}, children};
     }
     const regions = Array.from({length: 5}, (_, k) => make('r' + k, 1));
-    let layered = 0;
+    const layered = new Map();
     for (const stage of [DESKTOP, PHONE]) {
       const top = L.packLevels({regions: regions.map(r => r.summary), region_edges: []}, stage);
       const queue = regions.map(r => [r, top.boxes[r.summary.id]]);
@@ -207,13 +226,19 @@ def test_every_part_at_every_depth_keeps_room_for_what_it_holds() -> None:
         // Fitted to the stage, a part always shows its own label.
         assert(L.placeLabels({[node.summary.id]: box}, L.fitCamera(box, stage), stage).length === 1, node.summary.id);
         const kids = L.packPart(node.data, box, stage);
-        // Its children, in layers or strips, never overlap and stay in its content; its links at rest stay in its box.
+        // Its children, in layers or strips, never overlap and stay in its content; its links at rest stay in its box,
+        // run through the gaps and keep their strokes apart, at its fit.
         disjoint(kids);
         for (const kid of Object.values(kids)) assert(inside(kid, content), node.summary.id);
         for (const route of kids.$routes || []) {
           for (let k = 0; k < route.points.length; k += 2) assert(inside({x: route.points[k], y: route.points[k + 1], w: 0, h: 0}, box), node.summary.id);
         }
-        if (Object.values(kids).some(kid => kid.layer !== undefined)) layered++;
+        if (kids.$routes && kids.$routes.length) {
+          const unit = Object.values(kids)[0].unit;
+          checkRoutes(kids.$routes, kids, unit);
+          checkStrokes(kids.$routes, unit);
+        }
+        if (Object.values(kids).some(kid => kid.layer !== undefined)) layered.set(stage, (layered.get(stage) || 0) + 1);
         const own = kids[node.summary.id + '#results'];
         if (own) {
           assert(own.w > 0 && own.h > 0);
@@ -225,8 +250,8 @@ def test_every_part_at_every_depth_keeps_room_for_what_it_holds() -> None:
       }
       assert(parts > 1000 && cards > 1000, parts + ' ' + cards);
     }
-    // Each part's children are chained, so many of them form layers.
-    assert(layered > 100, layered);
+    // Each part's children are chained, so many of them form layers, on a phone too.
+    assert(layered.get(DESKTOP) > 400 && layered.get(PHONE) > 15, JSON.stringify([...layered.values()]));
     """)
 
 
@@ -334,6 +359,7 @@ def test_linked_children_sit_in_layers_below_what_they_use() -> None:
       assert(routes.some(r => r.from === 'c3' && r.to === 'p#results'));
       assert(!routes.some(r => r.from === 'c5' && r.to === 'c9'));
       checkRoutes(routes, kids);
+      checkStrokes(routes);
       for (const route of routes) {
         for (let k = 0; k < route.points.length; k += 2) assert(inside({x: route.points[k], y: route.points[k + 1], w: 0, h: 0}, parent));
       }
@@ -359,11 +385,40 @@ def test_linked_children_sit_in_layers_below_what_they_use() -> None:
     for (const box of Object.values(small)) { lo = Math.min(lo, box.x); hi = Math.max(hi, box.x + box.w); }
     assert(camera.z > L.fitCamera(L.contentOf(phone), PHONE).z);
     assert(Math.abs(camera.x + PHONE.w / 2 / camera.z - (lo + hi) / 2) < EPS);
+    // Opened as the map opens it, from its children and its own results' card, it comes no closer than keeps the card
+    // whole on the stage, though the own-results box, under c0, sits left of the middle.
+    const nearHub = Object.assign({}, part, {boundary_edges: [['p/own', 'c0/x', 4, 0]], outside: [['c0/x', 'x', ['p', 'c0']]]});
+    const hubBoxes = L.packPart(nearHub, phone, PHONE), ownBox = hubBoxes['p#results'], others = {};
+    for (const [id, box] of Object.entries(hubBoxes)) if (id !== 'p#results') others[id] = box;
+    const card = L.layoutCommunity(nearHub.results, [], [], ownBox).cards['p/own'], opened = L.focusCamera(phone, others, PHONE, [card]);
+    assert(ownBox.layer !== undefined && ownBox.x + ownBox.w < (lo + hi) / 2 && opened.z > L.fitCamera(L.contentOf(phone), PHONE).z);
+    assert(card.x >= opened.x - EPS && (card.x + card.w - opened.x) * opened.z <= PHONE.w + EPS, JSON.stringify([card, opened]));
     // A child sits under what it uses: d, using a, sits on a's side of c, which uses b.
     const bary = L.packPart({part: summary('b', 20), children: ['a', 'b', 'c', 'd'].map(id => summary(id, 5)),
       edges: [['c', 'b', 1, 0], ['d', 'a', 1, 0]]}, parentOf(DESKTOP), DESKTOP);
     assert(bary.c.row > bary.b.row && bary.d.row > bary.a.row);
     assert.equal(bary.d.x < bary.c.x, bary.a.x < bary.b.x);
+    // Rows follow the links, not the ids: a uses b uses c uses d.
+    const rev = L.packPart({part: summary('r', 40), children: ['a', 'b', 'c', 'd'].map(id => summary(id, 10)),
+      edges: [['a', 'b', 1, 0], ['b', 'c', 1, 0], ['c', 'd', 1, 0]]}, parentOf(DESKTOP), DESKTOP);
+    assert.deepEqual(['d', 'c', 'b', 'a'].map(id => rev[id].row), [0, 1, 2, 3]);
+    // Links reaching half of four children are enough, as are links reaching five of eight.
+    const layers = boxes => Object.values(boxes).every(box => box.layer !== undefined);
+    assert(layers(L.packPart({part: summary('h', 40), children: ['a', 'b', 'c', 'd'].map(id => summary(id, 10)), edges: [['b', 'a', 1, 0]]},
+      parentOf(WIDE), WIDE)));
+    const eight = Array.from({length: 8}, (_, k) => summary('e' + k, 10));
+    assert(layers(L.packPart({part: summary('e', 80), children: eight, edges: [1, 2, 3, 4].map(k => ['e' + k, 'e' + (k - 1), 1, 0])},
+      parentOf(WIDE), WIDE)));
+    // In a row, boxes using the same keep their order, as does the top row, and a box using two sits under their mean:
+    // s1 to s4 use s0; d uses a and c, e only a, b nothing.
+    const reading = (boxes, ids) => ids.slice().sort((p, q) => boxes[p].row - boxes[q].row || boxes[p].x - boxes[q].x);
+    const fan = L.packPart({part: summary('f', 50), children: ['s0', 's1', 's2', 's3', 's4'].map(id => summary(id, 10)),
+      edges: [1, 2, 3, 4].map(k => ['s' + k, 's0', 1, 0])}, parentOf(WIDE), WIDE);
+    assert.deepEqual(reading(fan, ['s1', 's2', 's3', 's4']), ['s1', 's2', 's3', 's4']);
+    const mean = L.packPart({part: summary('m', 50), children: ['a', 'b', 'c', 'd', 'e'].map(id => summary(id, 10)),
+      edges: [['d', 'a', 1, 0], ['d', 'c', 1, 0], ['e', 'a', 1, 0]]}, parentOf(WIDE), WIDE);
+    assert.deepEqual(reading(mean, ['a', 'b', 'c']), ['a', 'b', 'c']);
+    assert(mean.e.row === mean.d.row && mean.e.x < mean.d.x, JSON.stringify(mean));
     // Where every shape reads, boxes are about ASPECT times as wide as tall, and the rows start at the content's top:
     // four chained children make a column.
     const four = children.slice(0, 4), column = L.packPart({part: summary('f', 1000), children: four,
@@ -376,6 +431,8 @@ def test_linked_children_sit_in_layers_below_what_they_use() -> None:
       edges: [['x', 'a', 5, 0], ['y', 'x', 5, 0], ['z', 'y', 5, 0], ['z', 'b', 4, 0]]}, parentOf(WIDE), WIDE);
     assert.deepEqual([skip.a.row, skip.x.row, skip.y.row, skip.z.row], [0, 1, 2, 3]);
     checkRoutes(skip.$routes, skip);
+    const by = skip.$routes.find(r => r.from === 'b' && r.to === 'z').points.filter((v, k) => k % 2 === 0), reach = 2 * GAP * skip.x.unit;
+    assert(Math.min(...by) > Math.min(skip.x.x, skip.y.x) - reach && Math.max(...by) < Math.max(skip.x.x + skip.x.w, skip.y.x + skip.y.w) + reach, by.join());
     for (const route of skip.$routes) {
       for (let k = 0; k < route.points.length; k += 2) assert(inside({x: route.points[k], y: route.points[k + 1], w: 0, h: 0}, parentOf(WIDE)));
     }
@@ -405,6 +462,44 @@ def test_layers_give_way_to_strips_where_they_would_not_help() -> None:
         assert(kept.length && kept.every(key => sparse.$routes.some(r => r.from + '>' + r.to === key)), kept.join());
         checkRoutes(sparse.$routes, sparse);
       }
+      // Fourteen children each using one of the first three and the one five places on: too tangled for layers, so
+      // strips, whose narrow gaps leave out the lighter of two routes that would crowd.
+      const tangled = sizes(14, 40).map((results, k) => summary('t' + k, results)), knots = [];
+      for (let k = 1; k < 14; k++) knots.push(['t' + k, 't' + (k % 3), 1 + k, 0], ['t' + k, 't' + ((k + 5) % 14), 1, 0]);
+      const crowded = L.packPart({part: summary('t', 500), children: tangled, edges: knots}, parent, stage);
+      assert(strips(crowded) && crowded.$routes.length > 6);
+      checkRoutes(crowded.$routes, crowded);
+      checkStrokes(crowded.$routes);
+      // So do fourteen in a binary tree, each using the one at half its number, where on a phone two routes would
+      // otherwise end within a lane of each other, a stroke apart.
+      const tree = sizes(14, 40).map((results, k) => summary('c' + k, results));
+      const grown = L.packPart({part: summary('p', 1000), children: tree,
+        edges: tree.slice(1).map((child, k) => [child.id, 'c' + Math.floor((k + 1) / 2), 1 + (k + 1) % 4, 0])}, parent, stage);
+      checkRoutes(grown.$routes, grown);
+      checkStrokes(grown.$routes);
+    }
+    const WIDE = {w: 1440, h: 900}, wide = parentOf(WIDE);
+    // Links reaching three of eight children leave their strips, as do links reaching three children beside the part's
+    // own results.
+    const eight = Array.from({length: 8}, (_, k) => summary('e' + k, 10));
+    assert(strips(L.packPart({part: summary('e', 80), children: eight, edges: [['e1', 'e0', 1, 0], ['e2', 'e1', 1, 0]]}, wide, WIDE)));
+    assert(strips(L.packPart({part: summary('t', 40), children: ['a', 'b', 'c'].map(id => summary(id, 10)),
+      edges: [['b', 'a', 1, 0], ['c', 'b', 1, 0]], results: [{id: 't/own'}], boundary_edges: [['t/own', 'c/x', 3, 0]],
+      outside: [['c/x', 'x', ['t', 'c']]]}, wide, WIDE)));
+    // The read gate weighs the strips' middle box, not their smallest: eleven small children all using the first keep
+    // strips on a phone. The card gate lets layers through down to 0.9 of the cards' size: four children using the
+    // first beside eight results of the part's own keep layers at 1440 by 900.
+    const small = sizes(11, 5).map((results, k) => summary('s' + k, results));
+    assert(strips(L.packPart({part: summary('s', 40), children: small, edges: small.slice(1).map(c => [c.id, 's0', 1, 0])},
+      parentOf(PHONE), PHONE)));
+    const owners = sizes(4, 40).map((results, k) => summary('o' + k, results)), rows = Array.from({length: 8}, (_, k) => ({id: 'w/r' + k}));
+    assert(!strips(L.packPart({part: summary('w', 200), children: owners, edges: owners.slice(1).map(c => [c.id, 'o0', 1, 0]), results: rows,
+      result_edges: rows.slice(1).map((row, k) => [row.id, rows[k].id, 1, 0])}, wide, WIDE)));
+    // Over strips too, the routes leaving one box share a trunk: c5, c9 and c12 use c0, in rows and in columns.
+    for (const box of [parentOf(DESKTOP), {x: 0, y: 0, w: 1400, h: 260, unit: 1, band: 52, depth: 1}]) {
+      const trunk = L.packPart({part: summary('k', 1000), children, edges: [5, 9, 12].map(k => ['c' + k, 'c0', 3, 0])}, box, DESKTOP);
+      const out = trunk.$routes.filter(r => r.from === 'c0');
+      assert(strips(trunk) && out.length === 3 && new Set(out.map(r => r.points[0] + ',' + r.points[1])).size === 1, trunk.c0.axis);
     }
     const desk = parentOf(DESKTOP), content = L.contentOf(desk);
     // So do layers whose boxes would read worse than strips: sixteen children all using one, four layers deep, at 900
