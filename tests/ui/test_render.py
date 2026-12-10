@@ -474,6 +474,46 @@ def test_a_stub_names_its_book_page_in_its_link_canonical_refresh_and_script(tmp
     assert 'href="../wiki/c%22d%3C/script%3E.html"' in text and "</script>.html" not in text
 
 
+def test_a_figure_under_roadmap_publishes_under_wiki_and_every_link_to_it_follows(tmp_path: Path) -> None:
+    """A static file under roadmap/ publishes only under wiki/, with no copy left at its old address, and a page
+    outside the book names it there in an inline image, keeping the image's title, and in a link. The chapter's own
+    image of it, beside it in the book, stays as written."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    (blueprint / "roadmap/figures").mkdir()
+    (blueprint / "roadmap/figures/fig.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    _edit(blueprint / "roadmap/README.md", "## Definitions\n", "![chart](figures/fig.png)\n\n## Definitions\n")
+    (blueprint / "guide.md").write_text(
+        '# Guide\n\n![fig](roadmap/figures/fig.png "A figure") and [the figure](roadmap/figures/fig.png).\n',
+        encoding="utf-8",
+    )
+
+    render_site(blueprint, tmp_path / "out", lean_root=project)
+    out = tmp_path / "out"
+
+    assert (out / "wiki/figures/fig.png").read_bytes() == b"\x89PNG\r\n\x1a\n"
+    assert not (out / "roadmap/figures").exists()
+    assert '![fig](wiki/figures/fig.png "A figure") and [the figure](wiki/figures/fig.png).' in (
+        out / "guide.md"
+    ).read_text(encoding="utf-8")
+    assert "![chart](figures/fig.png)" in (out / "wiki/README.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("suffix", [".md", ".markdown", ".mdown", ".mkdn", ".mkd"])
+def test_a_folder_readme_in_any_page_suffix_keeps_its_old_index_address(tmp_path: Path, suffix: str) -> None:
+    """MkDocs publishes a README in any page suffix as its folder's index.html, so that is the old address its stub
+    takes, and the address a link to it names."""
+    readme = PurePosixPath("roadmap/notes", f"README{suffix}")
+
+    assert graph_pages.moved_path(readme) == PurePosixPath("roadmap/notes/index.html")
+    assert graph_pages._published_link(tmp_path / "wiki/notes" / readme.name, tmp_path / "a.html") == (
+        "wiki/notes/index.html"
+    )
+    stub = graph_pages.write_moved(tmp_path / readme, tmp_path / "wiki/notes" / readme.name, "Notes")
+    assert stub == tmp_path / "roadmap/notes/index.html"
+    assert '<a href="../../wiki/notes/index.html">Notes</a>' in stub.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("folder", ["wiki", "Wiki"])
 def test_an_authored_wiki_folder_is_refused(tmp_path: Path, folder: str) -> None:
     """The book publishes under wiki/, so check names an authored wiki/ folder,

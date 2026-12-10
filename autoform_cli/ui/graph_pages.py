@@ -18,7 +18,7 @@ from pathlib import Path, PurePath
 from urllib.parse import quote
 
 from ..graph import Graph, Node
-from ..markdown import header_title, relative_link, rendered_visible_text, title_text
+from ..markdown import PAGE_SUFFIXES, header_title, relative_link, rendered_visible_text, title_text
 from ..status import INVENTORY_STATES, MEANINGS, STATES, NodeStatus
 from . import dag_viewer, project_map, site_index
 from .graph_views import (
@@ -53,9 +53,14 @@ def published_path(relative: PurePath) -> PurePath:
 
 
 def moved_path(page: PurePath) -> PurePath:
-    """The file MkDocs published the Markdown page at *page* as, where a stub now sends its readers on: a README.md
-    is its folder's index.html."""
-    return page.with_name("index.html") if page.name == "README.md" else page.with_suffix(".html")
+    """The file MkDocs published the Markdown page at *page* as, where a stub now sends its readers on: a README, in
+    any page suffix, is its folder's index.html."""
+    return page.with_name("index.html") if _is_readme(page) else page.with_suffix(".html")
+
+
+def _is_readme(page: PurePath) -> bool:
+    """Whether MkDocs publishes the Markdown page at *page* as its folder's index.html."""
+    return page.stem == "README" and page.suffix in PAGE_SUFFIXES
 
 
 def is_card(node: Node, containers: Collection[str]) -> bool:
@@ -651,9 +656,9 @@ def _markdown_link(target: Path, page: Path) -> str:
 
 
 def _published_link(target: Path, page: Path) -> str:
-    # MkDocs publishes README.md as index.html. It rewrites the links it
+    # MkDocs publishes a README as index.html. It rewrites the links it
     # parses, but never these, which reach the explorer as JSON.
-    if target.name == "README.md":
+    if _is_readme(target):
         target = target.with_name("index.md")
     return relative_link(target, page, ".html")
 

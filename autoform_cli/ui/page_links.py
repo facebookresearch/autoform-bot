@@ -500,14 +500,19 @@ def _rewrite_links(
                 href = re.sub(r"\s", lambda space: quote(space.group()), href)
                 return f"{indent}[{label}]: {href}{definition.group('rest') or ''}"
             return line
-        # An image of a file the site leaves out keeps only its alternative text.
+        # An image of a file the site leaves out keeps only its alternative text, and one of a file the site
+        # publishes elsewhere, such as a figure under roadmap/, names it there.
         pieces: list[str] = []
         end = 0
         for match in _MARKDOWN_IMAGE.finditer(_link_mask(line, quoted=True)):
             raw = _inline_destination(line, match)
-            if moved_target(raw, image=True) == "":
+            href = moved_target(raw, image=True)
+            if href == "":
                 pieces += [line[end : match.start()], _kept_text(line[match.start("label") : match.end("label")])]
                 end = match.end()
+            elif href is not None and raw not in (href, f"<{href}>"):
+                pieces += [line[end : match.start("target")], _bracketed(href)]
+                end = match.end("target")
         line = "".join(pieces) + line[end:]
         # So does a reference image of a file a page cannot show, or of one whose
         # definition goes. A definition the site links in the repository stays,
