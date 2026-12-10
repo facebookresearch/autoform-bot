@@ -1436,6 +1436,10 @@ def test_acquire_many_changes_no_ref_when_the_remote_aborts_the_transaction(
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(hooks))
+    # The board's own calls refuse every repository hook (claims._SAFE_GIT_OPTIONS), which keeps one planted
+    # beside its scratch from running with the operator's credentials; here a hook is the fixture that stands
+    # in for a rival, so these tests put that refusal aside.
+    monkeypatch.setattr(claims, "_SAFE_GIT_OPTIONS", ())
 
     result = board.acquire_many(["free", "contested"])
 
@@ -1638,6 +1642,10 @@ def _install_pre_push_hook(board: claims.ClaimBoard, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(hooks))
+    # The board's own calls refuse every repository hook (claims._SAFE_GIT_OPTIONS), which keeps one planted
+    # beside its scratch from running with the operator's credentials; here a hook is the fixture that stands
+    # in for a rival, so these tests put that refusal aside.
+    monkeypatch.setattr(claims, "_SAFE_GIT_OPTIONS", ())
 
 
 @pytest.mark.parametrize(

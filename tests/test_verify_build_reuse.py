@@ -317,7 +317,8 @@ def test_only_a_pull_request_looks_for_and_fetches_mains_build(workflow: dict) -
     assert steps["Build Lean"]["env"]["MAIN_BUILD_FETCHED"] == "${{ steps.main-build-fetch.outcome }}"
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["jobs"]["compile"]["permissions"] == {"contents": "read", "actions": "read"}
-    assert "permissions" not in workflow["jobs"]["audit"]
+    # The audit job reads Actions only for main's replay record (#854).
+    assert workflow["jobs"]["audit"]["permissions"] == {"contents": "read", "actions": "read"}
     retention = "${{ github.event_name == 'push' && !github.event.repository.private && 7 || 1 }}"
     assert upload["retention-days"] == retention
 

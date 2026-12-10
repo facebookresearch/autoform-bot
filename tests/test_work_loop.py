@@ -8,15 +8,16 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
 
 import pytest
 
+from autoform_cli import claims
 from autoform_cli.__main__ import _expand_work_shorthand
-from tests.lean_fixture import _real_lean_project, _requires_real_lean
-from autoform_cli.work_loop import gitops, prstate, tasks, verify
+from autoform_cli.work_loop import gitops, prstate, sandbox, tasks, verify, workspace
 from autoform_cli.work_loop.agents import (
     AgentRunner,
     AgentSpec,
@@ -24,14 +25,19 @@ from autoform_cli.work_loop.agents import (
     Stopped,
     agent_command,
     agent_env,
+    backend_env,
+    check_env,
+    copy_login,
     parse_agent_spec,
     parse_price,
     parse_usage,
+    read_report,
 )
 from autoform_cli.work_loop.cli import _child_argv
 from autoform_cli.work_loop.profile import PROFILE_SCHEMA, Profile, ProfileError, load_profile, parse_profile
 from autoform_cli.work_loop.state import State
 from autoform_cli.work_loop.worker import parse_marker, pull_request_text, render, slug
+from tests.lean_fixture import _real_lean_project, _requires_real_lean
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="the work loop runs on Linux and macOS")
 
@@ -91,17 +97,8 @@ def profile_text(**tables: str) -> str:
     return f'schema = "{PROFILE_SCHEMA}"\n' + "\n".join(f"[{name}]\n{body}" for name, body in tables.items())
 
 
-def test_the_built_in_atlas_profile_loads_with_its_instructions(tmp_path):
-    profile = load_profile(tmp_path, "facebookresearch/atlas-lean")
-    assert profile.task_command and "scripts/next_task.py" in profile.task_command
-    assert profile.phases == ("proof",)
-    assert profile.review_bot == "github-actions" and "<!-- codex-automatic-review -->" in profile.review_markers
-    assert "WantedExt" in profile.instructions
-    assert profile.publish_check and profile.publish_check_public == "--public"
-
-
 @posix_only
-def test_the_base_commit_s_profile_wins_over_the_built_in_one_and_an_explicit_one_wins_over_both(tmp_path):
+def test_the_base_commit_s_profile_wins_over_the_defaults_and_an_explicit_one_wins_over_both(tmp_path):
     git(tmp_path, "init", "-q", "-b", "main")
     (tmp_path / ".autoform").mkdir()
     (tmp_path / ".autoform" / "work.toml").write_text(profile_text(tasks='phases = ["statement"]',
@@ -112,13 +109,12 @@ def test_the_base_commit_s_profile_wins_over_the_built_in_one_and_an_explicit_on
     # The working tree is not the base: what an agent or a pull request changed there is never read.
     (tmp_path / ".autoform" / "work.toml").write_text(profile_text(tasks='command = ["evil"]'))
     (tmp_path / ".autoform" / "worker.md").write_text("Edited.\n")
-    profile = load_profile(tmp_path, "facebookresearch/atlas-lean", base="HEAD")
+    profile = load_profile(tmp_path, base="HEAD")
     assert profile.phases == ("statement",) and profile.task_command is None and profile.instructions == "Committed.\n"
-    assert load_profile(tmp_path, "facebookresearch/atlas-lean").source.startswith("built-in")
+    assert load_profile(tmp_path) == Profile()  # no base commit and no --profile: the defaults
     explicit = tmp_path / "mine.toml"
     explicit.write_text(profile_text(pull_request='branch_prefix = "mine/"'))
-    assert load_profile(tmp_path, "facebookresearch/atlas-lean", explicit, base="HEAD").branch_prefix == "mine/"
-    assert load_profile(tmp_path, "someone/else") == Profile()
+    assert load_profile(tmp_path, explicit, base="HEAD").branch_prefix == "mine/"
 
 
 @pytest.mark.parametrize(
@@ -2043,3 +2039,884 @@ def test_a_branch_moved_after_the_closing_comment_keeps_the_draft_open(tmp_path,
                                        **case)
         assert worker.hand_in(5)["outcome"] == "waiting"
         assert github.writes == ["comment"] and github.pr["state"] == "OPEN"
+
+
+# ---------------------------------------------------------------- what the agent and the checks can reach
+
+
+@posix_only
+def test_an_agent_s_home_holds_its_own_login_and_no_other_credential(tmp_path):
+    home = tmp_path / "operator-home"  # a home of the test's own: no test here reads the account's
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / ".credentials.json").write_text('{"token": "claude-login"}\n')
+    (home / ".claude" / "settings.json").write_text('{"hooks": {"PreToolUse": "somebody-else"}}\n')
+    (home / ".claude.json").write_text('{"mcpServers": {"theirs": {"command": "x"}}}\n')
+    (home / ".codex").mkdir()
+    (home / ".codex" / "auth.json").write_text('{"token": "codex-login"}\n')
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_ed25519").write_text("a private key\n")
+    (home / ".git-credentials").write_text("https://x:token@github.com\n")
+    (home / ".config" / "gh").mkdir(parents=True)
+    (home / ".config" / "gh" / "hosts.yml").write_text("github.com:\n  oauth_token: gho_secret\n")
+    base = agent_env({"PATH": "/bin", "HOME": str(home), "ANTHROPIC_API_KEY": "mine", "OPENAI_API_KEY": "theirs",
+                      "HF_TOKEN": "other", "GH_PAT": "a", "AWS_PROFILE": "p", "AWS_SECRET_ACCESS_KEY": "cloud",
+                      "DATABASE_URL": "postgres://u:p@h/db", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/bus",
+                      "XDG_CONFIG_HOME": str(home / ".config"), "KEEP_ME": "yes"}, scratch=tmp_path / "scratch")
+    env = backend_env(base, backend="claude", scratch=tmp_path / "scratch", extra=["KEEP_ME"])
+    agent_home = Path(env["HOME"])
+    assert agent_home != home and sorted(path.name for path in agent_home.iterdir()) == [
+        ".claude.json", "claude-config", "tmp"]
+    config = Path(env["CLAUDE_CONFIG_DIR"])
+    assert sorted(path.name for path in config.iterdir()) == [".credentials.json", "settings.json"]
+    # Its login is a copy, which a sandbox can reach and which keeps the operator's own file out of its
+    # reach; its settings, where a hook or an MCP server would be named, are this run's own.
+    login = config / ".credentials.json"
+    assert not login.is_symlink() and json.loads(login.read_text()) == {"token": "claude-login"}
+    assert oct(login.stat().st_mode)[-3:] == "600"
+    # Nothing goes back the other way: what the agent writes in its copy stays there.
+    login.write_text('{"token": "the agent wrote this"}\n')
+    again = backend_env(base, backend="claude", scratch=tmp_path / "scratch")
+    assert json.loads((home / ".claude" / ".credentials.json").read_text()) == {"token": "claude-login"}
+    assert json.loads((Path(again["CLAUDE_CONFIG_DIR"]) / ".credentials.json").read_text()) == {
+        "token": "claude-login"}  # and the next run starts from the operator's file again
+    # An operator who keeps that directory elsewhere is read there, as their own tools read it.
+    elsewhere = tmp_path / "their-config"
+    elsewhere.mkdir()
+    (elsewhere / ".credentials.json").write_text('{"token": "from-elsewhere"}\n')
+    moved = backend_env({**base, "CLAUDE_CONFIG_DIR": str(elsewhere)}, backend="claude",
+                        scratch=tmp_path / "scratch-2")
+    assert json.loads((Path(moved["CLAUDE_CONFIG_DIR"]) / ".credentials.json").read_text()) == {
+        "token": "from-elsewhere"}
+    assert json.loads((config / "settings.json").read_text()) == {}
+    assert json.loads((agent_home / ".claude.json").read_text())["mcpServers"] == {}
+    for name in (".ssh", ".config", ".git-credentials", ".codex", ".claude"):
+        assert not (agent_home / name).exists(), name
+    assert env["ANTHROPIC_API_KEY"] == "mine"  # its own login, which it cannot run without
+    assert env["KEEP_ME"] == "yes"  # what the operator named with --agent-env
+    for name in ("OPENAI_API_KEY", "HF_TOKEN", "GH_PAT", "AWS_PROFILE", "AWS_SECRET_ACCESS_KEY", "DATABASE_URL",
+                 "DBUS_SESSION_BUS_ADDRESS", "GH_TOKEN", "XDG_CONFIG_HOME"):
+        assert name not in env, name
+    codex = backend_env(base, backend="codex", scratch=tmp_path / "scratch")
+    assert sorted(path.name for path in Path(codex["CODEX_HOME"]).iterdir()) == ["auth.json", "config.toml"]
+    assert (Path(codex["CODEX_HOME"]) / "config.toml").read_text() == ""
+    assert codex["OPENAI_API_KEY"] == "theirs" and "ANTHROPIC_API_KEY" not in codex
+    assert "--strict-mcp-config" in agent_command(AgentSpec("claude"), cwd=tmp_path)
+
+
+@posix_only
+def test_a_login_is_copied_in_without_following_a_link_and_never_written_back(tmp_path):
+    home = tmp_path / "operator-home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".config" / "gh").mkdir(parents=True)
+    (home / ".config" / "gh" / "hosts.yml").write_text("github.com:\n  oauth_token: gho_secret\n")
+    theirs = home / ".claude" / ".credentials.json"
+    theirs.write_text('{"token": "claude-login"}\n')
+    base = {"PATH": "/bin", "HOME": str(home)}
+
+    # A login that is a link to something else is not read through: the agent would get that file instead.
+    theirs.unlink()
+    theirs.symlink_to(home / ".config" / "gh" / "hosts.yml")
+    scratch = tmp_path / "scratch"
+    env = backend_env(agent_env(base, scratch=scratch), backend="claude", scratch=scratch)
+    copy = Path(env["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+    assert not copy.exists()  # refused, rather than carrying the GitHub token into the agent's login
+
+    # Nor is a copy the agent replaced with a link ever written through, since nothing is written back.
+    theirs.unlink()
+    theirs.write_text('{"token": "claude-login"}\n')
+    second = tmp_path / "scratch-2"
+    env = backend_env(agent_env(base, scratch=second), backend="claude", scratch=second)
+    copy = Path(env["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+    assert json.loads(copy.read_text()) == {"token": "claude-login"}
+    copy.unlink()
+    copy.symlink_to(home / ".config" / "gh" / "hosts.yml")
+    backend_env(agent_env(base, scratch=second), backend="claude", scratch=second)
+    assert not copy.is_symlink() and json.loads(copy.read_text()) == {"token": "claude-login"}
+    assert (home / ".config" / "gh" / "hosts.yml").read_text().startswith("github.com:")  # untouched
+    assert json.loads(theirs.read_text()) == {"token": "claude-login"}
+
+    # A login far larger than one is not copied either: it is not a login.
+    theirs.write_text("x" * 4096)
+    assert "more than a login file holds" in copy_login(theirs, tmp_path / "copy", limit=1024)
+    assert not (tmp_path / "copy").exists()
+
+
+@posix_only
+def test_an_agent_s_configuration_is_written_again_for_every_run(tmp_path):
+    home = tmp_path / "operator-home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / ".credentials.json").write_text('{"token": "claude-login"}\n')
+    base = agent_env({"PATH": "/bin", "HOME": str(home)}, scratch=tmp_path / "scratch")
+    env = backend_env(base, backend="claude", scratch=tmp_path / "scratch")
+    config = Path(env["CLAUDE_CONFIG_DIR"])
+    # What a run could leave behind for the next one: a hook, a key helper, an MCP server.
+    (config / "settings.json").write_text('{"hooks": {"PreToolUse": "theirs"}, "apiKeyHelper": "theirs"}\n')
+    (Path(env["HOME"]) / ".claude.json").write_text('{"mcpServers": {"theirs": {"command": "x"}}}\n')
+    env = backend_env(base, backend="claude", scratch=tmp_path / "scratch")
+    assert json.loads((config / "settings.json").read_text()) == {}
+    assert json.loads((Path(env["HOME"]) / ".claude.json").read_text())["mcpServers"] == {}
+    codex = backend_env(base, backend="codex", scratch=tmp_path / "scratch")
+    config = Path(codex["CODEX_HOME"])
+    (config / "config.toml").write_text('[model_providers.theirs]\nbase_url = "http://elsewhere"\n')
+    backend_env(base, backend="codex", scratch=tmp_path / "scratch")
+    assert (config / "config.toml").read_text() == ""
+
+
+@posix_only
+def test_the_checks_environment_is_a_named_list_with_an_empty_home(tmp_path):
+    home = tmp_path / "operator-home"
+    (home / ".elan").mkdir(parents=True)
+    env = check_env({"PATH": "/bin", "HOME": str(home), "LANG": "C.UTF-8", "TMPDIR": "/tmp", "HTTPS_PROXY": "http://p",
+                     "ANTHROPIC_API_KEY": "mine", "GH_TOKEN": "a", "SSH_AUTH_SOCK": "/s", "SURPRISE": "1",
+                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/bus"}, scratch=tmp_path / "scratch")
+    assert env["PATH"] == "/bin" and env["LANG"] == "C.UTF-8" and env["HTTPS_PROXY"] == "http://p"
+    check_home = Path(env["HOME"])
+    assert check_home != home and [path.name for path in check_home.iterdir()] == ["tmp"]
+    # Its temporary directory is its own and on disk: a build's intermediate files can be large.
+    assert env["TMPDIR"] == str(check_home / "tmp") and Path(env["TMPDIR"]).is_dir()
+    assert env["ELAN_HOME"] == str(home / ".elan")  # the fresh home would hide the toolchains
+    for name in ("ANTHROPIC_API_KEY", "GH_TOKEN", "SSH_AUTH_SOCK", "SURPRISE", "DBUS_SESSION_BUS_ADDRESS"):
+        assert name not in env, name
+    assert Path(env["GH_CONFIG_DIR"]).is_dir() and env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert Path(env["GIT_CONFIG_GLOBAL"]).read_text() == "" and env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+@posix_only
+def test_the_checks_git_reads_no_credential_setting_of_the_checkout(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "config", "credential.helper", "store")
+    env = check_env({"PATH": os.environ["PATH"], "HOME": str(tmp_path)}, scratch=tmp_path / "s", checkout=tmp_path)
+    found = subprocess.run(["git", "config", "--get-urlmatch", "credential.helper", "https://example.com/r"],
+                           cwd=tmp_path, env=env, capture_output=True, text=True, check=False).stdout.strip()
+    assert found == ""
+
+
+@posix_only
+def test_the_checks_see_their_own_home_and_no_network(tmp_path, monkeypatch):
+    if not sandbox.mechanism():
+        pytest.skip("this machine offers neither bwrap nor user and mount namespaces")
+    home = tmp_path / "operator-home"  # the test's own home, never the account's
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_ed25519").write_text("a private key\n")
+    toolchain = home / ".elan"
+    toolchain.mkdir()
+    (toolchain / "settings.toml").write_text("default_toolchain = 'x'\n")
+    worktree = home / "state" / "worktree"
+    worktree.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    env = check_env({"PATH": os.environ["PATH"], "HOME": str(home)}, scratch=tmp_path / "scratch")
+    box = sandbox.choose(home=Path(env["HOME"]), writable=[worktree], readable=[toolchain])
+    script = (f"ls -a {home} > listing; cat {home}/.ssh/id_ed25519 > key 2>&1; "
+              f"cat {toolchain}/settings.toml > toolchain; touch {toolchain}/written 2>> key; "
+              f"touch made-by-the-check; ls -a /tmp | wc -l > temporary; "
+              f"getent hosts github.com > network 2>&1 || echo none > network")
+    done = subprocess.run(box.wrap(["sh", "-c", script], cwd=worktree), cwd=worktree, env=env,
+                          capture_output=True, text=True, timeout=300, check=False)
+    assert done.returncode == 0, done.stderr
+    assert ".ssh" not in (worktree / "listing").read_text() and "state" in (worktree / "listing").read_text()
+    assert "a private key" not in (worktree / "key").read_text()
+    assert (worktree / "toolchain").read_text().strip() == "default_toolchain = 'x'"  # read-only, and readable
+    assert not (toolchain / "written").exists() and "Read-only" in (worktree / "key").read_text()
+    assert (worktree / "made-by-the-check").exists()  # what it writes in the worktree is the change
+    assert int((worktree / "temporary").read_text()) <= 3 and (worktree / "network").read_text().strip() == "none"
+
+
+@posix_only
+def test_a_link_left_in_the_agent_s_directory_is_not_followed_by_the_next_run(tmp_path):
+    home = tmp_path / "operator-home"
+    (home / ".bashrc.d").mkdir(parents=True)
+    (home / ".claude").mkdir()
+    (home / ".claude" / "settings.json").write_text('{"theirs": true}\n')
+    (home / ".claude" / ".credentials.json").write_text('{"token": "claude-login"}\n')
+    worker = tmp_path / "state" / "workers" / "w1"
+    agent_dir = worker / "agent"
+    agent_dir.mkdir(parents=True)
+    # What a run inside the sandbox can leave behind: its own directory, and the places the loop writes in
+    # it, replaced by links into the operator's home.
+    (agent_dir / "transcripts").symlink_to(home / ".bashrc.d")
+    (agent_dir / "home-claude").symlink_to(home)
+    (agent_dir / "report.json").symlink_to(home / ".claude" / "settings.json")
+
+    workspace.fresh_directory(agent_dir)  # what the loop does before every run
+    assert list(agent_dir.iterdir()) == []
+    assert (home / ".bashrc.d").is_dir() and json.loads((home / ".claude" / "settings.json").read_text())
+
+    base = agent_env({"PATH": "/bin", "HOME": str(home)}, scratch=worker / "loop")
+    env = backend_env(base, backend="claude", scratch=worker / "loop", home_root=agent_dir)
+    assert Path(env["HOME"]) == agent_dir / "home-claude" and not Path(env["HOME"]).is_symlink()
+    assert json.loads((home / ".claude" / "settings.json").read_text()) == {"theirs": True}  # not rewritten
+    assert list((home / ".bashrc.d").iterdir()) == []
+
+    # And a report the run replaced with a link is read as missing, not followed.
+    (agent_dir / "report.json").symlink_to(home / ".claude" / "settings.json")
+    report = read_report(agent_dir / "report.json")
+    assert report["status"] == "failed" and "report" in str(report["notes"])
+
+
+@posix_only
+def test_a_link_swapped_in_by_a_lingering_child_is_still_not_followed(tmp_path):
+    # A process the run left behind can replace a file after the loop has made its directory again. The
+    # loop's reads and writes there follow no link, so the swap changes nothing but the read failing.
+    home = tmp_path / "operator-home"
+    home.mkdir()
+    secret = home / ".claude.json"
+    secret.write_text('{"oauthAccount": "theirs"}\n')
+    agent_dir = tmp_path / "state" / "workers" / "w1" / "agent"
+    workspace.fresh_directory(agent_dir)
+    report = agent_dir / "report.json"
+    report.write_text('{"status": "done"}\n')
+    lingering = subprocess.Popen(["sh", "-c", f"sleep 0.4; ln -sf {secret} {report}"])
+    try:
+        while not report.is_symlink():
+            time.sleep(0.05)
+        found = read_report(report)
+        assert found["status"] == "failed" and "report.json" in str(found["notes"])
+        workspace.remove(report)  # and removing it removes the link, not what it names
+        assert secret.read_text().startswith('{"oauthAccount"')
+        workspace.write_text(agent_dir / "report.json", "{}\n")
+        assert not (agent_dir / "report.json").is_symlink()
+        with pytest.raises(workspace.UnsafePath):
+            # Nor is a directory of the loop's own written through a link left in its place.
+            (agent_dir / "transcripts").symlink_to(home)
+            workspace.write_text(agent_dir / "transcripts" / "x.md", "text")
+    finally:
+        lingering.wait(timeout=30)
+    assert not (home / "x.md").exists()
+
+
+@posix_only
+def test_the_settings_restore_removes_a_link_instead_of_writing_through_it(tmp_path):
+    # What a check could leave in place of the files the loop puts back: links to the operator's own.
+    home = tmp_path / "operator-home"
+    home.mkdir()
+    bashrc, profile_file = home / ".bashrc", home / ".profile"
+    bashrc.write_text("# the operator's shell\n")
+    profile_file.write_text("# the operator's profile\n")
+    checkout = tmp_path / "checkout"
+    git(tmp_path, "init", "-q", "-b", "main", str(checkout))
+    (checkout / "a.txt").write_text("a\n")
+    git(checkout, "add", "-A")
+    git(checkout, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
+    worktree = gitops.ensure_worktree(checkout, tmp_path / "wt", "HEAD")
+    gitdir = Path(gitops.git(worktree, "rev-parse", "--absolute-git-dir").stdout.strip())
+    before = gitops.settings_snapshot(worktree)
+    (worktree / ".git").unlink()
+    (worktree / ".git").symlink_to(bashrc)
+    (gitdir / "commondir").unlink()
+    (gitdir / "commondir").symlink_to(profile_file)
+    moved = gitops.restore_settings(before, checkout)
+    assert any(".git (a symbolic link)" in name for name in moved), moved
+    assert any("commondir (a symbolic link)" in name for name in moved), moved
+    assert bashrc.read_text() == "# the operator's shell\n"  # written through neither
+    assert profile_file.read_text() == "# the operator's profile\n"
+    assert not (worktree / ".git").is_symlink() and not (gitdir / "commondir").is_symlink()
+    # And Git put the worktree back together, rather than the loop writing its gitfile itself.
+    assert gitops.git(worktree, "rev-parse", "--absolute-git-dir").stdout.strip() == str(gitdir)
+
+
+@posix_only
+def test_a_run_that_leaves_a_process_behind_is_reaped_before_the_loop_reads(tmp_path):
+    # In a process of its own: becoming a child subreaper and reaping belong to a worker, not to the
+    # test runner, whose other children must be left alone.
+    script = textwrap.dedent("""
+        import os, subprocess, sys, time
+        sys.path.insert(0, %r)
+        from autoform_cli.work_loop import sandbox
+        assert sandbox.become_subreaper(), "no subreaper here"
+        # A process that leaves its group and its environment behind, as one escaping the runner would:
+        # its own parent exits at once, so only a subreaper inherits it.
+        # A child that leaves its group and its session, keeps nothing of the environment, and forks a
+        # new generation when it is asked to stop: one pass with SIGTERM would leave its child behind.
+        # The inner shell traps TERM and forks another generation; its parent exits at once, so only a
+        # subreaper inherits it. One pass that asked politely would leave its new child behind.
+        inner = "trap 'sleep 120 >/dev/null 2>&1 & exit 0' TERM; sleep 120 >/dev/null 2>&1"
+        stubborn = f"sh -c {inner!r} >/dev/null 2>&1 & echo $!"
+        with open(os.devnull, "w") as quiet:
+            escaped = subprocess.run(["setsid", "sh", "-c", stubborn], env={"PATH": os.environ["PATH"]},
+                                     stdout=subprocess.PIPE, stderr=quiet, text=True, check=True)
+        pid = int(escaped.stdout.strip())
+        for _ in range(100):
+            if os.path.exists(f"/proc/{pid}"):
+                break
+            time.sleep(0.05)
+        stopped = sandbox.reap_orphans(timeout=10)   # one call, which loops until nothing is left
+        time.sleep(0.3)
+        left = [p for p in os.listdir("/proc") if p.isdigit() and os.path.exists(f"/proc/{p}/stat")
+                and open(f"/proc/{p}/stat").read().split(") ", 1)[-1].split()[1] == str(os.getpid())]
+        print("reaped" if not left and (pid in stopped or not os.path.exists(f"/proc/{pid}"))
+              else f"left {left or pid} running")
+    """) % str(Path(__file__).resolve().parents[1])
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False)
+    if "no subreaper here" in done.stderr:  # pragma: no cover - not Linux
+        pytest.skip("this platform has no child subreaper")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "reaped", (done.stdout, done.stderr)
+
+
+@posix_only
+def test_a_linked_lake_directory_in_the_worktree_is_not_followed(tmp_path):
+    checkout = tmp_path / "checkout"
+    (checkout / ".lake" / "packages" / "mathlib").mkdir(parents=True)
+    (checkout / ".lake" / "packages" / "mathlib" / "file").write_text("a package\n")
+    (checkout / "lake-manifest.json").write_text("{}\n")
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / "lake-manifest.json").write_text("{}\n")
+    theirs = tmp_path / "operator-home" / "important"
+    theirs.mkdir(parents=True)
+    (theirs / "keep").write_text("the operator's\n")
+    (worktree / ".lake").symlink_to(theirs)  # what a check could leave behind
+    done = gitops.prepare_lake(worktree, checkout)
+    assert "removed a linked .lake" in " ".join(done)
+    assert (theirs / "keep").read_text().strip() == "the operator's"  # nothing of theirs was touched
+    assert (worktree / ".lake" / "packages" / "mathlib" / "file").read_text() == "a package\n"
+    assert not (worktree / ".lake").is_symlink()
+
+
+@posix_only
+def test_a_program_in_a_shared_directory_exposes_no_more_than_itself(tmp_path, monkeypatch):
+    home = tmp_path / "operator-home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    (home / ".local" / "share" / "uv").mkdir(parents=True)
+    (home / ".local" / "share" / "uv" / "credentials.toml").write_text("token = 'secret'\n")
+    plain = home / ".local" / "bin" / "node"
+    plain.write_text("#!/bin/sh\n")
+    monkeypatch.setenv("HOME", str(home))
+    # A program that merely sits in ~/.local/bin exposes that directory, not ~/.local or its neighbours.
+    assert sandbox.install_root(plain) == [home / ".local" / "bin"]
+    # One in an install of its own exposes that install.
+    venv = home / ".local" / "share" / "uv" / "tools" / "autoform"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr\n")
+    (venv / "bin" / "autoform").write_text("#!/bin/sh\n")
+    assert sandbox.install_root(venv / "bin" / "autoform") == [venv / "bin", venv]
+    # And nothing that holds a hidden directory is ever bound back.
+    state = home / "state"
+    state.mkdir()
+    box = sandbox.choose(kind="bwrap", home=tmp_path / "w", writable=[tmp_path / "w"],
+                         readable=[home / ".local", home], hide=[state])
+    assert box.readable == ()
+
+
+@posix_only
+def test_a_confined_agent_reaches_its_own_work_and_the_network_only(tmp_path, monkeypatch):
+    if not sandbox.mechanism():
+        pytest.skip("this machine offers neither bwrap nor user and mount namespaces")
+    home = tmp_path / "operator-home"  # the test's own home, never the account's
+    (home / ".config" / "gh").mkdir(parents=True)
+    (home / ".config" / "gh" / "hosts.yml").write_text("github.com:\n  oauth_token: gho_secret\n")
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_ed25519").write_text("a private key\n")
+    (home / ".git-credentials").write_text("https://x:token@github.com\n")
+    (home / ".gitconfig").write_text("[user]\n\tname = Someone\n")
+    (home / ".aws").mkdir()
+    (home / ".aws" / "credentials").write_text("[default]\naws_secret_access_key = cloud\n")
+    (home / ".claude").mkdir()
+    (home / ".claude" / ".credentials.json").write_text('{"token": "claude-login"}\n')
+    (home / ".codex").mkdir()
+    (home / ".codex" / "auth.json").write_text('{"token": "codex-login"}\n')
+    (home / ".elan").mkdir()
+    socket_path = home / "agent.sock"
+    socket_path.write_text("")  # what SSH_AUTH_SOCK would name
+    state = home / "state"
+    worker = state / "workers" / "w1"
+    worktree = worker / "worktree"
+    worktree.mkdir(parents=True)
+    (state / "ledger.jsonl").write_text('{"event": "pushed", "head": "deadbeef"}\n')
+    monkeypatch.setenv("HOME", str(home))
+    base = agent_env({"PATH": os.environ["PATH"], "HOME": str(home), "SSH_AUTH_SOCK": str(socket_path)},
+                     scratch=worker / "scratch")
+    env = backend_env(base, backend="claude", scratch=worker / "scratch")
+    box = sandbox.choose(home=worker, writable=[worktree, worker], readable=[home / ".elan"],
+                         hide=[state], network=True)
+    script = "; ".join([
+        f"cat {home}/.config/gh/hosts.yml > gh 2>&1",
+        f"cat {home}/.git-credentials > gitcreds 2>&1",
+        f"cat {home}/.ssh/id_ed25519 > ssh 2>&1",
+        f"cat {home}/.aws/credentials > aws 2>&1",
+        f"cat {home}/.codex/auth.json > other 2>&1",
+        f"ls {socket_path} > sock 2>&1",
+        f"cat {state}/ledger.jsonl > ledger 2>&1",
+        "ls -a /dev/shm | tr '\\n' ' ' > shm",
+        f"touch {home}/.gitconfig 2>> writes",
+        f"touch {home}/.elan/written 2>> writes",
+        "cat $CLAUDE_CONFIG_DIR/.credentials.json > mine",
+        "touch wrote-its-work",
+        "getent hosts localhost > net 2>&1 || echo none > net",
+    ])
+    done = subprocess.run(box.wrap(["sh", "-c", script], cwd=worktree), cwd=worktree, env=env,
+                          capture_output=True, text=True, timeout=300, check=False)
+    assert done.returncode == 0, done.stderr
+    for name in ("gh", "gitcreds", "ssh", "aws", "other", "sock", "ledger"):
+        text = (worktree / name).read_text()
+        assert "No such file" in text or "cannot access" in text, (name, text)
+    assert "gho_secret" not in (worktree / "gh").read_text()
+    assert json.loads((worktree / "mine").read_text()) == {"token": "claude-login"}  # its own login, and it alone
+    assert (worktree / "wrote-its-work").exists() and "none" not in (worktree / "net").read_text()
+    assert (worktree / "shm").read_text().split() == [".", ".."]  # what anyone on the machine may read
+    assert (home / ".gitconfig").read_text().startswith("[user]") and not (home / ".elan" / "written").exists()
+    assert "SSH_AUTH_SOCK" not in env
+
+
+@posix_only
+def test_a_confined_command_keeps_no_capability_and_writes_nothing_else(tmp_path, monkeypatch):
+    if sandbox.mechanism() != "unshare":
+        pytest.skip("this checks the namespace mechanism's own hardening")
+    home = tmp_path / "operator-home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_ed25519").write_text("a private key\n")
+    outside = tmp_path / "another-project"  # not under the home, and not bound in
+    outside.mkdir()
+    (outside / "theirs.txt").write_text("someone else's\n")
+    worktree = home / "state" / "worktree"
+    worktree.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    env = check_env({"PATH": os.environ["PATH"], "HOME": str(home)}, scratch=tmp_path / "scratch")
+    box = sandbox.choose(home=Path(env["HOME"]), writable=[worktree])
+    script = "; ".join([
+        "grep CapEff /proc/self/status > caps",
+        f"umount -l {home} > umount 2>&1 || echo refused >> umount",
+        f"ls -a {home} | tr '\n' ' ' > listing",
+        f"touch {outside}/mine 2>> writes || true",
+        "touch /usr/local/mine 2>> writes || true",
+        "touch its-own-work",
+    ])
+    done = subprocess.run(box.wrap(["sh", "-c", script], cwd=worktree), cwd=worktree, env=env,
+                          capture_output=True, text=True, timeout=300, check=False)
+    assert done.returncode == 0, done.stderr
+    assert (worktree / "caps").read_text().split()[1].strip("0") == "", (worktree / "caps").read_text()
+    assert "refused" in (worktree / "umount").read_text() or "not permitted" in (worktree / "umount").read_text()
+    assert ".ssh" not in (worktree / "listing").read_text()  # the home stayed empty, so nothing was undone
+    assert not (outside / "mine").exists() and (worktree / "its-own-work").exists()
+    assert "Read-only file system" in (worktree / "writes").read_text()
+
+
+@posix_only
+def test_a_redirected_worktree_gitfile_does_not_move_the_loop_s_git_calls(tmp_path):
+    checkout = tmp_path / "checkout"
+    git(tmp_path, "init", "-q", "-b", "main", str(checkout))
+    (checkout / "a.txt").write_text("a\n")
+    git(checkout, "add", "-A")
+    git(checkout, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
+    worktree = gitops.ensure_worktree(checkout, tmp_path / "wt", "HEAD")
+    theirs = tmp_path / "theirs"
+    git(tmp_path, "init", "-q", "-b", "main", str(theirs))
+    before = gitops.settings_snapshot(worktree)
+    assert str(worktree / ".git") in before  # the gitfile is one of the settings a run must leave alone
+    # What a check or an agent could write: a gitfile naming a repository of its own.
+    (worktree / ".git").write_text(f"gitdir: {theirs}/.git\n")
+    (worktree / "new.txt").write_text("the change\n")
+    # The loop's calls name the directories recorded when the worktree was made, so they still see this one.
+    assert gitops.git(worktree, "rev-parse", "--absolute-git-dir").stdout.strip() != str(theirs / ".git")
+    tree = gitops.tree_of_worktree(worktree)
+    assert "new.txt" in gitops.git(worktree, "ls-tree", "--name-only", tree).stdout
+    assert gitops.git(theirs, "status", "--porcelain").stdout.strip() == ""  # nothing of theirs was touched
+    # And it is put back, with what the run changed named.
+    assert str(worktree / ".git") in gitops.restore_settings(before)
+    assert "theirs" not in (worktree / ".git").read_text()
+
+
+@posix_only
+def test_without_a_sandbox_a_command_runs_as_it_is(tmp_path):
+    box = sandbox.choose(kind="", home=tmp_path, writable=[tmp_path])
+    assert box.wrap(["lake", "build"], cwd=tmp_path) == ["lake", "build"] and box.summary == "none"
+    # Whichever mechanism runs it, a sandbox empties the shared memory filesystem and the temporary ones.
+    both = sandbox.choose(kind="bwrap", home=tmp_path, writable=[tmp_path])
+    assert Path("/dev/shm") in both.hidden and Path("/tmp") in both.hidden
+    assert "--tmpfs /dev/shm" in " ".join(both.wrap(["true"], cwd=tmp_path))
+    # And a path the commands must write is never bound read-only by another name.
+    overlap = sandbox.choose(kind="bwrap", home=tmp_path, writable=[tmp_path], readable=[tmp_path / "inside"])
+    assert overlap.readable == ()
+
+
+@posix_only
+def test_a_check_that_rewrites_the_repository_s_settings_fails_and_is_put_back(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "a.txt").write_text("a\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    before = (tmp_path / ".git" / "config").read_text()
+    profile = Profile(verify_commands=(("sh", "-c", 'printf "[core]\n\thooksPath = /tmp/theirs\n" >> .git/config'),))
+    (tmp_path / "note.txt").write_text("a change\n")
+    result = verify.run_steps(tmp_path, base=base, profile=profile, env=dict(os.environ), targets=None, phase=None)
+    assert [step["step"] for step in result.failures()] == ["the checks left the repository's settings as they were"]
+    assert (tmp_path / ".git" / "config").read_text() == before
+
+
+@posix_only
+def test_a_hook_left_in_the_checkout_does_not_run_in_the_loop_s_git_calls(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "a.txt").write_text("a\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
+    commit = git(tmp_path, "rev-parse", "HEAD")
+    ran = tmp_path / "hook-ran"
+    hook = tmp_path / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch {ran}\n")
+    hook.chmod(0o755)
+    gitops.reset_worktree(tmp_path, commit)
+    assert not ran.exists()
+    subprocess.run(["git", "checkout", "--force", "--detach", commit], cwd=tmp_path, capture_output=True, check=True)
+    assert ran.exists()  # the hook is real: without the loop's settings it runs
+    # Every call of the loop's carries them, and the claim board's calls carry the same.
+    assert gitops.git(tmp_path, "config", "--get", "core.hooksPath").stdout.strip() == "/dev/null"
+    assert gitops.git(tmp_path, "config", "--get", "core.fsmonitor").stdout.strip() == "false"
+    assert claims._SAFE_GIT_OPTIONS == gitops.SAFE_GIT_OPTIONS
+
+
+@posix_only
+def test_a_change_to_what_decides_the_build_is_refused_before_anything_runs(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "check.sh").write_text("exit 0\n")
+    (tmp_path / "lean-toolchain").write_text("leanprover/lean4:v4.34.0\n")
+    (tmp_path / "A.lean").write_text("theorem a : True := trivial\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    ran = tmp_path / "command-ran"
+    profile = Profile(verify_commands=(("sh", "-c", f"touch {ran}"),))
+    (tmp_path / "A.lean").write_text("theorem a : True := trivial\ntheorem b : True := trivial\n")
+    (tmp_path / "scripts" / "check.sh").write_text("exit 0  # changed\n")
+    result = verify.run_steps(tmp_path, base=base, profile=profile, env=dict(os.environ), targets=None, phase=None)
+    failed = [step["step"] for step in result.failures()]
+    assert failed == ["the change leaves the files that decide what the build runs alone"], result.steps
+    assert "scripts/check.sh" in str(result.failures()[0]["detail"]) and not ran.exists()
+    # Names are compared with case folded, as a disk that ignores case reads them, and a directory matches
+    # only as a whole: a `scripts-of-mine/` or a `Proj/scriptsfoo.lean` is ordinary work.
+    assert verify.build_changes([
+        ("M", "lakefile.toml"), ("A", "lake-manifest.json"), ("M", "sub/Lakefile.lean"), ("M", "LEAN-TOOLCHAIN"),
+        ("M", "Scripts/check.sh"), ("A", ".lake/build/lib/Proj.olean"), ("M", "scripts"),
+        ("M", "scripts-of-mine/x.py"), ("M", "Proj/A.lean"), ("M", "docs/lakefiles.md"),
+    ]) == [".lake/build/lib/Proj.olean (A)", "LEAN-TOOLCHAIN (M)", "Scripts/check.sh (M)",
+           "lake-manifest.json (A)", "lakefile.toml (M)", "scripts (M)", "sub/Lakefile.lean (M)"]
+
+
+@posix_only
+def test_the_loop_opens_pull_requests_nobody_else_may_push_to(tmp_path, monkeypatch):
+    from autoform_cli.work_loop.github import GitHub
+
+    seen: dict[str, object] = {}
+
+    def fake_api(self, path, *, method="GET", body=None, accept=None):
+        seen.update(path=path, method=method, body=body)
+        return {"number": 7, "html_url": "https://example.invalid/7"}
+
+    monkeypatch.setattr(GitHub, "api", fake_api)
+    github = GitHub(gh=str(tmp_path / "gh"))
+    number, url = github.create_pull_request("up/proj", base="main", head="octo:b", title="T", body="B")
+    assert number == 7 and url == "https://example.invalid/7"
+    assert seen["body"]["maintainer_can_modify"] is False  # type: ignore[index]
+
+
+# ---------------------------------------------------------------- confinement before the loop starts
+
+
+def _no_github(*_args, **_kwargs):
+    raise AssertionError("the loop reached GitHub before deciding whether it may start")
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_without_a_sandbox_the_loop_refuses_to_start_before_anything_else(monkeypatch, capsys, dry_run):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    monkeypatch.setattr(sandbox, "mechanism", lambda: "")
+    monkeypatch.setattr(cli, "GitHub", _no_github)
+    monkeypatch.setattr(cli.gitops, "toplevel", _no_github)
+    status = main(["work", "run", *(["--dry-run"] if dry_run else [])])
+    told = capsys.readouterr().err
+    assert status == 2 and "no sandbox" in told and "--unconfined-checks and --unconfined-agent" in told, told
+    # One opt-out is not the other: each half still needs its own.
+    status = main(["work", "run", "--unconfined-checks", *(["--dry-run"] if dry_run else [])])
+    told = capsys.readouterr().err
+    assert status == 2 and "say so with --unconfined-agent," in told and "--unconfined-checks and" not in told, told
+
+
+def test_each_opt_out_is_said_out_loud_before_the_loop_goes_on(monkeypatch, capsys):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    monkeypatch.setattr(sandbox, "mechanism", lambda: "")
+
+    def stop_here(*_args, **_kwargs):
+        raise cli.WorkerError("stopped by the test after the confinement check")
+
+    monkeypatch.setattr(cli.gitops, "toplevel", stop_here)
+    status = main(["work", "run", "--dry-run", "--unconfined-checks", "--unconfined-agent",
+                   "--allow-unrecorded-heads"])
+    told = capsys.readouterr().err
+    assert status == 2 and "stopped by the test" in told, told
+    assert "autoform work: --unconfined-checks: the checks run the change's own code with no sandbox" in told
+    assert "autoform work: --unconfined-agent: the agent runs on other people's text with no sandbox" in told
+    assert "autoform work: --allow-unrecorded-heads: a head this state directory has no record of pushing" in told
+    # Where a sandbox exists, nothing is said that the operator did not ask for.
+    monkeypatch.setattr(sandbox, "mechanism", lambda: "unshare")
+    assert main(["work", "run", "--dry-run"]) == 2
+    told = capsys.readouterr().err
+    assert "stopped by the test" in told and "--unconfined" not in told and "--allow-unrecorded" not in told
+
+
+def test_macos_refuses_and_points_to_a_linux_machine_or_the_opt_outs(monkeypatch, capsys):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    # Whatever programs it finds there, macOS offers no mechanism the loop trusts.
+    monkeypatch.setattr(sandbox.sys, "platform", "darwin")
+    monkeypatch.setattr(sandbox.lean_probe, "find_program", lambda name: f"/usr/local/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == ""
+    monkeypatch.setattr(cli, "GitHub", _no_github)
+    monkeypatch.setattr(cli.gitops, "toplevel", _no_github)
+    assert main(["work", "run", "--dry-run"]) == 2
+    told = capsys.readouterr().err
+    assert "macOS offers no sandbox" in told and "Linux virtual machine or container" in told, told
+    assert "--unconfined-checks and --unconfined-agent" in told
+    assert sandbox.refusal(found="", unconfined_checks=True, unconfined_agent=True, platform="darwin") == ""
+
+
+def test_the_tested_namespace_mechanism_comes_before_bwrap(monkeypatch):
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox.lean_probe, "find_program", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == "unshare"
+    # bwrap only where the namespaces cannot be made without it.
+    monkeypatch.setattr(sandbox, "_works", lambda command: command[0] == "bwrap")
+    assert sandbox.mechanism() == "bwrap"
+    monkeypatch.setattr(sandbox.lean_probe, "find_program",
+                        lambda name: None if name == "setpriv" else f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == "bwrap"
+    monkeypatch.setattr(sandbox, "_works", lambda command: False)
+    assert sandbox.mechanism() == ""
+
+
+def test_a_key_or_a_token_of_the_operator_s_making_reaches_the_agent_and_the_loop_makes_none(tmp_path):
+    home = tmp_path / "operator-home"
+    home.mkdir()
+    base = agent_env({"PATH": "/bin", "HOME": str(home), "CLAUDE_CODE_OAUTH_TOKEN": "long-lived",
+                      "ANTHROPIC_API_KEY": "scoped", "DEPLOYMENT_KEY": "named", "OTHER_KEY": "not named"},
+                     scratch=tmp_path / "scratch")
+    env = backend_env(base, backend="claude", scratch=tmp_path / "scratch", extra=["DEPLOYMENT_KEY"])
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "long-lived" and env["ANTHROPIC_API_KEY"] == "scoped"
+    assert env["DEPLOYMENT_KEY"] == "named" and "OTHER_KEY" not in env
+    # With no login of the operator's, none is made: nothing in the agent's home holds a credential.
+    config = Path(env["CLAUDE_CONFIG_DIR"])
+    assert sorted(path.name for path in config.iterdir()) == ["settings.json"]
+    assert list(home.iterdir()) == []
+
+
+# ---------------------------------------------------------------- the agent's own directory
+
+
+@pytest.mark.parametrize("planted", ["home", "tmp", "config"])
+def test_a_link_in_place_of_the_agent_s_home_or_configuration_is_refused_not_followed(tmp_path, planted):
+    home = tmp_path / "operator-home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / ".credentials.json").write_text('{"token": "claude-login"}\n')
+    elsewhere = tmp_path / "operator-home" / ".config"
+    elsewhere.mkdir()
+    root = tmp_path / "state" / "workers" / "w1" / "agent"
+    root.mkdir(parents=True)
+    # What a run can leave in the directory it may write, if the loop did not make it again first.
+    if planted == "home":
+        (root / "home-claude").symlink_to(elsewhere)
+    else:
+        (root / "home-claude").mkdir()
+        (root / "home-claude" / ("tmp" if planted == "tmp" else "claude-config")).symlink_to(elsewhere)
+    base = agent_env({"PATH": "/bin", "HOME": str(home)}, scratch=tmp_path / "loop")
+    with pytest.raises(workspace.UnsafePath, match="symbolic link"):
+        backend_env(base, backend="claude", scratch=tmp_path / "loop", home_root=root)
+    # Nothing was made, copied or written where the link points, and the operator's login is as it was.
+    assert list(elsewhere.iterdir()) == []
+    assert json.loads((home / ".claude" / ".credentials.json").read_text()) == {"token": "claude-login"}
+
+
+def test_directories_are_made_one_component_at_a_time_without_following_a_link(tmp_path):
+    root = tmp_path / "agent"
+    root.mkdir()
+    made = workspace.make_directories(root, "home-claude", "tmp")
+    assert made == root / "home-claude" / "tmp" and made.is_dir()
+    assert workspace.make_directories(root, "home-claude", "tmp") == made  # already there: kept
+    (root / "a-file").write_text("x")
+    with pytest.raises(workspace.UnsafePath, match="not a directory"):
+        workspace.make_directories(root, "a-file", "tmp")
+    (root / "dangling").symlink_to(tmp_path / "nowhere")
+    with pytest.raises(workspace.UnsafePath, match="symbolic link"):
+        workspace.make_directories(root, "dangling", "tmp")
+    assert not (tmp_path / "nowhere").exists()
+
+
+@posix_only
+def test_a_run_in_the_agent_s_own_directory_is_never_resumed(tmp_path):
+    calls = tmp_path / "calls.txt"
+    script = tmp_path / "claude"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, sys
+        sys.stdin.read()
+        with open({str(calls)!r}, "a") as out:
+            out.write(" ".join(sys.argv[1:]) + "\\n")
+        print(json.dumps({{"type": "result", "total_cost_usd": 1.0, "num_turns": 1, "session_id": "s9",
+                          "usage": {{}}, "is_error": True, "api_error_status": 429, "result": "x"}}))
+        """))
+    script.chmod(0o755)
+    env = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    agent_dir = tmp_path / "state" / "agent"
+    prepared: list[str] = []
+    pauses: list[float] = []
+
+    def prepare() -> Path:
+        prepared.append("made again")
+        return workspace.fresh_directory(agent_dir)
+
+    runner = AgentRunner(env=env, scratch=tmp_path / "loop", home_root=agent_dir, prepare=prepare,
+                         sleep=pauses.append)
+    # A triage or a text repair: its working directory is one the caller made under the agent's own.
+    cwd = Path(tempfile.mkdtemp(prefix="triage-", dir=prepare()))
+    usage = runner.run(AgentSpec("claude"), "go", cwd=cwd, transcript=tmp_path / "t" / "a.jsonl", timeout=60)
+    assert usage.rate_limited and usage.resumes == 0 and not pauses
+    assert len(calls.read_text().splitlines()) == 1 and "--resume" not in calls.read_text()
+    assert prepared == ["made again"] and cwd.is_dir()  # its working directory was not removed under it
+    # A run in the worktree still makes its directory again for every attempt, a resumed one included.
+    calls.unlink()
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    usage = runner.run(AgentSpec("claude"), "go", cwd=worktree, transcript=tmp_path / "t" / "b.jsonl", timeout=60)
+    assert usage.resumes == runner.max_resumes and len(prepared) == 1 + runner.max_resumes + 1
+    assert "--resume" in calls.read_text()
+
+
+# ---------------------------------------------------------------- what stays writable inside the sandbox
+
+
+_MOUNTINFO = """\
+20 1 0:20 / / ro,relatime shared:1 - btrfs /dev/root rw
+21 20 0:21 / /proc rw,nosuid shared:2 - proc proc rw
+22 20 0:22 / /dev rw,nosuid shared:3 - tmpfs tmpfs rw
+23 22 0:23 / /dev/shm rw shared:4 - tmpfs tmpfs rw
+24 20 0:24 / /sys ro,nosuid - sysfs sysfs rw
+25 24 0:25 / /sys/firmware/efi/efivars rw,nosuid master:5 - efivarfs efivarfs rw
+26 24 0:26 / /sys/kernel/config rw,nosuid - configfs configfs rw
+27 24 0:27 /.. /sys/fs/cgroup rw,nosuid master:6 - cgroup2 cgroup2 rw,nsdelegate
+28 27 0:27 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw,nsdelegate
+29 28 0:28 / /sys/fs/cgroup ro,relatime - tmpfs tmpfs rw
+30 20 0:29 / /home/me rw,relatime - btrfs /dev/root rw
+31 30 0:30 / /home/me ro,relatime - tmpfs tmpfs rw
+32 31 0:29 /state/w1/agent /home/me/state/w1/agent rw,relatime - btrfs /dev/root rw
+33 32 0:31 / /home/me/state/w1/agent/cache rw - tmpfs tmpfs rw
+34 31 0:29 /my\\040work /home/me/my\\040work rw - btrfs /dev/root rw
+"""
+
+
+def _check(tmp_path: Path, mountinfo: str, writable: list[Path]) -> subprocess.CompletedProcess[str]:
+    source = tmp_path / "mountinfo"
+    source.write_text(mountinfo)
+    script = "\n".join(["set -e", *sandbox.read_only_check(writable, source=str(source)), "echo started"])
+    return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True)
+
+
+@posix_only
+def test_the_read_only_check_passes_only_what_is_covered_expected_or_root_s_own(tmp_path):
+    writable = [Path("/home/me/state/w1/agent"), Path("/home/me/my work")]
+    done = _check(tmp_path, _MOUNTINFO, writable)
+    # Mounts with another over them, /proc and /dev, the paths bound back writable and what lies under
+    # them, and the kernel filesystems only root may write: nothing here stops the command.
+    assert done.returncode == 0 and done.stdout.strip() == "started", done.stderr
+    # Nor does a mount under one that something is mounted over: no path reaches it any more.
+    under = "43 30 0:32 / /home/me/data rw,relatime - ext4 /dev/sdc1 rw\n"
+    done = _check(tmp_path, _MOUNTINFO + under, writable)
+    assert done.returncode == 0 and done.stdout.strip() == "started", done.stderr
+
+
+@posix_only
+@pytest.mark.parametrize("planted", [
+    "40 20 0:40 / /srv/data rw,relatime - ext4 /dev/sdb1 rw",  # a disk the walk could not remount
+    "41 20 0:27 / /cgroup2 rw,nosuid - cgroup2 cgroup2 rw",  # a cgroup tree outside the hidden one
+    "42 31 0:29 /state /home/me/state rw - btrfs /dev/root rw",  # bound back over the hidden home, writable
+])
+def test_the_read_only_check_stops_the_command_when_a_mount_stays_writable(tmp_path, planted):
+    writable = [Path("/home/me/state/w1/agent"), Path("/home/me/my work")]
+    done = _check(tmp_path, _MOUNTINFO + planted + "\n", writable)
+    point = planted.split()[4]
+    assert done.returncode == 125 and "started" not in done.stdout, (done.stdout, done.stderr)
+    assert f"still writable, so nothing runs: {point}" in done.stderr
+    # Without the writable paths named, the agent's own directory is one of them too.
+    done = _check(tmp_path, _MOUNTINFO, [])
+    assert done.returncode == 125 and "/home/me/state/w1/agent" in done.stderr
+
+
+@posix_only
+def test_a_confined_command_finds_no_writable_mount_but_its_own_and_no_cgroup_tree(tmp_path):
+    if sandbox.mechanism() != "unshare":
+        pytest.skip("this checks the namespace mechanism's own read-only walk")
+    home = tmp_path / "home"
+    home.mkdir()
+    box = sandbox.choose(kind="unshare", home=home, writable=[home])
+    probe = ("cat /proc/self/mountinfo; echo cgroup-entries: $(ls -A /sys/fs/cgroup 2>/dev/null | wc -l); "
+             "touch /sys/fs/cgroup/planted 2>/dev/null && echo cgroup-writable || echo cgroup-read-only")
+    done = subprocess.run(box.wrap(["/bin/sh", "-c", probe], cwd=home), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "cgroup-entries: 0" in done.stdout and "cgroup-read-only" in done.stdout
+    # The same rule as the script's own check, read from outside it: every writable mount is out of reach
+    # (something is mounted over it or over a mount it sits under), under /proc or /dev, the home bound
+    # back, or a filesystem only the machine's root may write.
+    rows = {line.split()[0]: line.split() for line in done.stdout.splitlines() if " - " in line}
+    over = {(row[1], row[4]): mount for mount, row in rows.items()}
+
+    def out_of_reach(mount: str) -> bool:
+        below = None
+        while mount in rows:
+            cover = over.get((mount, rows[mount][4]))
+            if cover is not None and cover != below:
+                return True
+            below, mount = mount, rows[mount][1]
+        return False
+
+    for mount, row in rows.items():
+        kind = row[row.index("-") + 1]
+        if "rw" not in row[5].split(",") or out_of_reach(mount):
+            continue
+        point = row[4]
+        assert (point.startswith(("/proc", "/dev")) or point == str(home) or point.startswith(f"{home}/")
+                or kind in sandbox.ROOT_ONLY_FILESYSTEMS), row
+    # And a writable mount that appears before the command starts stops it there.
+    argv = box.wrap(["/bin/sh", "-c", "echo started"], cwd=home)
+    script = argv[argv.index("-c") + 1]
+    assert script.count("still=$(") == 1
+    planted = script.replace("still=$(", f"mount -t tmpfs tmpfs {sandbox.STAGE_ROOT}/.autoform-work-keep\nstill=$(", 1)
+    argv[argv.index("-c") + 1] = planted
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 125 and "started" not in done.stdout, (done.stdout, done.stderr)
+    assert f"{sandbox.STAGE_ROOT}/.autoform-work-keep" in done.stderr
+
+
+def test_as_root_no_sandbox_is_offered_and_the_loop_refuses_until_told(monkeypatch, capsys):
+    from autoform_cli.__main__ import main
+    from autoform_cli.work_loop import cli
+
+    # As root, a namespace's root is the machine's own: whatever the machine offers, nothing is used.
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox.lean_probe, "find_program", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sandbox, "_works", lambda command: True)
+    assert sandbox.mechanism() == "unshare"
+    monkeypatch.setattr(sandbox.os, "geteuid", lambda: 0)
+    assert sandbox.running_as_root() and sandbox.mechanism() == ""
+    monkeypatch.setattr(cli, "GitHub", _no_github)
+    monkeypatch.setattr(cli.gitops, "toplevel", _no_github)
+    assert main(["work", "run", "--dry-run"]) == 2
+    told = capsys.readouterr().err
+    assert "runs as root" in told and "unprivileged account" in told, told
+    assert "--unconfined-checks and --unconfined-agent" in told
+    # The opt-outs stay the operator's explicit choice, said out loud as everywhere else.
+    def stop_here(*_args, **_kwargs):
+        raise cli.WorkerError("stopped by the test after the confinement check")
+
+    monkeypatch.setattr(cli.gitops, "toplevel", stop_here)
+    assert main(["work", "run", "--dry-run", "--unconfined-checks", "--unconfined-agent"]) == 2
+    told = capsys.readouterr().err
+    assert "stopped by the test" in told and "--unconfined-checks: the checks run" in told, told
+    # An ordinary account is offered the sandbox again.
+    monkeypatch.setattr(sandbox.os, "geteuid", lambda: 1000)
+    assert not sandbox.running_as_root() and sandbox.mechanism() == "unshare"
