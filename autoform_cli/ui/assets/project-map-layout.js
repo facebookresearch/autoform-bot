@@ -248,10 +248,11 @@
   // are linked so densely that drawing every link would join nearly every pair, so the weights choose: a pair linked
   // both ways keeps its heavier side; each child keeps the links from the at most DAG_IN children it uses most, each
   // weighing at least DAG_SHARE of its heaviest; each cycle left loses its lightest link; and a link the others imply
-  // (reachable through kept links) goes. What is left is a DAG with about one link in per child.
+  // (reachable through kept links) goes. What is left is a DAG.
   var DAG_IN = 3, DAG_SHARE = 0.25;
-  // The fewest children laid out in layers; fewer, or ones the kept links mostly leave out, keep their strips.
-  var LAYERS_FROM = 4;
+  // The fewest children laid out in layers; fewer, or ones the kept links between them mostly leave out, keep their
+  // strips, as do layers whose boxes would read worse than LAYERS_READ of the strips' middle box.
+  var LAYERS_FROM = 4, LAYERS_READ = 0.9;
   function partDag(ids, edges) {
     var alive = new Set(ids), sums = new Map();
     edges.forEach(function (edge) {
@@ -315,10 +316,14 @@
       .sort(function (a, b) { return byKey(a[1] + "\u0000" + a[0], b[1] + "\u0000" + b[0]); });
   }
 
-  // A part's children in layers, as the result view lays out results: what a child uses most sits in a row above it,
-  // so the at-rest links (partDag) run down. Each layer takes rows of its own, at most `cols` boxes wide, its boxes
-  // ordered under the boxes they use (barycentres), and every box has one size, the one that reads best in content.
-  // Boxes are shaped as packOrdered shapes them, so the rest of the map treats them alike.
+  // A part's children in layers, as the result view lays out results: a child sits in a row below the children it keeps
+  // links from, so the at-rest links (partDag) run down. Each layer takes rows of its own, at most `cols` boxes wide,
+  // its boxes ordered under the boxes they use (barycentres), and every box has one size, the one that reads best in
+  // content; null when no number of columns leaves the rows any height. The rows start at the content's top and centre
+  // across it, every other one an eighth of a step to the left and the rest as far right, so the middle of a gap in
+  // one row never lines up with the middle of a box in the next, where a route down the gap and a route into the box
+  // would read as one line. Boxes are shaped as packOrdered shapes them and carry their layer, so the rest of the map
+  // treats them alike and knows them. The routes' margin is the content's, inside the part's box.
   function packLayered(order, dag, titles, content, unit) {
     var layer = new Map(order.map(function (id) { return [id, 0]; })), uses = new Map();
     dag.forEach(function (edge) { (uses.get(edge[0]) || uses.set(edge[0], []).get(edge[0])).push(edge[1]); });
@@ -328,22 +333,24 @@
     var layers = [];
     order.forEach(function (id) { var l = layer.get(id); (layers[l] || (layers[l] = [])).push(id); });
     layers = layers.filter(Boolean);
-    var gapX = 2 * GAP * unit, gapY = 3 * GAP * unit, best = null;
+    var gapX = 2 * GAP * unit, gapY = 2 * GAP * unit, best = null;
     for (var cols = 1; cols <= Math.max(1, Math.min(order.length, 12)); cols++) {
       var rows = layers.reduce(function (total, list) { return total + Math.ceil(list.length / cols); }, 0);
-      var w = (content.w - (cols - 1) * gapX) / cols, h = (content.h - (rows - 1) * gapY) / rows;
+      // Rows a quarter of a step apart need that much more width: a quarter of a box and a quarter of a gap.
+      var extra = rows > 1 ? 0.25 : 0;
+      var w = (content.w - (cols - 1 + extra) * gapX) / (cols + extra), h = (content.h - (rows - 1) * gapY) / rows;
       if (w <= 0 || h <= 0) continue;
       var score = Math.min(w / (MIN_W * unit), h / (MIN_H * unit), 1) + 1e-3 * Math.min(w / h, h / w);
       if (!best || score > best.score + 1e-9) best = {cols: cols, rows: rows, w: w, h: h, score: score};
     }
-    if (!best) best = {cols: order.length, rows: 1, w: content.w / order.length, h: content.h};
+    if (!best) return null;
     // Boxes no taller than ASPECT times their width nor wider than ASPECT squared times their height; the room left
     // goes between the rows and around the whole.
     var tileW = Math.min(best.w, ASPECT * ASPECT * best.h), tileH = Math.min(best.h, ASPECT * tileW);
     var stepX = tileW + gapX, stepY = best.rows > 1 ? Math.min(tileH + 3 * gapY, (content.h - tileH) / (best.rows - 1)) : 0;
-    var top = content.y + (content.h - (tileH + (best.rows - 1) * stepY)) / 2;
+    var top = content.y, shift = best.rows > 1 ? stepX / 8 : 0;
     var centre = new Map(), boxes = {}, row = 0;
-    layers.forEach(function (list) {
+    layers.forEach(function (list, index) {
       // A box with nothing above it keeps its place in the order, spread across the content.
       var at = new Map(), key = new Map();
       list.forEach(function (id, k) {
@@ -354,9 +361,9 @@
       list = list.slice().sort(function (a, b) { return key.get(a) - key.get(b) || at.get(a) - at.get(b); });
       for (var k = 0; k < list.length; k += best.cols) {
         var slice = list.slice(k, k + best.cols), width = slice.length * tileW + (slice.length - 1) * gapX;
-        var left = content.x + (content.w - width) / 2;
+        var left = content.x + (content.w - width) / 2 + (row % 2 ? shift : -shift);
         slice.forEach(function (id, j) {
-          var b = {x: left + j * stepX, y: top + row * stepY, w: tileW, h: tileH, unit: unit, row: row, axis: "rows"};
+          var b = {x: left + j * stepX, y: top + row * stepY, w: tileW, h: tileH, unit: unit, row: row, axis: "rows", layer: index};
           b.band = Math.min(bandFor(titles.get(id), b), 0.4 * b.h / unit);
           b.pad = Math.min(PAD, 0.1 * Math.min(b.w, b.h) / unit);
           boxes[id] = b; centre.set(id, b.x + b.w / 2);
@@ -364,8 +371,8 @@
         row++;
       }
     });
-    var area = {x: content.x, y: top, w: content.w, h: tileH + (best.rows - 1) * stepY, margin: gapX};
-    return {boxes: boxes, area: area};
+    var area = {x: content.x, y: top, w: content.w, h: tileH + (best.rows - 1) * stepY, margin: Math.min(gapX, content.margin), localEnds: true};
+    return {boxes: boxes, area: area, readable: Math.min(tileW / (MIN_W * unit), tileH / (MIN_H * unit))};
   }
 
   // A part's children inside its box, when its file loads. A part that also holds results of its
@@ -373,9 +380,11 @@
   // other children it has a band for the page's title for it, and alone it is the part's whole
   // content. Beside other children it takes its place in their dependency order, by the links
   // between its results and theirs, and comes first where that leaves the order open. The links
-  // partDag keeps are routed through the gaps once, on the result's `$routes`. Where they reach
-  // at least half of four or more children, the children are laid out in layers (packLayered);
-  // otherwise they are packed as strips by their size, which then also say how big each is.
+  // partDag keeps are routed through the gaps once, on the result's `$routes`. Where the ones
+  // between two children reach at least half of four or more children, the children are laid out
+  // in layers (packLayered), unless that leaves their boxes, or the part's own result cards, much
+  // harder to read than strips; otherwise they are packed as strips by their size, which then also
+  // say how big each is.
   function packPart(partData, box, stage) {
     var items = summaries(partData.children || []), own = (partData.results || []).length;
     var id = partData.part.id, ownId = id + "#results", content = contentOf(box), boxes = {};
@@ -389,9 +398,17 @@
     var weights = weightsOf(items), titles = titlesOf(items);
     if (own) weights.set(ownId, own);
     var dag = order.length > 1 ? partDag(order, edges) : [], linked = new Set();
-    dag.forEach(function (edge) { linked.add(edge[0]); linked.add(edge[1]); });
-    var layered = order.length >= LAYERS_FROM && linked.size * 2 >= order.length ? packLayered(order, dag, titles, content, unit) : null;
-    var packed = layered ? layered.boxes : packOrdered(order, weights, titles, content, unit);
+    dag.forEach(function (edge) { if (edge[0] !== ownId && edge[1] !== ownId) { linked.add(edge[0]); linked.add(edge[1]); } });
+    var layered = items.length >= LAYERS_FROM && linked.size * 2 >= items.length ? packLayered(order, dag, titles, content, unit) : null;
+    var strips = packOrdered(order, weights, titles, content, unit);
+    if (layered) {
+      var reads = Object.keys(strips).map(function (key) {
+        return Math.min(strips[key].w / (MIN_W * unit), strips[key].h / (MIN_H * unit));
+      }).sort(function (a, b) { return a - b; });
+      if (layered.readable < LAYERS_READ * Math.min(1, reads[reads.length >> 1]) ||
+          (own && cardScale(own, layered.boxes[ownId]) < LAYERS_READ * cardScale(own, strips[ownId]))) layered = null;
+    }
+    var packed = layered ? layered.boxes : strips;
     for (var child in packed) {
       boxes[child] = Object.assign({depth: box.depth + 1, parent: id}, packed[child]);
       if (child === ownId) boxes[child].own = true;
@@ -400,6 +417,18 @@
     var area = Object.assign(layered ? layered.area : Object.assign({}, content), {trunks: true});
     Object.defineProperty(boxes, "$routes", {value: dag.length ? bundleEdges(boxes, dag, area, true) : []});
     return boxes;
+  }
+
+  // How large `count` result cards come out in a part's own-results box, as layoutCommunity fits them
+  // folded into rows, against their size with the part fitted to the stage: at most 1.
+  function cardScale(count, box) {
+    var room = contentOf(box), fit = 0;
+    for (var cols = 1; cols <= Math.max(1, Math.min(count, 12)); cols++) {
+      var rows = Math.ceil(count / cols);
+      fit = Math.max(fit, Math.min(room.w / (cols * CARD_W + (cols - 1) * COL_GAP + 2 * PAD),
+        room.h / (rows * CARD_H + (rows - 1) * ROW_GAP + 2 * PAD)));
+    }
+    return Math.min(fit / box.unit, 1);
   }
 
   // The links between a part's own results and its children, as edges [user, used, statement,
@@ -610,7 +639,7 @@
       var own = list.filter(function (slot) { return !slot.shared; }), trunk = null;
       own.sort(function (p, q) { return p.toward - q.toward || byKey(p.route.from + p.route.to, q.route.from + q.route.to); });
       own.forEach(function (slot, i) {
-        var t = PORT_EDGE + PORT_SPREAD * (i + 1) / (list.length + 1);
+        var t = PORT_EDGE + PORT_SPREAD * (i + 1) / (own.length + 1);
         var point = side === "top" ? [box.x + box.w * t, box.y] : side === "bottom" ? [box.x + box.w * t, box.y + box.h] :
           side === "left" ? [box.x, box.y + box.h * t] : [box.x + box.w, box.y + box.h * t];
         slot.route[slot.end ? "endPort" : "startPort"] = point;
@@ -958,28 +987,31 @@
 
   // The camera for opening a part: its content fitted to the stage, or up to twice as close when
   // most of its children would be too small to label there. Closer in, the view starts at the
-  // content's top-left, where reading starts, leaving TITLE_ROOM pixels above it for the page to
-  // pin the part's title, since the band itself has scrolled off. Given the cards of the part's own
-  // results, it comes no closer than keeps one of them whole on the stage, wherever their box falls
-  // in the order.
+  // content's top, leaving TITLE_ROOM pixels above it for the page to pin the part's title, since
+  // the band itself has scrolled off, and at its left, where reading starts; children in layers
+  // centre their rows across the content (packLayered), so there it centres on them. Given the cards
+  // of the part's own results, it comes no closer than keeps one of them whole on the stage,
+  // wherever their box falls in the order.
   var TITLE_ROOM = 44;
   function focusCamera(box, children, stage, cards) {
-    var content = contentOf(box), fit = fitCamera(content, stage), needs = [];
+    var content = contentOf(box), fit = fitCamera(content, stage), needs = [], lo = Infinity, hi = -Infinity, layers = false;
     for (var id in children) {
       var child = children[id];
       if (child.band) needs.push(Math.max(0.9 * MIN_W / child.w, 0.9 * LABEL_BAND / (child.band * child.unit)));
+      if (child.layer !== undefined) layers = true;
+      lo = Math.min(lo, child.x); hi = Math.max(hi, child.x + child.w);
     }
     needs.sort(function (a, b) { return a - b; });
-    var z = Math.min(needs.length ? needs[Math.floor(needs.length / 2)] : 0, 2 * fit.z);
+    var z = Math.min(needs.length ? needs[Math.floor(needs.length / 2)] : 0, 2 * fit.z), middle = (lo + hi) / 2;
     if (cards && cards.length) {
       z = Math.min(z, cards.reduce(function (most, card) {
-        var across = (stage.w - PAD) / (card.x + card.w - content.x);
+        var across = layers ? stage.w / 2 / Math.max(middle - card.x, card.x + card.w - middle) : (stage.w - PAD) / (card.x + card.w - content.x);
         var down = (stage.h - TITLE_ROOM) / (card.y + card.h - content.y);
         return Math.max(most, Math.min(across, down));
       }, 0));
     }
     if (z <= fit.z) return fit;
-    return {x: content.x - PAD / z, y: content.y - TITLE_ROOM / z, z: z};
+    return {x: layers ? middle - stage.w / 2 / z : content.x - PAD / z, y: content.y - TITLE_ROOM / z, z: z};
   }
 
   var api = {packLevels: packLevels, packPart: packPart, bundleEdges: bundleEdges, layoutCommunity: layoutCommunity,
