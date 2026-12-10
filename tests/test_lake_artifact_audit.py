@@ -4110,3 +4110,118 @@ def test_a_record_the_probe_cannot_read_means_a_full_replay(
     audited, _ = _replay_audit(helper, replay_project, record)
     assert audited.returncode == 0, audited.stdout + audited.stderr
     assert "kernel replay: all 3 root module(s) replayed, since main's record cannot be read: " in audited.stdout
+
+
+# HDep's definition takes a UInt32, so Lean's compiler output for HDep declares `Dep.h._boxed`, a name
+# that is no constant of HDep. Fixture.A imports HDep; Fixture.B, which does not, declares a constant
+# under that name, added with kernel checking off.
+_COMPILER_NAME_FILES = {
+    "hdep/lean-toolchain": _TOOLCHAIN,
+    "hdep/lakefile.toml": 'name = "hdep"\ndefaultTargets = ["HDep"]\n\n[[lean_lib]]\nname = "HDep"\n',
+    "hdep/HDep.lean": "def Dep.h (x : UInt32) : UInt32 := x + 1\n",
+    "Fixture/A.lean": "import HDep\ntheorem Fixture.a : True := trivial\n",
+    "Fixture/B.lean": """import Lean.Elab.Command
+
+open Lean Elab Command
+
+set_option debug.skip""" + """KernelTC true in
+run_cmd liftCoreM <| addDecl (.thmDecl
+  { name := `Dep.h._boxed, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro })
+""",
+}
+
+
+def test_both_probes_audit_a_root_declaration_whatever_name_another_module_s_compiler_output_uses(
+    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    project = tmp_path_factory.mktemp("compiler-name") / "project"
+    _write(project / "lean-toolchain", _TOOLCHAIN)
+    _write(
+        project / "lakefile.toml",
+        'name = "Fixture"\ndefaultTargets = ["Fixture"]\n\n[[require]]\nname = "hdep"\npath = "hdep"\n\n'
+        '[[lean_lib]]\nname = "Fixture"\nroots = ["Fixture.A", "Fixture.B"]\n',
+    )
+    for path, source in _COMPILER_NAME_FILES.items():
+        _write(project / path, source)
+    built = _run(project, "lake", "build")
+    assert built.returncode == 0, built.stdout + built.stderr
+    archive = project / "root.tgz"
+    packed = _run(project, "lake", "pack", str(archive))
+    assert packed.returncode == 0, packed.stdout + packed.stderr
+    for audited, failure in _both_probes(helper, (project, archive), [_article("a", ["Fixture.a"])]):
+        output = audited.stdout + audited.stderr
+        assert audited.returncode != 0, output
+        assert "Dep.h._boxed" in output, output
+        assert failure in output, output
+        assert "kernel trust clean" not in output
+
+
+def test_both_probes_audit_every_module_they_load_from_the_root_package_s_build(
+    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    project = tmp_path_factory.mktemp("loaded") / "project"
+    files = {
+        "Fixture/A.lean": "import Fixture.Extra\ntheorem Fixture.a : True := Fixture.extra\n",
+        "Fixture/Extra.lean": "theorem Fixture.extra : True := trivial\n",
+    }
+    directory, _ = _build_roots(project, ["Fixture.A", "Fixture.Extra"], files, "root.tgz")
+    # The audit is given Fixture.A alone, as if Fixture.Extra were no module of the build archive.
+    modules = ("Fixture.A",)
+    contract = _contract(_article("a", ["Fixture.a"]))
+    for text in (helper.render_probe(modules), helper.render_open_probe(modules, helper.load_assumption_contract(
+        _contract_file(directory / "contract.json", contract)
+    ))):
+        probe = directory / "probe.lean"
+        probe.write_text(text, encoding="utf-8")
+        audited = _run_probe(directory, probe)
+        output = audited.stdout + audited.stderr
+        assert audited.returncode != 0, output
+        assert (
+            "the build loads Fixture.Extra from the root package's build, but the audit was not given that module"
+        ) in output, output
+        assert "kernel trust clean" not in output
+
+
+@pytest.mark.skipif(not _REAL_LEAN, reason="needs lake and the fixture's Lean toolchain")
+def test_a_module_name_the_audit_loads_names_one_file(repo_root: Path, tmp_path: Path) -> None:
+    _write(tmp_path / "lean-toolchain", _TOOLCHAIN)
+    check = """
+#eval show IO Unit from do
+  for name in [`Fixture.A, `Init, `Fixture.«..».X, `Fixture.«.», `«a/b», Name.mkNum `Fixture 1, Name.mkStr `Fixture "",
+      Name.mkStr `Fixture "A.olean\\x00"] do
+    IO.println s!"{autoformAuditPlainModuleName name}"
+"""
+    source = (repo_root / _PROBE_SOURCE).read_text(encoding="utf-8")
+    (tmp_path / "check.lean").write_text(source + check, encoding="utf-8")
+    without = {key: value for key, value in os.environ.items() if key not in {"LEAN_PATH", "AUTOFORM_AUDIT_LEAN_PATH"}}
+    run = subprocess.run(["lean", "check.lean"], cwd=tmp_path, env=without, capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stdout + run.stderr
+    printed = [re.sub(r"^\S+:\d+:\d+: info: ", "", line) for line in run.stdout.splitlines()]
+    assert printed == ["true", "true", "false", "false", "false", "false", "false", "false"], run.stdout
+
+
+def test_the_audit_checks_the_proofs_of_a_module_under_lean_s_module_system(
+    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    # A file under Lean's module system exports its theorems without their proofs; the audit still reads
+    # and checks each proof.
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    project = tmp_path_factory.mktemp("module-system") / "project"
+    files = {
+        "Fixture/M.lean": "module\n\npublic theorem Fixture.m : True := trivial\n",
+        "Fixture/S.lean": "module\n\npublic theorem Fixture.s : (1 : Nat) = 2 := sorry\n",
+    }
+    clean = _build_roots(project / "clean", ["Fixture.M"], {"Fixture/M.lean": files["Fixture/M.lean"]}, "root.tgz")
+    for audited, _ in _both_probes(helper, clean, [_article("m", ["Fixture.m"])]):
+        assert audited.returncode == 0, audited.stdout + audited.stderr
+        assert _ends_with_the_success_line(audited.stdout), audited.stdout
+    unproved = _build_roots(project / "unproved", ["Fixture.M", "Fixture.S"], files, "root.tgz")
+    audited = _strict_audit(helper, unproved, None)
+    output = audited.stdout + audited.stderr
+    assert audited.returncode != 0, output
+    assert "Fixture.s depends on unexpected axiom sorryAx" in output

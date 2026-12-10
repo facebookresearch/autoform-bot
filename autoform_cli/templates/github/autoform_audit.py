@@ -42,6 +42,12 @@ modules declare is covered in both or neither, and never in a module whose copy
 is not the one the build keeps, since a full replay checks only that one. Each
 run prints its own record; main's audit job uploads it.
 
+A declaration is the root package's when the first module, in import order,
+that declares it as a constant is a root module; what a module declares only
+for the compiler does not count. Every module the probe loads has a plain name,
+which names one file below the search-path entry Lean takes for its first
+component, and every one loaded from the root package's build is a root module.
+
 For every computable recursive definition, structural, well-founded, or
 ``partial``, Lean adds a partial copy ``NAME._unsafe_rec`` for the compiler to
 run. The audits skip these copies: the kernel refuses a safe declaration that
@@ -1630,19 +1636,51 @@ partial def autoformOpenAuditReachesFailed (env : Environment) (copies : Std.Has
 def autoformOpenAuditNameList (names : Array Name) : MessageData :=
   MessageData.joinSep (names.toList.map MessageData.ofName) ", "
 
-/-- Whether a declaration of the build belongs to one of the root package's modules.
-`moduleNames` is `env.header.moduleNames`, which builds a new array on every call,
-so the caller computes it once rather than once for each constant. -/
-def autoformAuditIsRoot (env : Environment) (moduleNames : Array Name) (targetModules : List Name)
-    (declName : Name) : Bool :=
-  match env.getModuleIdxFor? declName with
-  | some moduleIdx => targetModules.contains moduleNames[moduleIdx.toNat]!
-  | none => false
+/-- The declarations of the build that belong to the root package: those whose
+first declaring module, in import order, is one of its modules. Each module's own
+list of the constants it declares answers this; Lean's map from a name to its
+module also holds names a module declares only for the compiler. -/
+def autoformAuditRootNames (env : Environment) (targetModules : List Name) : Std.HashSet Name := Id.run do
+  let moduleNames := env.header.moduleNames
+  let mut seen : Std.HashSet Name := {}
+  let mut roots : Std.HashSet Name := {}
+  let mut moduleIdx := 0
+  for data in env.header.moduleData do
+    let isTarget := targetModules.contains moduleNames[moduleIdx]!
+    moduleIdx := moduleIdx + 1
+    for declName in data.constNames do
+      unless seen.contains declName do
+        seen := seen.insert declName
+        if isTarget then
+          roots := roots.insert declName
+  return roots
+
+/-- Whether `moduleName` names one file below a search-path entry: each of its
+components is a non-empty string that is neither `.` nor `..` and holds no path
+separator and no control character. -/
+def autoformAuditPlainModuleName (moduleName : Name) : Bool :=
+  moduleName.components.all fun part =>
+    match part with
+    | .str .anonymous text =>
+      !text.isEmpty && text != "." && text != ".." &&
+        !text.any fun c => c.val < 0x20 || c.val == 0x7f || System.FilePath.pathSeparators.contains c
+    | _ => false
+
+/-- Whether Lean loads the modules whose first component is `root` from one of
+`rootBuilds`: it looks them up in the first entry of `searchPath` that holds
+that component. -/
+def autoformAuditLoadsFromRootBuild (searchPath : List System.FilePath)
+    (rootBuilds : Array System.FilePath) (root : String) : IO Bool := do
+  for entry in searchPath do
+    if (← (entry / root).isDir) || (← (entry / (root ++ ".olean")).pathExists) then
+      return rootBuilds.contains (← IO.FS.realPath entry)
+  return false
 
 /-- The build: the root package's modules and what they import, loaded from the
 search path in `AUTOFORM_AUDIT_LEAN_PATH` once nothing on it can stand in for the
-toolchain's library or for a root module, and once no theorem of the build
-stands in for an axiom. -/
+toolchain's library or for a root module, once every module loaded from the root
+package's build is a root module, and once no theorem of the build stands in for
+an axiom. -/
 def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environment := do
   -- `lake env` puts the project's libraries ahead of the toolchain's, so a
   -- root module under `Lean` or `Init` could have replaced this header.
@@ -1657,6 +1695,7 @@ def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environm
   let libDir ← getLibDir (← getBuildDir)
   let projectEntries := System.SearchPath.parse projectPath
   let mut seenRoots : Array String := #[]
+  let mut rootBuilds : Array System.FilePath := #[]
   for moduleName in targetModules do
     let root := moduleName.getRoot.toString (escape := false)
     if (← (libDir / root).isDir) || (← (libDir / (root ++ ".olean")).pathExists) then
@@ -1676,6 +1715,9 @@ def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environm
     if holders.size > 1 then
       let listed := ", ".intercalate (holders.toList.map (·.toString))
       throwError "root module {moduleName} shares its first component {root} with another library on the search path ({listed}); rename the module so the audit can run"
+    for holder in holders do
+      unless rootBuilds.contains holder do
+        rootBuilds := rootBuilds.push holder
   searchPathRef.set (libDir :: projectEntries)
   -- Without extensions no `initialize` block of the build runs. `Init` comes
   -- along even when the build never imports it, so a build that declares a
@@ -1684,6 +1726,22 @@ def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environm
   -- axiom, or is refused below, instead of passing the allowlist by name.
   let env ← importModules (#[({ module := `Init } : Import)] ++ targetModules.toArray.map ({ module := · }))
     {} (loadExts := false)
+  -- A root `.olean` header can import any name. A plain name maps to one file
+  -- below the entry Lean takes for its first component, so every module loaded
+  -- from the root package's build is one the audit was given. The file system
+  -- answers which entry that is, whether or not it tells cases apart.
+  let targets : Std.HashSet Name := targetModules.foldl (·.insert ·) {}
+  let mut fromRootBuild : Std.HashMap String Bool := {}
+  for moduleName in env.header.moduleNames do
+    unless autoformAuditPlainModuleName moduleName do
+      throwError "the build imports {moduleName}, which is no plain module name; rebuild from a clean checkout so the audit can run"
+    let root := moduleName.getRoot.toString (escape := false)
+    let loaded ← match fromRootBuild.get? root with
+      | some known => pure known
+      | none => autoformAuditLoadsFromRootBuild (libDir :: projectEntries) rootBuilds root
+    fromRootBuild := fromRootBuild.insert root loaded
+    if loaded && !targets.contains moduleName then
+      throwError "the build loads {moduleName} from the root package's build, but the audit was not given that module; rebuild from a clean checkout so the audit can run"
   -- Lean keeps one of two same-named theorems, for the equation lemmas several
   -- modules generate, and lets a theorem stand in for an axiom of the same
   -- type, for the theorems the module system exports as axioms. A theorem
@@ -1979,8 +2037,8 @@ def autoformAuditStrict (moduleJson tableJson replayJson : String) : CommandElab
   let copies := autoformAuditSharedCopies env
   let axiomCache ← IO.mkRef ({} : Std.HashMap Name (Array Name))
   let axiomsOf := autoformAuditAxiomsOf env copies axiomCache
-  let moduleNames := env.header.moduleNames
-  let isRoot := autoformAuditIsRoot env moduleNames targetModules
+  let rootNames := autoformAuditRootNames env targetModules
+  let isRoot := rootNames.contains
   let mut errors : Array MessageData := #[]
   let mut checked : Nat := 0
   let mut badSafety : Array Name := #[]
@@ -2072,8 +2130,8 @@ def autoformAuditOpen (moduleJson articleJson replayJson : String) : CommandElab
   let copies := autoformAuditSharedCopies env
   let axiomCache ← IO.mkRef ({} : Std.HashMap Name (Array Name))
   let axiomsOf := autoformAuditAxiomsOf env copies axiomCache
-  let moduleNames := env.header.moduleNames
-  let isRoot := autoformAuditIsRoot env moduleNames targetModules
+  let rootNames := autoformAuditRootNames env targetModules
+  let isRoot := rootNames.contains
   let mut errors : Array MessageData := #[]
   let mut openSet : Std.HashSet Name := {}
   for (declName, _, isOpen, _) in articles do
