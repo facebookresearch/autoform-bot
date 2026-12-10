@@ -556,10 +556,15 @@ def _rewrite_links(
         if definition is not None and "\n" in line and not _SITE_LINK_DEFINITION.match(line):
             definition = None
         if definition is not None:
-            href = moved_target(definition.group("target"))
+            target = definition.group("target")
+            href = moved_target(target)
             if href == "":
                 # A label over two lines keeps both, so every later line stays where it was written.
                 return "\n" * line.count("\n")
+            # The site reads a definition's destination only up to whitespace, in angle brackets too, so one there
+            # that holds a space is written out even where its file did not move.
+            if href is None and target.startswith("<") and re.search(r"\s", target):
+                href = target[1:-1]
             if href:
                 indent, label = definition.group("indent"), definition.group("label")
                 # Python-Markdown reads a definition's destination only up to

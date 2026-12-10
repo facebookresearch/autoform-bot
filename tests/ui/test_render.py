@@ -4324,7 +4324,7 @@ def test_a_hoisted_body_keeps_its_other_links_working(tmp_path: Path) -> None:
 
 
 def test_a_link_to_the_chapters_own_directory_is_published(tmp_path: Path) -> None:
-    """``./`` on a chapter page is the page's own directory, which is ``.`` once published."""
+    """``./`` on a chapter page is the page's own directory, where the page is published too, so it stays."""
     project = _project(tmp_path)
     readme = project / "blueprint/roadmap/README.md"
     readme.write_text(
@@ -4337,8 +4337,8 @@ def test_a_link_to_the_chapters_own_directory_is_published(tmp_path: Path) -> No
     render_site(project / "blueprint", tmp_path / "out", lean_root=project)
 
     chapter = (tmp_path / "out/wiki/README.md").read_text(encoding="utf-8")
-    assert "[this folder](.)" in chapter
-    assert "[its results](.#results)" in chapter
+    assert "[this folder](./)" in chapter
+    assert "[its results](./#results)" in chapter
 
 
 def test_a_hoisted_body_can_link_to_the_chapter_it_lands_on(tmp_path: Path) -> None:
@@ -6443,7 +6443,7 @@ def test_a_site_relative_link_with_an_encoded_space_parenthesis_or_quote_keeps_i
     # Exact destinations and the whole visible sentence guard against decoding
     # '(' as a bare-link delimiter and swallowing the following text.
     assert [(el.text, el.get("href")) for el in _authored_body_elements(statement) if el.tag == "a"] == [
-        ("Smith", "../sources/Smith%202019.pdf"), ("x", "../sources/a%28b.html"), ("y", "../sources/it%27s.html"),
+        ("Smith", "../sources/Smith%202019.pdf"), ("x", "../sources/a%28b.md"), ("y", "../sources/it%27s.md"),
     ]
     assert " ".join("".join(statement.itertext()).split()) == "The main result. See Smith and x and y (the 'note')."
 
@@ -6794,7 +6794,7 @@ def test_a_link_whose_text_wraps_in_code_is_published_as_typed(tmp_path: Path) -
         ),
         (
             "See [N][n] and [A][a].\n\n[a]:\n[n]:\n  ../drafts/idea.md\n",
-            "See [N][n] and [A][a].\n\n[a]:\ntheorems/[n]:\n  ../drafts/idea.md\n",
+            "See [N][n] and [A][a].\n\n[a]:\ntheorems/%5Bn%5D%3A\n  ../drafts/idea.md\n",
         ),
         # The site reads no definition whose label holds a bracket.
         ("[a [b\nc]: ../drafts/idea.md\n\nNext.\n", "[a [b\nc]: ../drafts/idea.md\n\nNext.\n"),

@@ -722,19 +722,20 @@ _ENCODED_MARKUP = (
 def test_a_link_whose_target_decodes_to_markup_publishes_none(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Render resolves a relative link's target decoded, as the file system
-    names it, and writes it back. Check reads each page with its links moved,
-    so a target that decodes to a parenthesis and tags, which would end the
-    link and spell out a script and a status mark, is reported, and the site
-    shows the page as typed."""
+    """A relative link's target that decodes to a parenthesis and tags, which
+    would end the link and spell out a script and a status mark, names its
+    file where the page is published, so render leaves it percent-encoded, as
+    written, and so does check: the page is published, with neither tag."""
 
     blueprint = _vault(tmp_path)
     (blueprint / "notes.md").write_text(f"# Notes\n\nThe notes, {_ENCODED_MARKUP}\n", encoding="utf-8")
 
-    site = _warned(blueprint, capsys, "notes.md: the site shows it as typed until these are fixed")
-    notes = _published(site / "notes.md")
+    assert main(["check", str(blueprint)]) == 0
+    assert "shows it as typed" not in capsys.readouterr().out
+    notes = _published(_render(blueprint) / "notes.md")
     assert "<script" not in notes and "FORGED</span>" not in notes
-    assert '<pre class="bp-as-typed">' in notes
+    assert '<pre class="bp-as-typed">' not in notes
+    assert 'href="%29%3Cscript%3Edocument.title%3D1%3C/script%3E' in notes
 
 
 def _with_base_notes(blueprint: Path, notes: str) -> None:
