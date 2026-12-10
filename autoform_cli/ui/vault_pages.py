@@ -204,9 +204,10 @@ def _publication(
         # A disk that ignores case writes these pages over one another.
         first, *others = sorted(spellings, key=lambda name: (name.rpartition("/")[2] != "index", name))
         warnings.extend(
-            f"{_relative(kept[name], blueprint).as_posix()}: MkDocs builds it at {name}.html and "
-            f"{_relative(kept[first], blueprint).as_posix()} at {first}.html, so on a disk that ignores case one is "
-            "written over the other; rename one of them"
+            f"{_relative(kept[name], blueprint).as_posix()}: MkDocs builds it at "
+            f"{graph_pages.published_path(Path(name)).as_posix()}.html and "
+            f"{_relative(kept[first], blueprint).as_posix()} at {graph_pages.published_path(Path(first)).as_posix()}"
+            ".html, so on a disk that ignores case one is written over the other; rename one of them"
             for name in others
         )
     left_out |= {_resolve(source) for source in kept_over}
@@ -427,7 +428,8 @@ def _publication(
             # An article's page, or a page render builds a view from, keeps its name.
             keeps = _resolve(kept_page[0]) in node_sources or kept_page[0] in views
             warnings.append(
-                f"{relative.as_posix()}: MkDocs would build it at {kept_page[1]}.html, where the site publishes "
+                f"{relative.as_posix()}: MkDocs would build it at "
+                f"{graph_pages.published_path(Path(kept_page[1])).as_posix()}.html, where the site publishes "
                 f"{_relative(kept_page[0], blueprint).as_posix()}, so the site leaves it out; "
                 f"rename {'it' if keeps else 'one of them'}"
             )

@@ -499,6 +499,64 @@ def test_a_figure_under_roadmap_publishes_under_wiki_and_every_link_to_it_follow
     assert "![chart](figures/fig.png)" in (out / "wiki/README.md").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    ("written", "published"),
+    [
+        # A destination that already lands on its file keeps its bytes, however it is spelled.
+        pytest.param("![Hasse](Hasse%20diagram.png)", None, id="unmoved-space"),
+        pytest.param("![a](a%23b.png) and [b](./a%23b.png)", None, id="unmoved-encoded-hash"),
+        pytest.param("| x | ![a](a%7Cb.png) |", None, id="unmoved-pipe-in-a-table"),
+        # A moved one is written percent-encoded, as a node's link is.
+        pytest.param("![a](roadmap/figs/a%23b.png)", "![a](wiki/figs/a%23b.png)", id="moved-encoded-hash"),
+        pytest.param(
+            "[![a](fig%5D.png)](roadmap/notes.md)", "[![a](fig%5D.png)](wiki/notes.md)", id="encoded-bracket-inside"
+        ),
+        # Read as the site reads them: a label's brackets nest to any depth, a bare destination holds spaces and
+        # parentheses that balance, and a title needs no space before it.
+        pytest.param(
+            "[![Plot on [0,1]](roadmap/ch/plot.png)](roadmap/ch/plot.pdf)",
+            "[![Plot on [0,1]](wiki/ch/plot.png)](wiki/ch/plot.pdf)",
+            id="nested-brackets",
+        ),
+        pytest.param("[the poster](roadmap/ch/my poster.pdf)", "[the poster](wiki/ch/my%20poster.pdf)", id="space"),
+        pytest.param("![f](roadmap/ch/fig((1)).png)", "![f](wiki/ch/fig%28%281%29%29.png)", id="nested-parentheses"),
+        pytest.param('![a](roadmap/fig.png"A figure")', '![a](wiki/fig.png"A figure")', id="title-without-space"),
+        # A definition in a list item's indented continuation moves; indented code holds none.
+        pytest.param(
+            "1. Read.\n\n    See [the poster][p].\n\n    [p]: roadmap/ch/poster.pdf\n",
+            "1. Read.\n\n    See [the poster][p].\n\n    [p]: wiki/ch/poster.pdf\n",
+            id="definition-in-an-item",
+        ),
+        pytest.param(
+            "- Outer\n    - [r]: roadmap/ch/fig.png\n\n![f][r]\n",
+            "- Outer\n    - [r]: wiki/ch/fig.png\n\n![f][r]\n",
+            id="definition-in-a-nested-item",
+        ),
+        pytest.param("Text.\n\n    [p]: roadmap/ch/poster.pdf\n", None, id="indented-code"),
+    ],
+)
+def test_a_link_from_outside_the_book_follows_its_file_however_it_is_written(
+    tmp_path: Path, written: str, published: str | None
+) -> None:
+    """A page outside the book names a file under roadmap/ under wiki/, in any
+    form the site reads as a link, an image or a definition; one whose file
+    did not move stays as written."""
+    from autoform_cli.ui.page_links import _rewrite_links
+
+    blueprint = tmp_path / "blueprint"
+    rewritten = _rewrite_links(
+        written,
+        source_dir=blueprint,
+        page=tmp_path / "out/guide.md",
+        blueprint=blueprint,
+        destination=tmp_path / "out",
+        node_sources={},
+        targets={},
+    )
+
+    assert rewritten == (written if published is None else published)
+
+
 @pytest.mark.parametrize("suffix", [".md", ".markdown", ".mdown", ".mkdn", ".mkd"])
 def test_a_folder_readme_in_any_page_suffix_keeps_its_old_index_address(tmp_path: Path, suffix: str) -> None:
     """MkDocs publishes a README in any page suffix as its folder's index.html, so that is the old address its stub
@@ -6368,11 +6426,11 @@ def test_angle_bracket_link_destinations_with_spaces_are_rewritten_whole(tmp_pat
     assert f"[Smith]({_REPOSITORY}/blob/{commit}/blueprint/sources/Smith%202019.pdf)" in chapter
 
 
-def test_a_site_relative_link_with_a_decoded_space_parenthesis_or_quote_is_bracketed(tmp_path: Path) -> None:
-    """Without repository coordinates the note stays on the site under its
-    decoded path, whose space, unbalanced `(` or quote a bare destination
-    cannot hold: the site reads a quote as opening a title, which the `')`
-    after `[y]` would close."""
+def test_a_site_relative_link_with_an_encoded_space_parenthesis_or_quote_keeps_its_spelling(tmp_path: Path) -> None:
+    """Without repository coordinates the note stays on the site where the
+    link names it, so the link keeps its percent-encoded spelling. Decoded, its
+    space, unbalanced `(` or quote would need angle brackets: the site reads a
+    bare quote as opening a title, which the `')` after `[y]` would close."""
     links = (
         "[Smith](../sources/Smith%202019.pdf) and [x](../sources/a%28b.md) and [y](../sources/it%27s.md) "
         "(the 'note')"
@@ -6385,7 +6443,7 @@ def test_a_site_relative_link_with_a_decoded_space_parenthesis_or_quote_is_brack
     # Exact destinations and the whole visible sentence guard against decoding
     # '(' as a bare-link delimiter and swallowing the following text.
     assert [(el.text, el.get("href")) for el in _authored_body_elements(statement) if el.tag == "a"] == [
-        ("Smith", "../sources/Smith 2019.pdf"), ("x", "../sources/a(b.html"), ("y", "../sources/it's.html"),
+        ("Smith", "../sources/Smith%202019.pdf"), ("x", "../sources/a%28b.html"), ("y", "../sources/it%27s.html"),
     ]
     assert " ".join("".join(statement.itertext()).split()) == "The main result. See Smith and x and y (the 'note')."
 
