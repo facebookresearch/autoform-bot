@@ -1,7 +1,7 @@
 # Explorer ownership and failure model
 
-The mathematical reader and the whole-project map share one page. Old dependency-page URLs
-redirect to canonical reading pages, not a second renderer. Payloads/controller hooks are internal, not a public viewer API.
+The mathematical reader and the whole-project map share one page. Old dependency-page and `roadmap/` URLs are
+stubs that redirect to canonical reading pages under `wiki/`, not a second renderer. Payloads/controller hooks are internal, not a public viewer API.
 
 ## Evidence and publication
 
@@ -11,7 +11,7 @@ Optional authored wiki links associate intact formal components, never ranks, re
 
 [capture.py](../../../../autoform_cli/ui/capture.py) retains source captures and render.py assembles safe
 reading pages; rereading its private staged pages is not rereading authored input.
-[graph_pages.py](../../../../autoform_cli/ui/graph_pages.py) owns canonical paths and contexts.
+[graph_pages.py](../../../../autoform_cli/ui/graph_pages.py) owns canonical paths (`published_path`), stubs and contexts.
 [site_index.py](../../../../autoform_cli/ui/site_index.py) writes the search index, with typed relations, and wiki links;
 [dag_viewer.py](../../../../autoform_cli/ui/dag_viewer.py) writes what each scope's list shows. No consumer-name,
 filesystem-derived taxonomy, or workspace/schema exception belongs here.
