@@ -1040,17 +1040,19 @@
     return shown > 0;
   }
   // The links an open part's children show at rest, the few the layout keeps of the many between them (partDag), each
-  // from a child to what uses it, thicker for more results. A child the reader picks draws its own arrows (drawLinks),
-  // so while a part is picked or a result selected these stay faint behind.
+  // from a child to what uses it, thicker for more results. The part a reader picks, or opens with a second click,
+  // draws its own arrows instead (drawLinks), so its links here go and the others stay faint behind; a selected result
+  // shows its own links, so none show here.
   function drawPartRoutes(record) {
+    if (state.selected) return;
     var most = record.routes.reduce(function (top, route) { return Math.max(top, route.weight); }, 1);
-    var faint = Boolean(state.picked || state.selected);
+    var own = state.picked || (state.opened && viewPart() === part(state.opened) ? state.opened : null);
     function titleOf(id) { var p = part(id); return plain(p ? p.summary.title : id); }
     record.routes.forEach(function (route) {
-      if (!route.points || !routeVisible(route.points)) return;
+      if (!route.points || route.from === own || route.to === own || !routeVisible(route.points)) return;
       var path = keep(cardRouteLayer, "proute:" + route.from + ">" + route.to, "path", {
         d: routePath(route.points, route.radius),
-        class: "pm-route pm-part-route" + (route.kind === "proof" ? " pm-proof" : "") + (faint ? " pm-dimmed" : ""),
+        class: "pm-route pm-part-route" + (route.kind === "proof" ? " pm-proof" : "") + (own ? " pm-dimmed" : ""),
         "stroke-width": (1 + 2 * Math.sqrt(route.weight / most)).toFixed(2), "marker-end": arrow(false),
         "marker-start": route.both ? arrow(false) : "none"});
       setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf));

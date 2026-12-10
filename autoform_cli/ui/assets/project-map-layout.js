@@ -250,6 +250,8 @@
   // weighing at least DAG_SHARE of its heaviest; each cycle left loses its lightest link; and a link the others imply
   // (reachable through kept links) goes. What is left is a DAG with about one link in per child.
   var DAG_IN = 3, DAG_SHARE = 0.25;
+  // The fewest children laid out in layers; fewer, or ones the kept links mostly leave out, keep their strips.
+  var LAYERS_FROM = 4;
   function partDag(ids, edges) {
     var alive = new Set(ids), sums = new Map();
     edges.forEach(function (edge) {
@@ -370,10 +372,10 @@
   // own opens with an "own results" box, keyed by the part id with "#results" appended; beside
   // other children it has a band for the page's title for it, and alone it is the part's whole
   // content. Beside other children it takes its place in their dependency order, by the links
-  // between its results and theirs, and comes first where that leaves the order open. Children
-  // with links between them are laid out in layers (packLayered) and keep the links partDag
-  // chooses as routes through the gaps, on the result's `$routes`; children with none are packed
-  // as strips by their size.
+  // between its results and theirs, and comes first where that leaves the order open. The links
+  // partDag keeps are routed through the gaps once, on the result's `$routes`. Where they reach
+  // at least half of four or more children, the children are laid out in layers (packLayered);
+  // otherwise they are packed as strips by their size, which then also say how big each is.
   function packPart(partData, box, stage) {
     var items = summaries(partData.children || []), own = (partData.results || []).length;
     var id = partData.part.id, ownId = id + "#results", content = contentOf(box), boxes = {};
@@ -386,14 +388,17 @@
     var order = dependencyOrder(own ? [{id: ownId}].concat(items) : items, edges);
     var weights = weightsOf(items), titles = titlesOf(items);
     if (own) weights.set(ownId, own);
-    var dag = order.length > 1 ? partDag(order, edges) : [], layered = dag.length ? packLayered(order, dag, titles, content, unit) : null;
+    var dag = order.length > 1 ? partDag(order, edges) : [], linked = new Set();
+    dag.forEach(function (edge) { linked.add(edge[0]); linked.add(edge[1]); });
+    var layered = order.length >= LAYERS_FROM && linked.size * 2 >= order.length ? packLayered(order, dag, titles, content, unit) : null;
     var packed = layered ? layered.boxes : packOrdered(order, weights, titles, content, unit);
     for (var child in packed) {
       boxes[child] = Object.assign({depth: box.depth + 1, parent: id}, packed[child]);
       if (child === ownId) boxes[child].own = true;
     }
     // The at-rest links, routed once here, as the boxes never move.
-    Object.defineProperty(boxes, "$routes", {value: layered ? bundleEdges(boxes, dag, Object.assign(layered.area, {trunks: true}), true) : []});
+    var area = Object.assign(layered ? layered.area : Object.assign({}, content), {trunks: true});
+    Object.defineProperty(boxes, "$routes", {value: dag.length ? bundleEdges(boxes, dag, area, true) : []});
     return boxes;
   }
 
@@ -459,7 +464,7 @@
         var flipped = {};
         for (var id in boxes) flipped[id] = Object.assign({}, boxes[id], transpose(boxes[id]));
         // Transposed, the left margin is the top one, which is the parent's band: never route there.
-        routeThroughGaps(routes, flipped, Object.assign(transpose(area), {margin: area.margin}), true);
+        routeThroughGaps(routes, flipped, Object.assign(transpose(area), {margin: area.margin, trunks: area.trunks}), true);
         routes.forEach(function (route) {
           for (var k = 0; k < route.points.length; k += 2) {
             var t = route.points[k]; route.points[k] = route.points[k + 1]; route.points[k + 1] = t;

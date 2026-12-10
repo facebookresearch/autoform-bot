@@ -322,7 +322,18 @@ def test_linked_children_sit_in_layers_below_what_they_use() -> None:
       // Children with no link between them stay strips by their size, with no routes.
       const flat = L.packPart({part: summary('q', 1000), children, edges: []}, parent, stage);
       assert.equal(flat.$routes.length, 0);
-      assert.equal(new Set(Object.values(flat).map(b => b.w.toFixed(3) + 'x' + b.h.toFixed(3))).size > 1, true);
+      assert(new Set(Object.values(flat).map(b => b.w.toFixed(3) + 'x' + b.h.toFixed(3))).size > 1);
+      // Links that reach fewer than half the children, or fewer than four children, leave the strips as they were and
+      // are routed through their gaps.
+      for (const [list, links] of [[children, [['c3', 'c2', 5, 0], ['c9', 'c2', 2, 0]]],
+                                   [children.slice(0, 3), [['c1', 'c0', 5, 0], ['c2', 'c1', 1, 0]]]]) {
+        const sparse = L.packPart({part: summary('s', 1000), children: list, edges: links}, parent, stage);
+        const ordered = L.dependencyOrder(list.map(c => ({id: c.id})), links).map(id => list.find(c => c.id === id));
+        assert.deepEqual(sparse, L.packPart({part: summary('s', 1000), children: ordered, edges: []}, parent, stage));
+        const kept = L.partDag(list.map(c => c.id), links).map(e => e[1] + '>' + e[0]).sort();
+        assert(kept.length && kept.every(key => sparse.$routes.some(r => r.from + '>' + r.to === key)), kept.join());
+        checkRoutes(sparse.$routes, sparse);
+      }
     }
     """)
 
