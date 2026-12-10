@@ -8,7 +8,9 @@
   to another file under `roadmap/`, such as a figure or a PDF, no longer
   resolves; link its `wiki/` address. A check or script that reads the built
   site's `roadmap/` folder should read `wiki/`, or `publication.json`'s
-  `published` map (#636).
+  `published` map. MkDocs matches `exclude_docs` against the path it builds,
+  so a pattern in `mkdocs.yml` that names `roadmap/` now finds only the stubs
+  and leaves the book's files in; write `wiki/` in its place (#636).
 - **A vault's own `wiki/` folder stops render.** The book publishes there, so
   `render` refuses a top-level `blueprint/wiki/` in any case, and `check` names
   it as a stop; rename it (#636).
