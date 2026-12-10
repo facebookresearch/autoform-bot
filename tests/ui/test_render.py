@@ -3242,6 +3242,307 @@ def test_a_top_level_templates_folder_stays_off_the_site_as_mkdocs_leaves_it_out
     assert named == checked == [warning]
 
 
+def _excluding(project: Path, exclude_docs: str, *, name: str = "mkdocs.yml") -> None:
+    """Give *project* the MkDocs configuration init writes beside its blueprint, with ``exclude_docs`` set to the
+    given lines and a tag only MkDocs reads elsewhere, as Material's documented emoji setting has."""
+    lines = "".join(f"  {line}\n" for line in exclude_docs.splitlines())
+    (project / name).write_text(
+        'site_name: "Project"\ndocs_dir: site-src\n'
+        f"exclude_docs: |\n{lines}"
+        "markdown_extensions:\n"
+        "  - pymdownx.emoji:\n"
+        "      emoji_index: !!python/name:material.extensions.emoji.twemoji\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("basis", ["capture", "commit"])
+def test_what_exclude_docs_leaves_out_stays_off_the_site_a_folder_as_one_key(tmp_path: Path, basis: str) -> None:
+    """MkDocs builds and copies nothing the project's exclude_docs matches, so render copies none of it and lists
+    none of it as published: a folder the patterns leave out as a whole is one inventory key, naming nothing in it,
+    as templates/ is, and any other file is its own key, with the reason mkdocs-excluded, even in a folder all of
+    whose files a file pattern matches. A link to one keeps only its text, as a link to another file the site
+    leaves out does, and check reports what render publishes."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    _excluding(project, "/modules/\n*.csv")
+    for name, data in {
+        "modules/Algebra.json": b"{}",
+        "modules/deep/Group.json": b"{}",
+        "modules/.cache.json": b"{}",
+        "data/table.csv": b"a,b\n",
+        "data/table.json": b"{}",
+        "tables/first.csv": b"a,b\n",
+        "tables/second.csv": b"a,b\n",
+        "notes/modules/kept.json": b"{}",
+        # Annotations kept where an article in modules/ would keep them stay graph input.
+        "links/modules/Algebra.jsonl": b"\n",
+    }.items():
+        (blueprint / name).parent.mkdir(parents=True, exist_ok=True)
+        (blueprint / name).write_bytes(data)
+    (blueprint / "guide.md").write_text(
+        "# Guide\n\nSee [the module](modules/Algebra.json) and [the table](data/table.csv).\n", encoding="utf-8"
+    )
+
+    out = tmp_path / "out"
+    if basis == "commit":
+        ref = _commit_project(project)
+        report = render_site(blueprint, out, lean_root=project, repository_url=_REPOSITORY, ref=ref)
+        files = _committed(project, ref, "blueprint/")
+    else:
+        report = render_site(blueprint, out, lean_root=project)
+        files = [path.relative_to(blueprint).as_posix() for path in blueprint.rglob("*") if path.is_file()]
+
+    manifest = json.loads((out / PUBLICATION_MANIFEST).read_text(encoding="utf-8"))
+    inventory = manifest["inventory"]
+    assert inventory["basis"] == basis
+    assert not (out / "modules").exists() and not (out / "data/table.csv").exists() and not (out / "tables").exists()
+    assert (out / "data/table.json").is_file() and (out / "notes/modules/kept.json").is_file()
+    assert {
+        key: reason for key, reason in inventory["omitted"].items() if key.startswith(("modules", "data", "tables"))
+    } == {
+        "data/table.csv": "mkdocs-excluded",
+        "modules": "mkdocs-excluded",
+        "tables/first.csv": "mkdocs-excluded",
+        "tables/second.csv": "mkdocs-excluded",
+    }
+    assert inventory["omitted"]["links/modules/Algebra.jsonl"] == "graph-input"
+    assert inventory["published"]["data/table.json"] == "data/table.json"
+    assert inventory["published"]["notes/modules/kept.json"] == "notes/modules/kept.json"
+    listed = (*manifest["files"], *manifest["directories"])
+    assert not [path for path in listed if path.startswith(("modules", "tables"))]
+    assert "data/table.csv" not in manifest["files"]
+    assert "See the module and the table." in (out / "guide.md").read_text(encoding="utf-8")
+    checked = render_module.publication_issues(load_graph(blueprint), blueprint)
+    assert [warning for warning in report.warnings if "guide" in warning or "mkdocs.yml" in warning] == []
+    assert [issue for issue in checked if "guide" in issue or "mkdocs.yml" in issue] == []
+    _accounts_once(inventory, files)
+
+
+def test_a_file_exclude_docs_takes_back_keeps_its_folder_named_file_by_file(tmp_path: Path) -> None:
+    """MkDocs reads a later ``!`` pattern as gitignore does, so a file it takes back is published, and its folder,
+    not left out as a whole, keeps a key for each file the site leaves out."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    _excluding(project, "/modules/\n!/modules/kept.json")
+    for name in ("modules/Algebra.json", "modules/kept.json"):
+        (blueprint / name).parent.mkdir(parents=True, exist_ok=True)
+        (blueprint / name).write_bytes(b"{}")
+
+    render_site(blueprint, tmp_path / "out", lean_root=project)
+
+    inventory = json.loads((tmp_path / "out" / PUBLICATION_MANIFEST).read_text(encoding="utf-8"))["inventory"]
+    assert inventory["published"]["modules/kept.json"] == "modules/kept.json"
+    assert inventory["omitted"]["modules/Algebra.json"] == "mkdocs-excluded"
+    assert "modules" not in inventory["omitted"]
+    assert not (tmp_path / "out" / "modules/Algebra.json").exists()
+
+
+def test_the_project_mathjax_script_exclude_docs_matches_is_still_read_as_render_reads_it(tmp_path: Path) -> None:
+    """Render writes the site's own javascripts/mathjax.js and reads a vault's copy only to warn about its edits, so
+    a pattern over the copy changes neither: it stays mathjax-config, and the site's script keeps the project's
+    macros."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    _excluding(project, "/javascripts/")
+    (blueprint / "javascripts").mkdir()
+    (blueprint / "javascripts/mathjax.js").write_text("window.MathJax = {};\n", encoding="utf-8")
+    (blueprint / "tex-macros.json").write_text(json.dumps({"Reals": "\\mathbb{R}"}), encoding="utf-8")
+
+    report = render_site(blueprint, tmp_path / "out", lean_root=project)
+
+    inventory = json.loads((tmp_path / "out" / PUBLICATION_MANIFEST).read_text(encoding="utf-8"))["inventory"]
+    assert inventory["omitted"]["javascripts/mathjax.js"] == "mathjax-config"
+    assert "Reals" in (tmp_path / "out/javascripts/mathjax.js").read_text(encoding="utf-8")
+    assert any(warning.startswith("javascripts/mathjax.js: autoform render writes") for warning in report.warnings)
+
+
+def test_a_source_exclude_docs_matches_is_linked_at_the_verified_commit(tmp_path: Path) -> None:
+    """At a verified commit, the site links in the repository the files under sources/ it does not copy, and so
+    one exclude_docs matches, as it links a scan."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    _excluding(project, "/sources/figure.png")
+    (blueprint / "sources").mkdir()
+    (blueprint / "sources/figure.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (blueprint / "sources/shown.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    ref = _commit_project(project)
+
+    render_site(blueprint, tmp_path / "out", lean_root=project, repository_url=_REPOSITORY, ref=ref)
+
+    inventory = json.loads((tmp_path / "out" / PUBLICATION_MANIFEST).read_text(encoding="utf-8"))["inventory"]
+    assert inventory["basis"] == "commit"
+    assert inventory["linked"] == {"sources/figure.png": f"{_REPOSITORY}/blob/{ref}/blueprint/sources/figure.png"}
+    assert inventory["published"]["sources/shown.png"] == "sources/shown.png"
+    assert not (tmp_path / "out/sources/figure.png").exists()
+
+
+def test_article_pages_exclude_docs_matches_stay_with_one_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The graph and the pages link to an article's page, so the site keeps one exclude_docs matches, which MkDocs
+    then leaves out, and render and check say so in one warning naming the first three, with the same exit status.
+    A leaf is published on its chapter's page, so a pattern over its file changes nothing."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    _excluding(project, "/roadmap/essays/\n/roadmap/top.md")
+    essays = blueprint / "roadmap/essays"
+    essays.mkdir()
+    (essays / "README.md").write_text(
+        "---\n---\n\n# Essays\n\n" + "".join(f"- [{name}]({name}.md)\n" for name in "abcd"), encoding="utf-8"
+    )
+    for name in "abcd":
+        (essays / f"{name}.md").write_text(f"---\n---\n\n# Essay {name}\n\nText.\n", encoding="utf-8")
+    chapter = blueprint / "roadmap/README.md"
+    chapter.write_text(chapter.read_text(encoding="utf-8") + "\n## Essays\n\n- [Essays](essays/README.md)\n")
+    out = tmp_path / "out"
+
+    assert main(["render", str(blueprint), "--output", str(out), "--lean-root", str(project)]) == 0
+
+    warning = (
+        "article pages exclude_docs matches (5): essays (roadmap/essays/README.md), essays/a (roadmap/essays/a.md), "
+        "essays/b (roadmap/essays/b.md) and 2 more; the site keeps them, since the graph and other pages link to "
+        "them, but MkDocs leaves them out, so those links lead nowhere; narrow the pattern"
+    )
+    assert [line for line in capsys.readouterr().out.splitlines() if "exclude_docs" in line] == [f"warning: {warning}"]
+    assert [issue for issue in render_module.publication_issues(load_graph(blueprint), blueprint)
+            if "exclude_docs" in issue] == [warning]
+    inventory = json.loads((out / PUBLICATION_MANIFEST).read_text(encoding="utf-8"))["inventory"]
+    for name in "abcd":
+        assert (out / f"roadmap/essays/{name}.md").is_file()
+        assert inventory["published"][f"roadmap/essays/{name}.md"] == f"roadmap/essays/{name}.html"
+    assert inventory["published"]["roadmap/top.md"] == "roadmap/index.html#top"
+
+
+@pytest.mark.parametrize(
+    ("setting", "problem"),
+    [
+        ("exclude_docs:\n  - /modules/\n", "sets exclude_docs to something other than a multiline string"),
+        ("exclude_docs: |\n  /modules/\nnav: [\n", "is not valid YAML (line 4)"),
+        ("exclude_docs: " + "[" * 20_000 + "\n", "is not valid YAML"),
+        (
+            "exclude_docs: !ENV [EXCLUDED, /modules/]\n",
+            "sets exclude_docs with the tag !ENV, which render does not resolve",
+        ),
+        ("", "holds no settings"),
+        ("# Nothing yet.\n", "holds no settings"),
+        ("- /modules/\n", "is not a mapping of settings"),
+        ("extra:\n  updated: 2026-02-30\n", "is not valid YAML"),
+        ("extra:\n  count: !!int abc\n", "is not valid YAML"),
+        ("extra:\n  shown: !!bool maybe\n", "is not valid YAML"),
+        ("extra:\n  updated: !!timestamp soon\n", "is not valid YAML"),
+        (b"exclude_docs: \xff\n", "is not UTF-8 text"),
+        (None, "cannot be read (Is a directory)"),
+    ],
+    ids=[
+        "list", "invalid", "nested", "tag", "empty", "comment", "sequence", "date", "int-tag", "bool-tag",
+        "timestamp-tag", "bytes", "directory",
+    ],
+)
+def test_an_exclude_docs_render_cannot_read_or_apply_leaves_nothing_out_with_a_warning(
+    tmp_path: Path, setting: str | bytes | None, problem: str
+) -> None:
+    """MkDocs refuses some such configurations, and resolves a tag such as !ENV that render does not; render and
+    check say why they apply nothing from it, and the site leaves nothing out for it. A configuration that cannot
+    be read is not passed over for mkdocs.yaml, as MkDocs does not pass it over either."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    if setting is None:
+        (project / "mkdocs.yml").mkdir()
+    else:
+        (project / "mkdocs.yml").write_bytes(setting if isinstance(setting, bytes) else setting.encode("utf-8"))
+    _excluding(project, "/modules/", name="mkdocs.yaml")
+    (blueprint / "modules").mkdir()
+    (blueprint / "modules/Algebra.json").write_bytes(b"{}")
+
+    report = render_site(blueprint, tmp_path / "out", lean_root=project)
+
+    warning = f"mkdocs.yml: {problem}, so render applies no exclude_docs from it"
+    assert [line for line in report.warnings if line.startswith("mkdocs.yml")] == [warning]
+    assert warning in render_module.publication_issues(load_graph(blueprint), blueprint)
+    assert (tmp_path / "out" / "modules/Algebra.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("project_sets", "inherited", "warning"),
+    [
+        (True, "exclude_docs: |\n  /notes/\n", None),
+        (False, "theme:\n  name: material\n", None),
+        (False, "exclude_docs: |\n  /modules/\n", "names base.yml, which sets exclude_docs"),
+        (False, "INHERIT: root.yml\n", "names base.yml, which inherits in turn"),
+        (False, None, "names base.yml, which does not exist"),
+        (False, "nav: [\n", "names base.yml, which is not valid YAML (line 2)"),
+        ("tag", "exclude_docs: |\n  /modules/\n", "names no path render can read"),
+    ],
+    ids=["project-sets", "inherited-sets-none", "inherited-sets", "inherits-in-turn", "missing", "invalid", "tag"],
+)
+def test_inherit_leaves_render_the_project_s_own_exclude_docs_and_warns_only_when_that_may_miss_one(
+    tmp_path: Path, project_sets: bool | str, inherited: str | None, warning: str | None
+) -> None:
+    """MkDocs merges the project's configuration over the one INHERIT names, so an exclude_docs the project sets
+    wins, and render applies it alone. Render reads the inherited configuration only to warn, when the project sets
+    none, that it sets one, inherits in turn, or cannot be read; it applies nothing from it."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    if project_sets is True:
+        _excluding(project, "/modules/")
+        config = project / "mkdocs.yml"
+        config.write_text("INHERIT: base.yml\n" + config.read_text(encoding="utf-8"), encoding="utf-8")
+    else:
+        line = "INHERIT: !ENV [BASE, base.yml]\n" if project_sets == "tag" else "INHERIT: base.yml\n"
+        (project / "mkdocs.yml").write_text(line + 'site_name: "Project"\n', encoding="utf-8")
+    if inherited is not None:
+        (project / "base.yml").write_text(inherited, encoding="utf-8")
+    (blueprint / "modules").mkdir()
+    (blueprint / "modules/Algebra.json").write_bytes(b"{}")
+
+    report = render_site(blueprint, tmp_path / "out", lean_root=project)
+
+    expected = (
+        [f"mkdocs.yml: INHERIT {warning}; render applies only the exclude_docs this file sets, and it sets none"]
+        if warning else []
+    )
+    assert [line for line in report.warnings if line.startswith("mkdocs.yml")] == expected
+    assert [issue for issue in render_module.publication_issues(load_graph(blueprint), blueprint)
+            if issue.startswith("mkdocs.yml")] == expected
+    assert (tmp_path / "out" / "modules/Algebra.json").is_file() == (project_sets is not True)
+
+
+def test_a_value_pyyaml_cannot_build_leaves_check_and_render_of_the_bundled_example_passing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A date that does not exist in a setting render never reads stops PyYAML with an error of its own, not a YAML
+    one; check and render warn that they apply no exclude_docs from the file and still exit 0, as on main."""
+    example = Path(__file__).resolve().parents[2] / "skills/setup/assets/cabannes-thesis-project"
+    project = tmp_path / "example"
+    shutil.copytree(example, project, ignore=shutil.ignore_patterns(".lake", "site", "site-src"))
+    config = project / "mkdocs.yml"
+    config.write_text(config.read_text(encoding="utf-8") + "extra:\n  updated: 2026-02-30\n", encoding="utf-8")
+    blueprint = project / "blueprint"
+    warning = "warning: mkdocs.yml: is not valid YAML, so render applies no exclude_docs from it"
+
+    assert main(["check", str(blueprint), "--lean-root", str(project)]) == 0
+    assert warning in capsys.readouterr().out.splitlines()
+    assert main(["render", str(blueprint), "--output", str(tmp_path / "site-src"), "--lean-root", str(project)]) == 0
+    assert warning in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("both", [False, True], ids=["yaml-only", "yml-first"])
+def test_mkdocs_yaml_is_read_only_without_mkdocs_yml(tmp_path: Path, both: bool) -> None:
+    """MkDocs reads mkdocs.yaml when the project has no mkdocs.yml, and so does render."""
+    project = _project(tmp_path)
+    blueprint = project / "blueprint"
+    _excluding(project, "/modules/", name="mkdocs.yaml")
+    if both:
+        (project / "mkdocs.yml").write_text('site_name: "Project"\n', encoding="utf-8")
+    (blueprint / "modules").mkdir()
+    (blueprint / "modules/Algebra.json").write_bytes(b"{}")
+
+    render_site(blueprint, tmp_path / "out", lean_root=project)
+
+    assert (tmp_path / "out" / "modules/Algebra.json").is_file() == both
+
+
 @pytest.mark.parametrize("folder", [".private", "sources/drafts"], ids=["hidden", "unpublished"])
 def test_a_reference_link_into_a_folder_the_site_leaves_out_keeps_only_its_text(tmp_path: Path, folder: str) -> None:
     """The definition goes, so each reference link and image that uses it keeps

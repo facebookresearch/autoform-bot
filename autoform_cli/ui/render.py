@@ -28,6 +28,8 @@ from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
+from pathspec.gitignore import GitIgnoreSpec
+
 from .. import status
 from .._fs import is_within as _is_within
 from .._fs import relative as _relative
@@ -90,6 +92,7 @@ from .capture import (
 )
 from .chapters import _card_positions, _render_chapter
 from .coverage_view import _render_coverage_page
+from .excluded_docs import excluded_docs
 from .integrated_page import _first_paint, _integrated_page, _overview_routes, _reader_marks, _source_scopes
 from .landing import _render_landing_page
 from .markdown_html import (
@@ -151,6 +154,7 @@ def publication_issues(graph: Graph, blueprint: Path, *, pool: bool | None = Non
         # Render refuses the same inputs, and says so as errors.
         return [f"{issue}; autoform render stops until this is fixed" for issue in exc.issues]
     files = _captured_files(snapshot, blueprint)
+    excluded, config_warnings = excluded_docs(blueprint.parent)
     # Render's graph lacks the articles in those folders, so it writes no page for them.
     graph = replace(
         graph, nodes={node_id: node for node_id, node in graph.nodes.items() if node_id not in unpublished_nodes}
@@ -163,9 +167,11 @@ def publication_issues(graph: Graph, blueprint: Path, *, pool: bool | None = Non
             destination=blueprint,
             sources_base=None,
             unpublished=_unpublished_folders(snapshot, blueprint),
+            excluded=excluded,
         )
     stops = _in_the_way(blueprint, graph, files)
-    return [*site.warnings, *(f"{issue}; autoform render stops until this is fixed" for issue in stops)]
+    stopping = (f"{issue}; autoform render stops until this is fixed" for issue in stops)
+    return [*config_warnings, *site.warnings, *stopping]
 
 
 def render_site(
@@ -221,6 +227,8 @@ def render_site(
         )
     recovered = _recover_backup(destination)
     snapshot, unpublished_nodes = _capture_blueprint(blueprint)
+    # The project's mkdocs.yml (or mkdocs.yaml), beside the blueprint as init writes it: what MkDocs leaves out.
+    excluded, config_warnings = excluded_docs(blueprint.parent)
     # The repository root, not the vault's parent. A blueprint nested at
     # <repo>/docs/blueprint would otherwise be described as <repo>/blueprint,
     # and every generated permalink would 404.
@@ -369,9 +377,10 @@ def render_site(
                 reviews=reviews,
                 left_out=snapshot.omitted,
                 tracked=tracked,
+                excluded=excluded,
             ),
         )
-    report.warnings[:0] = recovered
+    report.warnings[:0] = [*recovered, *config_warnings]
     report.warnings.extend(review_warnings)
     report.warnings.extend(linker.ilean_warnings())
     authored = {*dict(snapshot.files), *dict(snapshot.omitted)}
@@ -410,10 +419,12 @@ def _render_pages(
     reviews: dict[str, str],
     left_out: tuple[tuple[str, str], ...] = (),
     tracked: list[str] | None = None,
+    excluded: GitIgnoreSpec | None = None,
 ) -> RenderReport:
     """Write the site into *destination* from the private copy at *blueprint*:
-    *left_out* is what capture did not read, and *tracked* every file the
-    verified commit holds below the blueprint, if one was verified."""
+    *left_out* is what capture did not read, *tracked* every file the
+    verified commit holds below the blueprint, if one was verified, and
+    *excluded* the project's ``exclude_docs``."""
     # A missing or stale packaged runtime is a publication failure, not an
     # unhandled CLI exception or a reason to publish a different renderer.
     # Capture it once before writing any staged files; _publish keeps the old site.
@@ -443,7 +454,13 @@ def _render_pages(
     if stops:
         raise PublicationError(stops)
     site = _publication(
-        graph, blueprint, files, destination=destination, sources_base=sources_base, unpublished=unpublished
+        graph,
+        blueprint,
+        files,
+        destination=destination,
+        sources_base=sources_base,
+        unpublished=unpublished,
+        excluded=excluded,
     )
     revisions = {"source_revision": source_revision, "lean_source_revision": lean_source_revision}
     version, commit, source = autoform_revision()

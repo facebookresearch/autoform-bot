@@ -66,10 +66,12 @@ file), Git ref, article and dependency counts, the site's file hashes, and
 available views (`project`, `chapter` and `full` name the old dependency pages).
 `autoform` gives the rendering Autoform's `version`, `commit` and `source`, best
 effort. `inventory` maps each blueprint path, a hidden, unpublished or top-level
-`templates/` folder (in `links/` too) as one key, to a site URL (`published`), a
-repository URL (`linked`) or a reason (`omitted`), over the verified commit's
-files (`basis` `commit`) or those render read (`capture`). It holds no timestamp
-or absolute path, so identical inputs and Autoform produce identical files.
+`templates/` folder (in `links/` too), or one `mkdocs.yml`'s `exclude_docs`
+leaves out as a whole ([the site page](site.md#files-render-writes)), as one
+key, to a site URL (`published`), a repository URL (`linked`) or a reason
+(`omitted`), over the verified commit's files (`basis` `commit`) or those
+render read (`capture`). It holds no timestamp or absolute path, so identical
+inputs and Autoform produce identical files.
 Render reads the blueprint and the Lean sources once each; an edit saved during
 a render waits for the next one. Under `--review`, an article or cited passage
 edited during extraction fails the render instead
