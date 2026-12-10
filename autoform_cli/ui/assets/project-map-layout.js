@@ -436,7 +436,8 @@
         else kept.push(route);
       });
       if (!gone.size) return routes;
-      edges = edges.filter(function (edge) { return !gone.has(edge[0] + "\u0000" + edge[1]); });
+      // Either way round, so each pass drops at least one link.
+      edges = edges.filter(function (edge) { return !gone.has(edge[0] + "\u0000" + edge[1]) && !gone.has(edge[1] + "\u0000" + edge[0]); });
     }
   }
   function crowds(p, q, unit) {
