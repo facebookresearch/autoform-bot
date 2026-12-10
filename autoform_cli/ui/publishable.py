@@ -242,6 +242,181 @@ def publishable_article(text: str) -> tuple[str, tuple[str, ...], tuple[str, ...
     return visible, tuple(dict.fromkeys(errors)), notation
 
 
+#: What stands for a formula, and for code, in the text :class:`_Layout` reads.
+_FORMULA, _CODE = "\x00", "\x01"
+#: A line CommonMark lets interrupt a paragraph to start a list, which the
+#: site's converter leaves in the paragraph: a bullet with content, or ``1.``.
+_GLUED_ITEM = re.compile(r" {0,3}(?:[-*+]|1\.)[ \t]+\S")
+
+
+def layout_warnings(text: str, pieces: Iterable[str]) -> tuple[str, ...]:
+    """What the site prints otherwise than an editor such as Obsidian shows
+    it, read from its converter's HTML of ``pieces``, the Markdown it
+    publishes of the file ``text``, in order: a display formula folded into
+    the text around it, a list glued to the line above it, and a numbered
+    list that does not start at 1, which the site numbers from 1. One warning
+    for each, naming the lines of ``text`` where it is found; none stops
+    render."""
+
+    folded: list[tuple[str, re.Pattern[str]]] = []
+    untypeset: list[tuple[str, re.Pattern[str]]] = []
+    glued: list[re.Pattern[str]] = []
+    starts: list[tuple[str, re.Pattern[str]]] = []
+    for markdown in pieces:
+        reading = _Layout()
+        reading.feed(_rendered_article(markdown)[0])
+        reading.close()
+        printed = reading.text
+        displays: list[tuple[int, str, re.Pattern[str], bool]] = []
+        # A $ on either side of a formula: an inline one inside a display's $$.
+        for match in re.finditer(re.escape(f"${_FORMULA}$"), reading.text):
+            tex = reading.formulas[reading.text.count(_FORMULA, 0, match.start() + 2) - 1]
+            tex = tex.strip().removeprefix("\\(").removesuffix("\\)").strip()
+            pattern = re.compile(r"\$\$\s*" + re.escape(tex.splitlines()[0][:30] if tex else ""))
+            displays.append((match.start(), f"$${tex}$$", pattern, False))
+            printed = printed[: match.start()] + "   " + printed[match.end() :]
+        # $$ in what the page prints: a display it never typeset.
+        marks = [match.start() for match in re.finditer(re.escape("$$"), printed)]
+        for opening, closing in zip(marks[::2], [*marks[1::2], len(printed)]):
+            between = printed[opening + 2 : closing]
+            shown = " ".join(between.replace(_FORMULA, " ").replace(_CODE, " ").split())
+            displays.append((opening, f"$$ {shown} $$", _written(between), True))
+        for _at, quote, pattern, never in sorted(displays, key=lambda display: display[0]):
+            (untypeset if never else folded).append((quote, pattern))
+        for paragraph in reading.paragraphs:
+            lines = paragraph.splitlines()[1:]
+            glued.extend(
+                re.compile(r"^[ \t>]*" + _written(line.lstrip()).pattern) for line in lines if _GLUED_ITEM.match(line)
+            )
+        for start, item in reading.starts:
+            pattern = re.compile(rf"(?<![^\s>]){re.escape(start)}\.[ \t]+" + _written(item).pattern)
+            starts.append((str(int(start)), pattern))
+    # A $$ the page prints only because it is escaped, as \$\$, or in code is no display.
+    if any(re.search(r"(?<!\\)\$\$", INLINE_CODE.sub("", line)) for line in content_lines(text)):
+        folded.extend(untypeset)
+    warnings: list[str] = []
+    if folded:
+        named = list(dict.fromkeys(quote for quote, _pattern in folded))
+        quoted = ", ".join(quote if len(quote) <= 40 else quote[:37] + "..." for quote in named[:3])
+        warnings.append(
+            _lines_in_order(text, [pattern for _quote, pattern in folded])
+            + f"display formulas print as text: {quoted}{f' and {len(named) - 3} more' if len(named) > 3 else ''}; "
+            + "the site typesets $$...$$ only as a block of its own, so give each a blank line above and below, "
+            + "with nothing else on its $$ lines, indented as its list item's text when in one"
+        )
+    if glued:
+        warnings.append(
+            _lines_in_order(text, glued)
+            + "a list directly under a line of text prints as that paragraph's text, markers included; "
+            + "put a blank line above the list"
+        )
+    if starts:
+        numbers = ", ".join(dict.fromkeys(number for number, _pattern in starts))
+        warnings.append(
+            _lines_in_order(text, [pattern for _number, pattern in starts])
+            + f"numbered lists that start at {numbers} are numbered from 1 on the site; number each from 1"
+        )
+    return tuple(warnings)
+
+
+def _lines_in_order(text: str, patterns: list[re.Pattern[str]]) -> str:
+    """A ``line N: `` or ``lines N, M: `` prefix naming, for each of
+    ``patterns`` in turn, the first line of ``text`` outside code and
+    comments that it matches, at or after the line the one before matched;
+    empty when none matches."""
+
+    lines = content_lines(text)
+    numbers: list[int] = []
+    at = 0
+    for pattern in patterns:
+        found = next((index for index in range(at, len(lines)) if pattern.search(lines[index])), None)
+        if found is not None:
+            numbers.append(found + 1)
+            at = found
+    shown = [str(number) for number in sorted(set(numbers))]
+    return f"{'line' if len(shown) == 1 else 'lines'} {', '.join(shown)}: " if shown else ""
+
+
+def _written(shown: str) -> re.Pattern[str]:
+    """A pattern for the line that prints as the first line of ``shown``,
+    with the emphasis, link and escape markup the site drops around its
+    characters, and any formula or code where :class:`_Layout` marks one."""
+
+    first = next((line for line in shown.splitlines() if line.strip()), "")
+    pieces = [
+        r"\s+" if character == " " else ".+?" if character in _FORMULA + _CODE else re.escape(character)
+        for character in " ".join(first.split())[:30]
+    ]
+    return re.compile(_MARKUP + _MARKUP.join(pieces))
+
+
+#: The markup around a character that the site prints without.
+_MARKUP = r"(?:\]\([^)\n]*\)|[\\*_`~\[\]])*"
+
+
+class _Layout(HTMLParser):
+    """What the site's converter prints of a text, with :data:`_FORMULA` for
+    each formula MathJax reads and :data:`_CODE` for each piece of code: the
+    whole text, each paragraph's, and each numbered list that does not start
+    at 1, with the text of its first item."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.text = ""
+        #: The TeX of each formula, in order.
+        self.formulas: list[str] = []
+        self.paragraphs: list[str] = []
+        self.starts: list[tuple[str, str]] = []
+        self._formula: list[str] = []
+        self._code: list[str] = []
+        self._paragraph: str | None = None
+        #: The numbered list whose first item is being read: its start, and the item's text so far.
+        self._list: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._formula:
+            self._formula.append(tag)
+        elif FORMULA_CLASS in (dict(attrs).get("class") or "").split():
+            self._formula.append(tag)
+            self.formulas.append("")
+            self._add(_FORMULA)
+        elif self._code or tag in {"code", "pre"}:
+            if not self._code:
+                self._add(_CODE)
+            self._code.append(tag)
+        elif tag == "p":
+            self._paragraph = ""
+        elif tag == "ol" and self._list is None:
+            start = dict(attrs).get("start") or "1"
+            if start.isdigit() and int(start) != 1:
+                self._list = [start, ""]
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._formula:
+            del self._formula[len(self._formula) - 1 - self._formula[::-1].index(tag) :]
+        elif tag in self._code:
+            del self._code[len(self._code) - 1 - self._code[::-1].index(tag) :]
+        elif tag == "p" and self._paragraph is not None:
+            self.paragraphs.append(self._paragraph)
+            self._paragraph = None
+        elif tag in {"li", "ol"} and self._list is not None:
+            self.starts.append((self._list[0], self._list[1]))
+            self._list = None
+
+    def handle_data(self, data: str) -> None:
+        if self._formula:
+            self.formulas[-1] += data
+        elif not self._code:
+            self._add(data)
+
+    def _add(self, data: str) -> None:
+        self.text += data
+        if self._paragraph is not None:
+            self._paragraph += data
+        if self._list is not None:
+            self._list[1] += data
+
+
 def _open_fence_line(text: str, opener: str, *, page: bool) -> int | None:
     """The line of the file ``text`` that opens the fence ``opener`` left open.
 
@@ -493,6 +668,9 @@ class _SiteConverter:
             return okay
 
         fences.handle_attrs = braced  # type: ignore[attr-defined]
+        # The site numbers every list from 1; the start it ignores is marked
+        # here, for layout_warnings, and changes nothing else.
+        parser.parser.blockprocessors["olist"].LAZY_OL = False  # type: ignore[attr-defined]
 
 
 @lru_cache(maxsize=1)
