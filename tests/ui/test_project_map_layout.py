@@ -195,6 +195,7 @@ def test_every_part_at_every_depth_keeps_room_for_what_it_holds() -> None:
         edges, results: own, result_edges: resultEdges, boundary_edges: []}, children};
     }
     const regions = Array.from({length: 5}, (_, k) => make('r' + k, 1));
+    let layered = 0;
     for (const stage of [DESKTOP, PHONE]) {
       const top = L.packLevels({regions: regions.map(r => r.summary), region_edges: []}, stage);
       const queue = regions.map(r => [r, top.boxes[r.summary.id]]);
@@ -206,6 +207,13 @@ def test_every_part_at_every_depth_keeps_room_for_what_it_holds() -> None:
         // Fitted to the stage, a part always shows its own label.
         assert(L.placeLabels({[node.summary.id]: box}, L.fitCamera(box, stage), stage).length === 1, node.summary.id);
         const kids = L.packPart(node.data, box, stage);
+        // Its children, in layers or strips, never overlap and stay in its content; its links at rest stay in its box.
+        disjoint(kids);
+        for (const kid of Object.values(kids)) assert(inside(kid, content), node.summary.id);
+        for (const route of kids.$routes || []) {
+          for (let k = 0; k < route.points.length; k += 2) assert(inside({x: route.points[k], y: route.points[k + 1], w: 0, h: 0}, box), node.summary.id);
+        }
+        if (Object.values(kids).some(kid => kid.layer !== undefined)) layered++;
         const own = kids[node.summary.id + '#results'];
         if (own) {
           assert(own.w > 0 && own.h > 0);
@@ -217,6 +225,8 @@ def test_every_part_at_every_depth_keeps_room_for_what_it_holds() -> None:
       }
       assert(parts > 1000 && cards > 1000, parts + ' ' + cards);
     }
+    // Each part's children are chained, so many of them form layers.
+    assert(layered > 100, layered);
     """)
 
 
@@ -289,38 +299,99 @@ def test_a_parts_children_keep_the_heaviest_links_as_a_dag() -> None:
     assert.deepEqual(cycle.find(e => e[0] === 'b'), ['b', 'a', 6, 1]);
     // Links outside the ids, to itself or of no weight are ignored.
     assert.deepEqual(L.partDag(ids, [['a', 'z', 3, 0], ['a', 'a', 3, 0], ['b', 'a', 0, 0]]), []);
+    // A pair linked both ways as heavily keeps one side, the one used by the later id.
+    assert.deepEqual(keys(L.partDag(ids, [['a', 'b', 3, 0], ['b', 'a', 3, 0]])), ['a>b']);
+    // A cycle found past a branch already walked loses only its own lightest link: a uses d, which keeps its place.
+    assert.deepEqual(keys(L.partDag(ids, [['a', 'd', 1, 0], ['d', 'b', 3, 0], ['c', 'b', 4, 0], ['b', 'c', 12, 0],
+      ['c', 'd', 1, 0]])), ['b>d', 'c>b', 'd>a']);
     """)
 
 
 def test_linked_children_sit_in_layers_below_what_they_use() -> None:
     _run(r"""
-    for (const stage of [DESKTOP, PHONE]) {
-      const parent = {x: 0, y: 0, w: stage.w, h: stage.h, unit: 1, band: 52, depth: 1};
-      // A hub every child uses, a chain under it, and a cross link: links in both directions, and one too light to keep.
-      const children = sizes(16, 120).map((results, k) => summary('c' + k, results));
-      const edges = [];
-      for (let k = 1; k < 16; k++) edges.push(['c' + k, 'c0', 20 + k, 2]);
-      edges.push(['c2', 'c1', 15, 0], ['c3', 'c2', 12, 1], ['c1', 'c2', 1, 0], ['c9', 'c4', 0, 9], ['c9', 'c5', 1, 0]);
-      const part = {part: summary('p', 1000), children, edges, results: [{id: 'p/own'}],
-        boundary_edges: [['p/own', 'p/c3/x', 4, 0]], outside: [['p/c3/x', 'x', ['p', 'p/c3']]]};
-      const kids = L.packPart(part, parent, stage), content = L.contentOf(parent), dag = L.partDag(Object.keys(kids),
-        edges);
+    const WIDE = {w: 1440, h: 900}, parentOf = stage => ({x: 0, y: 0, w: stage.w, h: stage.h, unit: 1, band: 52, depth: 1});
+    // A hub every child uses, a chain under it, and a cross link: links in both directions, and one too light to keep.
+    // The part's own results use c3.
+    const children = sizes(16, 120).map((results, k) => summary('c' + k, results));
+    const edges = [];
+    for (let k = 1; k < 16; k++) edges.push(['c' + k, 'c0', 20 + k, 2]);
+    edges.push(['c2', 'c1', 15, 0], ['c3', 'c2', 12, 1], ['c1', 'c2', 1, 0], ['c9', 'c4', 0, 9], ['c9', 'c5', 1, 0]);
+    const part = {part: summary('p', 1000), children, edges, results: [{id: 'p/own'}],
+      boundary_edges: [['p/own', 'c3/x', 4, 0]], outside: [['c3/x', 'x', ['p', 'c3']]]};
+    for (const stage of [WIDE, PHONE]) {
+      const parent = parentOf(stage), kids = L.packPart(part, parent, stage), content = L.contentOf(parent);
+      const dag = L.partDag(Object.keys(kids), edges.concat([['p#results', 'c3', 4, 0]]));
       assert.equal(Object.keys(kids).length, 17);
-      for (const box of Object.values(kids)) { assert(inside(box, content)); assert.equal(box.axis, 'rows'); }
+      for (const box of Object.values(kids)) { assert(inside(box, content)); assert.equal(box.axis, 'rows'); assert(box.layer >= 0); }
       disjoint(kids);
-      // Every box has one size, and each kept link runs down from a row above.
+      // Every box has one size, and each kept link runs down, from a box in a row above to one below it.
       assert.equal(new Set(Object.values(kids).map(b => b.w.toFixed(3) + 'x' + b.h.toFixed(3))).size, 1);
-      for (const [user, used] of dag) assert(kids[user].row > kids[used].row, user + ' ' + used);
+      for (const [user, used] of dag) assert(kids[user].row > kids[used].row && kids[user].y >= kids[used].y + kids[used].h, user + ' ' + used);
       assert.equal(kids.c0.row, 0);
-      // The routes are the kept links, through the gaps; the hub's routes leave it from one port, as one trunk.
+      // The routes are the kept links, the own results' among them, through the gaps and inside the part's box.
       const routes = kids.$routes;
       assert.deepEqual(routes.map(r => r.from + '>' + r.to).sort(), dag.map(e => e[1] + '>' + e[0]).sort());
+      assert(routes.some(r => r.from === 'c3' && r.to === 'p#results'));
       assert(!routes.some(r => r.from === 'c5' && r.to === 'c9'));
       checkRoutes(routes, kids);
+      for (const route of routes) {
+        for (let k = 0; k < route.points.length; k += 2) assert(inside({x: route.points[k], y: route.points[k + 1], w: 0, h: 0}, parent));
+      }
+      // The hub's routes leave from one port, in the middle of its foot, and run along one lane: a trunk.
       const hub = routes.filter(r => r.from === 'c0');
       assert(hub.length >= 10 && new Set(hub.map(r => r.points[0] + ',' + r.points[1])).size === 1);
+      assert(Math.abs(hub[0].points[0] - kids.c0.x - kids.c0.w / 2) < EPS);
+      assert.equal(new Set(hub.map(r => r.points[3].toFixed(6))).size, 1);
+      // Rows sit a quarter step apart, so the middle of a gap in one row is never the middle of a box in the next.
+      const rows = [], unit = kids.c0.unit;
+      for (const box of Object.values(kids)) (rows[box.row] = rows[box.row] || []).push(box);
+      rows.forEach(row => row.sort((a, b) => a.x - b.x));
+      for (let r = 0; r + 1 < rows.length; r++) for (const [a, b] of [[rows[r], rows[r + 1]], [rows[r + 1], rows[r]]]) {
+        for (let k = 0; k + 1 < a.length; k++) {
+          const gap = (a[k].x + a[k].w + a[k + 1].x) / 2;
+          for (const box of b) assert(Math.abs(gap - box.x - box.w / 2) > 5 * unit, r + ' ' + k);
+        }
+      }
+    }
+    // On a phone the boxes are small, so the part opens closer in, centred on its layers rather than at their left.
+    const phone = parentOf(PHONE), small = L.packPart(part, phone, PHONE), camera = L.focusCamera(phone, small, PHONE);
+    let lo = Infinity, hi = -Infinity;
+    for (const box of Object.values(small)) { lo = Math.min(lo, box.x); hi = Math.max(hi, box.x + box.w); }
+    assert(camera.z > L.fitCamera(L.contentOf(phone), PHONE).z);
+    assert(Math.abs(camera.x + PHONE.w / 2 / camera.z - (lo + hi) / 2) < EPS);
+    // A child sits under what it uses: d, using a, sits on a's side of c, which uses b.
+    const bary = L.packPart({part: summary('b', 20), children: ['a', 'b', 'c', 'd'].map(id => summary(id, 5)),
+      edges: [['c', 'b', 1, 0], ['d', 'a', 1, 0]]}, parentOf(DESKTOP), DESKTOP);
+    assert(bary.c.row > bary.b.row && bary.d.row > bary.a.row);
+    assert.equal(bary.d.x < bary.c.x, bary.a.x < bary.b.x);
+    // Where every shape reads, boxes are about ASPECT times as wide as tall, and the rows start at the content's top:
+    // four chained children make a column.
+    const four = children.slice(0, 4), column = L.packPart({part: summary('f', 1000), children: four,
+      edges: four.slice(1).map((c, k) => [c.id, four[k].id, 1, 0])}, parentOf(DESKTOP), DESKTOP);
+    assert(column.c0.w / column.c0.h > 1.4 && column.c0.w / column.c0.h < 1.8, JSON.stringify(column.c0));
+    assert(Math.abs(column.c0.y - L.contentOf(parentOf(DESKTOP)).y) < EPS);
+    // A link from the top row to the bottom one passes the rows of one box between, just past their ends, inside the
+    // part's box.
+    const skip = L.packPart({part: summary('s', 100), children: ['a', 'b', 'x', 'y', 'z'].map(id => summary(id, 5)),
+      edges: [['x', 'a', 5, 0], ['y', 'x', 5, 0], ['z', 'y', 5, 0], ['z', 'b', 4, 0]]}, parentOf(WIDE), WIDE);
+    assert.deepEqual([skip.a.row, skip.x.row, skip.y.row, skip.z.row], [0, 1, 2, 3]);
+    checkRoutes(skip.$routes, skip);
+    for (const route of skip.$routes) {
+      for (let k = 0; k < route.points.length; k += 2) assert(inside({x: route.points[k], y: route.points[k + 1], w: 0, h: 0}, parentOf(WIDE)));
+    }
+    """)
+
+
+def test_layers_give_way_to_strips_where_they_would_not_help() -> None:
+    _run(r"""
+    const parentOf = stage => ({x: 0, y: 0, w: stage.w, h: stage.h, unit: 1, band: 52, depth: 1});
+    const strips = boxes => Object.values(boxes).every(box => box.layer === undefined);
+    const children = sizes(16, 120).map((results, k) => summary('c' + k, results));
+    for (const stage of [DESKTOP, PHONE]) {
+      const parent = parentOf(stage);
       // Children with no link between them stay strips by their size, with no routes.
       const flat = L.packPart({part: summary('q', 1000), children, edges: []}, parent, stage);
+      assert(strips(flat));
       assert.equal(flat.$routes.length, 0);
       assert(new Set(Object.values(flat).map(b => b.w.toFixed(3) + 'x' + b.h.toFixed(3))).size > 1);
       // Links that reach fewer than half the children, or fewer than four children, leave the strips as they were and
@@ -335,6 +406,38 @@ def test_linked_children_sit_in_layers_below_what_they_use() -> None:
         checkRoutes(sparse.$routes, sparse);
       }
     }
+    const desk = parentOf(DESKTOP), content = L.contentOf(desk);
+    // So do layers whose boxes would read worse than strips: sixteen children all using one, four layers deep, at 900
+    // by 780.
+    const edges = children.slice(1).map((child, k) => [child.id, 'c0', 21 + k, 2]);
+    edges.push(['c2', 'c1', 15, 0], ['c3', 'c2', 12, 1], ['c9', 'c4', 0, 9]);
+    const hub = L.packPart({part: summary('p', 1000), children, edges}, desk, DESKTOP);
+    assert(strips(hub));
+    disjoint(hub);
+    checkRoutes(hub.$routes, hub);
+    // And layers with no room for their rows: a chain of thirty in a wide, short box.
+    const short = {x: 0, y: 0, w: 1400, h: 190, unit: 1, band: 52, depth: 1};
+    const chain = Array.from({length: 30}, (_, k) => summary('k' + k, 5));
+    const long = L.packPart({part: summary('l', 150), children: chain, edges: chain.slice(1).map((c, k) => [c.id, chain[k].id, 1, 0])},
+      short, DESKTOP);
+    assert(strips(long));
+    disjoint(long);
+    for (const box of Object.values(long)) assert(inside(box, L.contentOf(short)));
+    // And layers whose own-results box would hold its cards smaller: four chained children form layers beside one result
+    // of the part's own, not beside forty.
+    const four = children.slice(0, 4), chained = four.slice(1).map((c, k) => [c.id, four[k].id, 1, 0]);
+    const withOwn = count => L.packPart({part: summary('o', 1000), children: four, edges: chained,
+      results: Array.from({length: count}, (_, k) => ({id: 'o/r' + k}))}, desk, DESKTOP);
+    assert(Object.values(withOwn(1)).every(box => box.layer !== undefined));
+    assert(strips(withOwn(40)));
+    // Links only between the part's own results and its children leave the strips, and are routed through their gaps.
+    const six = children.slice(0, 6);
+    const ownOnly = L.packPart({part: summary('t', 1000), children: six, edges: [], results: [{id: 't/own'}],
+      boundary_edges: six.slice(0, 4).map(c => ['t/own', c.id + '/x', 3, 0]),
+      outside: six.slice(0, 4).map(c => [c.id + '/x', 'x', ['t', c.id]])}, desk, DESKTOP);
+    assert(strips(ownOnly));
+    assert(ownOnly.$routes.length >= 3 && ownOnly.$routes.every(r => r.to === 't#results'));
+    for (const box of Object.values(ownOnly)) assert(inside(box, content));
     """)
 
 

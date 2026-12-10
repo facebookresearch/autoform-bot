@@ -251,7 +251,8 @@
   // (reachable through kept links) goes. What is left is a DAG.
   var DAG_IN = 3, DAG_SHARE = 0.25;
   // The fewest children laid out in layers; fewer, or ones the kept links between them mostly leave out, keep their
-  // strips, as do layers whose boxes would read worse than LAYERS_READ of the strips' middle box.
+  // strips, as do layers whose boxes would read worse than LAYERS_READ of the strips' middle box, or whose own-results
+  // box would show its cards smaller than LAYERS_READ of their size in strips.
   var LAYERS_FROM = 4, LAYERS_READ = 0.9;
   function partDag(ids, edges) {
     var alive = new Set(ids), sums = new Map();
@@ -319,11 +320,12 @@
   // A part's children in layers, as the result view lays out results: a child sits in a row below the children it keeps
   // links from, so the at-rest links (partDag) run down. Each layer takes rows of its own, at most `cols` boxes wide,
   // its boxes ordered under the boxes they use (barycentres), and every box has one size, the one that reads best in
-  // content; null when no number of columns leaves the rows any height. The rows start at the content's top and centre
-  // across it, every other one an eighth of a step to the left and the rest as far right, so the middle of a gap in
-  // one row never lines up with the middle of a box in the next, where a route down the gap and a route into the box
-  // would read as one line. Boxes are shaped as packOrdered shapes them and carry their layer, so the rest of the map
-  // treats them alike and knows them. The routes' margin is the content's, inside the part's box.
+  // content, nearest ASPECT times as wide as it is tall where several read alike; null when no number of columns leaves
+  // the rows any height. The rows start at the content's top and centre across it, every other one an eighth of a step
+  // to the left and the rest as far right, so the middle of a gap in one row never lines up with the middle of a box in
+  // the next, where a route down the gap and a route into the box would read as one line. Boxes are shaped as
+  // packOrdered shapes them and carry their layer, so the rest of the map treats them alike and knows them. The routes'
+  // margin is the content's, inside the part's box.
   function packLayered(order, dag, titles, content, unit) {
     var layer = new Map(order.map(function (id) { return [id, 0]; })), uses = new Map();
     dag.forEach(function (edge) { (uses.get(edge[0]) || uses.set(edge[0], []).get(edge[0])).push(edge[1]); });
@@ -340,7 +342,7 @@
       var extra = rows > 1 ? 0.25 : 0;
       var w = (content.w - (cols - 1 + extra) * gapX) / (cols + extra), h = (content.h - (rows - 1) * gapY) / rows;
       if (w <= 0 || h <= 0) continue;
-      var score = Math.min(w / (MIN_W * unit), h / (MIN_H * unit), 1) + 1e-3 * Math.min(w / h, h / w);
+      var score = Math.min(w / (MIN_W * unit), h / (MIN_H * unit), 1) + 1e-3 * Math.min(w / h / ASPECT, ASPECT * h / w);
       if (!best || score > best.score + 1e-9) best = {cols: cols, rows: rows, w: w, h: h, score: score};
     }
     if (!best) return null;
@@ -588,9 +590,9 @@
       leg(route, hSegments, c, x, bx, corridorWidth(c), {h: c, from: x, to: bx});
     });
     // Lanes: greedy interval colouring per corridor, centred in it. With area.trunks, the legs of routes from one box
-    // share a lane, so a box used by many draws one trunk that branches to each user rather than a lane for each. A crowded corridor can't keep every lane a few
-    // pixels apart, so the `rest` routes take their lanes first and get slots spread across the corridor; the others
-    // fill the slots between.
+    // share a lane, so a box used by many draws one trunk that branches to each user rather than a lane for each. A
+    // crowded corridor can't keep every lane a few pixels apart, so the `rest` routes take their lanes first and get
+    // slots spread across the corridor; the others fill the slots between.
     function lanes(map) {
       map.forEach(function (entry) {
         var tracks = [], resting = 0;

@@ -896,9 +896,14 @@ def test_a_chapters_linked_sections_show_their_heaviest_links_at_rest(tmp_path: 
     project_map.write_project_map(path, project_map.build_project_map(_sectioned(((3, 3, 3, 3, 3),)), relations))
     _walk(tmp_path, _PICKED_ARROWS + r"""
       await wait(30);
-      const routes = () => $$('path[data-key^="proute:"]').filter(path => !path.closest('.pm-ghost'))
-        .map(path => path.dataset.key + (path.getAttribute('class').includes('pm-dimmed') ? ' faint' : '')).sort();
+      // A faint link is drawn pale, with a pale head, so a trunk's paths, which share pixels, never add up darker.
+      const routes = () => $$('path[data-key^="proute:"]').filter(path => !path.closest('.pm-ghost')).map(path => {
+        const faint = path.getAttribute('class').includes('pm-dimmed');
+        assert.strictEqual(path.getAttribute('marker-end'), faint ? 'url(#pm-arrow-faint)' : 'url(#pm-arrow)');
+        return path.dataset.key + (faint ? ' faint' : '');
+      }).sort();
       assert(tile('c0/s0') && tile('c0/s4'), 'the chapter is open');
+      assert($('.pm-edge-key').textContent.includes('the parts a part uses most, to it'));
       assert.deepStrictEqual(routes(), ['proute:c0/s0>c0/s1', 'proute:c0/s0>c0/s2', 'proute:c0/s0>c0/s4', 'proute:c0/s1>c0/s3']);
       // What a section uses sits in a row above it.
       assert(box('c0/s0').y + box('c0/s0').h < box('c0/s1').y && box('c0/s1').y + box('c0/s1').h < box('c0/s3').y);

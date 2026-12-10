@@ -402,8 +402,9 @@
   var canvas = svg("svg", {role: "application", "aria-label": "Map of the whole project. Drag, scroll or use the arrow keys to move; Control or Command with scroll, or plus and minus, to zoom."});
   canvas.setAttribute("tabindex", "0");
   var defs = svg("defs");
-  // Markers do not inherit the colour of the line that uses them, so a highlighted route has its own.
-  defs.innerHTML = ["pm-arrow", "pm-arrow-on"].map(function (id) {
+  // Markers do not inherit the colour of the line that uses them, so a highlighted route has its own, as does a faint
+  // one.
+  defs.innerHTML = ["pm-arrow", "pm-arrow-on", "pm-arrow-faint"].map(function (id) {
     return '<marker id="' + id + '" class="' + id + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,1 L10,5 L0,9 z"/></marker>';
   }).join("");
   // Labels draw last. A picked part's arrows to its neighbours cross other boxes, so they draw above everything but
@@ -808,8 +809,8 @@
     return titleOf(route.to) + " uses " + titleOf(route.from) + ": " + num(main) + (main === 1 ? " link" : " links") +
       (route.both ? "; " + titleOf(route.from) + " uses " + titleOf(route.to) + ": " + num(back) + (back === 1 ? " link" : " links") : "");
   }
-  // The arrows of the picked part, or of the part a second click opened, the only links the map draws between parts,
-  // so the overview stays quiet until a reader asks: straight to each neighbour the map has a box for, in from what it
+  // The arrows of the picked part, or of the part a second click opened, every link it has between parts where the map
+  // draws only a few at rest (drawPartRoutes): straight to each neighbour the map has a box for, in from what it
   // builds on, out to what uses it, thicker for more results. Dots flow along each from what is used to what uses it.
   // A pair linked both ways gets two arrows, kept apart. A part inside a closed tile shows only as that tile, on the
   // stage or off it, so its arrows end there: the arrows that end on one tile become one, and one whose ends both fall
@@ -1040,9 +1041,10 @@
     return shown > 0;
   }
   // The links an open part's children show at rest, the few the layout keeps of the many between them (partDag), each
-  // from a child to what uses it, thicker for more results. The part a reader picks, or opens with a second click,
-  // draws its own arrows instead (drawLinks), so its links here go and the others stay faint behind; a selected result
-  // shows its own links, so none show here.
+  // from a child to what uses it, thicker for more links. The part a reader picks, or opens with a second click,
+  // draws its own arrows instead (drawLinks), so its links here go and the others stay faint behind, drawn in a pale
+  // colour rather than translucent, since the paths of a trunk share pixels and would add up; a selected result shows
+  // its own links, so none show here. partDag keeps one side of a pair linked both ways, so each has one head.
   function drawPartRoutes(record) {
     if (state.selected) return;
     var most = record.routes.reduce(function (top, route) { return Math.max(top, route.weight); }, 1);
@@ -1053,8 +1055,7 @@
       var path = keep(cardRouteLayer, "proute:" + route.from + ">" + route.to, "path", {
         d: routePath(route.points, route.radius),
         class: "pm-route pm-part-route" + (route.kind === "proof" ? " pm-proof" : "") + (own ? " pm-dimmed" : ""),
-        "stroke-width": (1 + 2 * Math.sqrt(route.weight / most)).toFixed(2), "marker-end": arrow(false),
-        "marker-start": route.both ? arrow(false) : "none"});
+        "stroke-width": (1 + 2 * Math.sqrt(route.weight / most)).toFixed(2), "marker-end": own ? "url(#pm-arrow-faint)" : arrow(false)});
       setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf));
     });
   }
@@ -1962,7 +1963,7 @@
     // The links the map draws: a picked part's arrows to its neighbours, the routes between a part's parts, and those
     // between its results.
     var key = el("div", "pm-edge-key");
-    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route pm-part-route", 2, "a part, to the parts that use it most"],
+    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route pm-part-route", 2, "the parts a part uses most, to it"],
       ["pm-route", 1.25, "a result, to what uses it"], ["pm-route pm-proof", 1.25, "used only in proofs"],
       ["pm-route pm-involved pm-implied", 1.25, "implied by other links"]].forEach(function (row) {
       var item = el("span"), sample = svg("svg", {width: 30, height: 10, "aria-hidden": "true"});
