@@ -214,7 +214,7 @@ def test_two_articles_at_one_url_are_both_published_with_a_warning(tmp_path: Pat
 
     assert warnings == [
         (
-            "roadmap/README.md: MkDocs builds it at roadmap/index.html, as it builds roadmap/index.md, and keeps one of "
+            "roadmap/README.md: MkDocs builds it at wiki/index.html, as it builds roadmap/index.md, and keeps one of "
             "them, so its strict build fails; rename one"
         )
     ]

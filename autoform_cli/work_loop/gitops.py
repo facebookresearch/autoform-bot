@@ -17,11 +17,21 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .. import lean_probe
+from . import workspace
 
 # A hunk header of `git diff -U0`: the new side's first line and line count.
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 _GITHUB_URL = re.compile(r"(?:github\.com[:/])([^/:\s]+)/([^/\s]+?)(?:\.git)?/?$")
 BASE_REF_PREFIX = "refs/autoform-work/base/"
+# Settings every Git call of the loop's overrides. A worker's worktree shares the checkout's Git directory,
+# so a hook or a filesystem monitor left there by an agent, or by the code a check builds, would run inside
+# the loop's own calls, which carry the operator's credentials. `/dev/null` is not a directory, so no hook is
+# ever found there, and nothing can turn it into one.
+SAFE_GIT_OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+
+# The repository settings a run of an agent or of the checks must leave alone, read around each of them: a
+# changed one can make a later Git call of the loop's run a program or send a credential elsewhere.
+_WATCHED_SETTINGS = ("config", "info")
 
 
 class GitError(RuntimeError):
@@ -55,6 +65,44 @@ def run_command(
     return result
 
 
+#: Where a worktree's Git directories really are, recorded when it is made. A later call takes them from
+#: here rather than from the worktree's `.git` file, which the code a check builds can rewrite.
+_PINNED: dict[str, dict[str, str]] = {}
+
+
+def pin_worktree(path: Path) -> dict[str, str]:
+    """Record ``path``'s Git directories and return them as Git's own variables.
+
+    A worktree's `.git` is a file naming its Git directory, and that directory names the common one. Both
+    are writable by whatever runs in the worktree, so a later call of the loop's — which carries the
+    operator's credentials — could be pointed at a repository someone else wrote. Every call below in a
+    pinned worktree names the directories recorded here instead.
+    """
+
+    found: dict[str, str] = {}
+    gitdir = git(path, "rev-parse", "--absolute-git-dir", check=False)
+    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+    if gitdir.returncode == 0 and gitdir.stdout.strip():
+        found["GIT_DIR"] = gitdir.stdout.strip()
+    if common.returncode == 0 and common.stdout.strip():
+        found["GIT_COMMON_DIR"] = common.stdout.strip()
+    if found:
+        found["GIT_WORK_TREE"] = str(path.resolve())
+        _PINNED[str(path.resolve())] = found
+    return found
+
+
+def pinned_env(cwd: Path | None, env: Mapping[str, str] | None) -> dict[str, str] | None:
+    """``env`` with the recorded Git directories of ``cwd``, if it is a pinned worktree."""
+
+    if cwd is None:
+        return None if env is None else dict(env)
+    found = _PINNED.get(str(Path(cwd).resolve()))
+    if not found:
+        return None if env is None else dict(env)
+    return {**(dict(os.environ) if env is None else dict(env)), **found}
+
+
 def git(
     cwd: Path | None,
     *args: str,
@@ -63,13 +111,14 @@ def git(
     env: Mapping[str, str] | None = None,
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run Git; ``check`` raises :class:`GitError` naming its output's tail."""
+    """Run Git with the loop's own safe settings (:data:`SAFE_GIT_OPTIONS`); ``check`` raises
+    :class:`GitError` naming its output's tail."""
 
     try:
         result = subprocess.run(
-            ["git", *args],
+            ["git", *SAFE_GIT_OPTIONS, *args],
             cwd=cwd,
-            env=None if env is None else dict(env),
+            env=pinned_env(cwd, env),
             input=input_text,
             text=True,
             errors="replace",
@@ -151,8 +200,18 @@ def set_writable(path: Path, writable: bool) -> None:
         target = path / name
         if not name or target.is_symlink() or not target.is_file():
             continue
-        mode = target.stat().st_mode
-        target.chmod((mode | 0o200) if writable else (mode & ~0o222))
+        # Through a handle opened without following a link: a file swapped for one meanwhile is skipped
+        # rather than followed. The directories above it are the worktree's own, which a run may write
+        # anyway, and this runs only after that run's descendants have been reaped.
+        try:
+            handle = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            mode = os.fstat(handle).st_mode
+            os.fchmod(handle, (mode | 0o200) if writable else (mode & ~0o222))
+        finally:
+            os.close(handle)
 
 
 def is_worktree_of(path: Path, checkout: Path) -> bool:
@@ -167,12 +226,14 @@ def ensure_worktree(checkout: Path, path: Path, start: str) -> Path:
     """A detached worktree of ``checkout`` at ``path``, created at ``start`` when it does not exist yet."""
 
     if is_worktree_of(path, checkout):
+        pin_worktree(path)
         return path
     if path.exists():
         raise GitError(f"{path} exists and is not a worktree of {checkout}; remove it or choose another --state-dir")
     path.parent.mkdir(parents=True, exist_ok=True)
     git(checkout, "worktree", "prune", check=False)
     git(checkout, "worktree", "add", "--quiet", "--detach", str(path), start, timeout=3600)
+    pin_worktree(path)
     return path
 
 
@@ -185,23 +246,30 @@ def reset_worktree(path: Path, commit: str) -> None:
     git(path, "clean", "-ffdxq", "-e", ".lake", timeout=3600)
 
 
-def _copy_tree(source: Path, target: Path) -> None:
-    """Copy a directory, sharing blocks where the filesystem can (reflink on Linux, clonefile on macOS)."""
+def _copy_tree(source: Path, target: Path, box: object | None = None) -> None:
+    """Copy a directory, sharing blocks where the filesystem can (reflink on Linux, clonefile on macOS).
+
+    With ``box``, a sandbox, the copy runs inside it: this writes into the worktree, which a check may
+    write too, so a link in the way can only ever name something that sandbox could already reach.
+    """
 
     if sys.platform == "darwin":
         command = ["cp", "-cR", str(source), str(target)]
     else:
         command = ["cp", "-a", "--reflink=auto", str(source), str(target)]
     try:
-        copied = run_command(command, timeout=7200).returncode == 0
+        argv = command if box is None else box.wrap(command, cwd=target.parent)  # type: ignore[attr-defined]
+        copied = run_command(argv, timeout=7200).returncode == 0
     except GitError:
         copied = False
-    if not copied:
+    if not copied and box is None:
         shutil.rmtree(target, ignore_errors=True)
         shutil.copytree(source, target, symlinks=True)
+    elif not copied:
+        raise GitError(f"could not copy {source} into {target} inside the sandbox")
 
 
-def prepare_lake(worktree: Path, checkout: Path) -> list[str]:
+def prepare_lake(worktree: Path, checkout: Path, box: object | None = None) -> list[str]:
     """Give a worktree its own copy of the checkout's Lake packages and build; return what it did.
 
     The copies share blocks with the checkout where the filesystem can (reflink on Linux, clonefile on
@@ -211,27 +279,38 @@ def prepare_lake(worktree: Path, checkout: Path) -> list[str]:
     """
 
     done: list[str] = []
+    copy = _copy_tree if box is None else (lambda source, target: _copy_tree(source, target, box))
     lake = worktree / ".lake"
+    # What a check or an agent could leave here is a link to somewhere else in the account, and the copies
+    # below remove and write whole directories: each of these is unlinked rather than followed.
+    for name, path in (("", lake), ("/build", lake / "build"), ("/packages", lake / "packages")):
+        if path.is_symlink():
+            path.unlink()
+            done.append(f"removed a linked .lake{name}")
     packages = lake / "packages"
     stamp = lake / "autoform-work-packages.json"
     source_packages = checkout / ".lake" / "packages"
     manifest = worktree / "lake-manifest.json"
     same = _same_file(manifest, checkout / "lake-manifest.json")
-    if packages.is_symlink():
-        packages.unlink()
-        done.append("removed a linked .lake/packages")
+    if lake.exists() and not lake.is_dir():
+        raise GitError(f"{lake} is not a directory")
     copied_for = stamp.read_bytes() if stamp.is_file() else None
     current = manifest.read_bytes() if manifest.is_file() else b""
     if same and source_packages.is_dir() and (not packages.exists() or copied_for != current):
         lake.mkdir(exist_ok=True)
+        if packages.is_symlink():
+            packages.unlink()
         shutil.rmtree(packages, ignore_errors=True)
-        _copy_tree(source_packages, packages)
+        copy(source_packages, packages)
+        stamp.unlink(missing_ok=True)
         stamp.write_bytes(current)
         done.append("copied the checkout's .lake/packages")
     build, source_build = lake / "build", checkout / ".lake" / "build"
+    if build.exists() and not build.is_dir():
+        raise GitError(f"{build} is not a directory")
     if not build.exists() and source_build.is_dir():
         lake.mkdir(exist_ok=True)
-        _copy_tree(source_build, build)
+        copy(source_build, build)
         done.append("copied the checkout's .lake/build")
     return done
 
@@ -305,8 +384,8 @@ def read_blob(path: Path, tree: str, name: str) -> str:
     """The text of ``name`` in ``tree``, decoded strictly: a source that is not UTF-8 is an error, not a guess."""
 
     try:
-        done = subprocess.run(["git", "cat-file", "blob", f"{tree}:{name}"], cwd=path, capture_output=True,
-                              timeout=600, check=False)
+        done = subprocess.run(["git", *SAFE_GIT_OPTIONS, "cat-file", "blob", f"{tree}:{name}"], cwd=path,
+                              env=pinned_env(path, None), capture_output=True, timeout=600, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise GitError(f"cannot read {name}: {error}") from error
     if done.returncode != 0:
@@ -315,6 +394,70 @@ def read_blob(path: Path, tree: str, name: str) -> str:
         return done.stdout.decode("utf-8")
     except UnicodeDecodeError as error:
         raise GitError(f"{name} is not UTF-8: {error}") from error
+
+
+def git_directories(worktree: Path) -> list[Path]:
+    """The Git directories a worktree's settings live in: its own, and the checkout's common one."""
+
+    found: list[Path] = []
+    for option in ("--absolute-git-dir", "--path-format=absolute"):
+        args = ["rev-parse", option] if option == "--absolute-git-dir" else ["rev-parse", option, "--git-common-dir"]
+        done = git(worktree, *args, check=False)
+        if done.returncode == 0 and done.stdout.strip():
+            found.append(Path(done.stdout.strip()))
+    return list(dict.fromkeys(found))
+
+
+def settings_snapshot(worktree: Path) -> dict[str, bytes | None]:
+    """The bytes of every settings file a run must leave alone: each Git directory's ``config``, the files
+    under its ``info``, and each linked worktree's ``config.worktree``. ``None`` where a file is absent, so
+    one that appears is noticed too."""
+
+    found: dict[str, bytes | None] = {}
+    for directory in git_directories(worktree):
+        places = [directory / "config", *sorted((directory / "info").glob("*")),
+                  *sorted(directory.glob("worktrees/*/config.worktree")),
+                  # What says where the repository is: a worktree's `.git` file, and the directory's own
+                  # `commondir` and `gitdir`. A rewritten one would send a later call elsewhere.
+                  worktree / ".git", directory / "commondir", directory / "gitdir"]
+        for path in places:
+            try:
+                found[str(path)] = path.read_bytes() if path.is_file() else None
+            except OSError:
+                found[str(path)] = None
+    return found
+
+
+def restore_settings(before: Mapping[str, bytes | None], repair: Path | None = None) -> list[str]:
+    """Put back every settings file of ``before`` that changed, and name those that had; a file that
+    appeared is removed.
+
+    A link found in place of one is removed, never written through: writing through it would put the
+    repository's settings in whatever file of the operator's it names. The one of these that lives where a
+    sandboxed run may write, a worktree's ``.git`` file, is not written by the loop at all; with ``repair``,
+    the checkout it belongs to, Git is asked to put it right from outside that directory instead.
+    """
+
+    changed: list[str] = []
+    for name, data in before.items():
+        path = Path(name)
+        try:
+            linked = path.is_symlink()
+            now = None if linked else (workspace.read_bytes(path) if path.is_file() else None)
+            if now == data and not linked:
+                continue
+            changed.append(f"{name} (a symbolic link)" if linked else name)
+            if linked:
+                path.unlink()
+            if data is None:
+                workspace.remove(path)
+            elif path.name == ".git" and repair is not None:
+                git(repair, "worktree", "repair", str(path.parent), check=False)
+            else:
+                workspace.write_bytes(path, data)
+        except (OSError, workspace.UnsafePath) as error:
+            changed.append(f"{name} ({error})")
+    return sorted(changed)
 
 
 def tree_of_worktree(path: Path) -> str:
@@ -342,8 +485,9 @@ def export_tree(repository: Path, commit: str, directory: str, destination: Path
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            data = subprocess.run(["git", "cat-file", "blob", blob], cwd=repository, capture_output=True,
-                                  timeout=600, check=True).stdout
+            data = subprocess.run(["git", *SAFE_GIT_OPTIONS, "cat-file", "blob", blob], cwd=repository,
+                                  env=pinned_env(repository, None), capture_output=True, timeout=600,
+                                  check=True).stdout
         except (OSError, subprocess.SubprocessError) as error:
             raise GitError(f"git cat-file {blob}: {error}") from error
         if mode == "120000":

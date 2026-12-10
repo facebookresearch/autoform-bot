@@ -196,7 +196,8 @@ def _publication(
                     kept_over[source] = (kept[name], name)
                 else:  # every article's page is published
                     warnings.append(
-                        f"{_relative(source, blueprint).as_posix()}: MkDocs builds it at {name}.html, as it builds "
+                        f"{_relative(source, blueprint).as_posix()}: MkDocs builds it at "
+                        f"{graph_pages.published_path(Path(name)).as_posix()}.html, as it builds "
                         f"{_relative(kept[name], blueprint).as_posix()}, and keeps one of them, so its strict build "
                         "fails; rename one"
                     )
