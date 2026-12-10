@@ -222,6 +222,7 @@ def test_every_part_at_every_depth_keeps_room_for_what_it_holds() -> None:
 
 def test_routes_run_only_through_gaps_and_merge_both_directions() -> None:
     _run(r"""
+    const inOrder = (list, edges) => L.dependencyOrder(list.map(c => ({id: c.id})), edges).map(id => list.find(c => c.id === id));
     const axes = new Set();
     for (const parent of [{x: 0, y: 0, w: 900, h: 780, unit: 1, band: 52, depth: 1},
                           {x: 0, y: 0, w: 1400, h: 260, unit: 1, band: 52, depth: 1}]) {
@@ -229,7 +230,9 @@ def test_routes_run_only_through_gaps_and_merge_both_directions() -> None:
       const edges = [];
       for (let k = 1; k < 14; k++) edges.push(['c' + k, 'c' + ((k * 5) % k), k % 3, 1]);
       edges.push(['c2', 'c9', 3, 0], ['c9', 'c2', 1, 0], ['c13', 'c0', 0, 1], ['c4', 'c11', 2, 2]);
-      const kids = L.packPart({part: summary('p', 1000), children, edges}, parent, DESKTOP);
+      // Packed as strips in the links' order, as a part's children were before links laid them out in layers, so both
+      // axes are routed.
+      const kids = L.packPart({part: summary('p', 1000), children: inOrder(children, edges), edges: []}, parent, DESKTOP);
       const content = L.contentOf(parent), routes = L.bundleEdges(kids, edges, content);
       checkRoutes(routes, kids);
       axes.add(Object.values(kids)[0].axis);
@@ -258,12 +261,69 @@ def test_routes_run_only_through_gaps_and_merge_both_directions() -> None:
     const island = sizes(40, 60).map((results, k) => summary('i' + k, results)), links = [];
     for (let a = 0; a < 40; a++) for (let b = 0; b < a; b += 3) links.push(['i' + a, 'i' + b, 1 + (a + b) % 4, 1]);
     const room = {x: 0, y: 0, w: 900, h: 780, unit: 1, band: 52, depth: 1};
-    const packed40 = L.packPart({part: summary('island', 2000), children: island, edges: links}, room, DESKTOP);
+    const packed40 = L.packPart({part: summary('island', 2000), children: inOrder(island, links), edges: []}, room, DESKTOP);
     const dense = L.bundleEdges(packed40, links, L.contentOf(room));
     checkRoutes(dense, packed40);
     const resting = dense.filter(r => r.rest);
     assert(resting.length >= 10 && resting.length <= 18, resting.length);
     assert(Math.min(...resting.map(r => r.weight)) >= Math.max(...dense.filter(r => !r.rest).map(r => r.weight)) - 4);
+    """)
+
+
+def test_a_parts_children_keep_the_heaviest_links_as_a_dag() -> None:
+    """Children are linked so densely that every link drawn would join nearly every pair, so the weights choose."""
+    _run(r"""
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const keys = edges => edges.map(e => e[1] + '>' + e[0]).sort();
+    // f uses five others: it keeps the three it uses most, each at least a quarter of its heaviest (a: 40, b: 12,
+    // c: 10), not d (10, the fourth) nor e (1); and of a, b and c, b falls under a quarter once a weighs 60.
+    assert.deepEqual(keys(L.partDag(ids, [['f', 'a', 30, 10], ['f', 'b', 12, 0], ['f', 'c', 10, 0], ['f', 'd', 9, 1],
+      ['f', 'e', 1, 0]])), ['a>f', 'b>f', 'c>f']);
+    assert.deepEqual(keys(L.partDag(ids, [['f', 'a', 60, 0], ['f', 'b', 14, 0], ['f', 'c', 15, 0]])), ['a>f', 'c>f']);
+    // A pair linked both ways keeps its heavier side, and a link two others imply goes.
+    assert.deepEqual(keys(L.partDag(ids, [['b', 'a', 9, 0], ['a', 'b', 2, 0], ['c', 'b', 5, 0], ['c', 'a', 4, 1]])),
+      ['a>b', 'b>c']);
+    // A cycle loses its lightest link; the result names each link once, as [user, used, statement, proof].
+    const cycle = L.partDag(ids, [['b', 'a', 5, 0], ['c', 'b', 4, 0], ['a', 'c', 0, 2], ['c', 'a', 1, 0], ['b', 'a', 1, 1]]);
+    assert.deepEqual(keys(cycle), ['a>b', 'b>c']);
+    assert.deepEqual(cycle.find(e => e[0] === 'b'), ['b', 'a', 6, 1]);
+    // Links outside the ids, to itself or of no weight are ignored.
+    assert.deepEqual(L.partDag(ids, [['a', 'z', 3, 0], ['a', 'a', 3, 0], ['b', 'a', 0, 0]]), []);
+    """)
+
+
+def test_linked_children_sit_in_layers_below_what_they_use() -> None:
+    _run(r"""
+    for (const stage of [DESKTOP, PHONE]) {
+      const parent = {x: 0, y: 0, w: stage.w, h: stage.h, unit: 1, band: 52, depth: 1};
+      // A hub every child uses, a chain under it, and a cross link: links in both directions, and one too light to keep.
+      const children = sizes(16, 120).map((results, k) => summary('c' + k, results));
+      const edges = [];
+      for (let k = 1; k < 16; k++) edges.push(['c' + k, 'c0', 20 + k, 2]);
+      edges.push(['c2', 'c1', 15, 0], ['c3', 'c2', 12, 1], ['c1', 'c2', 1, 0], ['c9', 'c4', 0, 9], ['c9', 'c5', 1, 0]);
+      const part = {part: summary('p', 1000), children, edges, results: [{id: 'p/own'}],
+        boundary_edges: [['p/own', 'p/c3/x', 4, 0]], outside: [['p/c3/x', 'x', ['p', 'p/c3']]]};
+      const kids = L.packPart(part, parent, stage), content = L.contentOf(parent), dag = L.partDag(Object.keys(kids),
+        edges);
+      assert.equal(Object.keys(kids).length, 17);
+      for (const box of Object.values(kids)) { assert(inside(box, content)); assert.equal(box.axis, 'rows'); }
+      disjoint(kids);
+      // Every box has one size, and each kept link runs down from a row above.
+      assert.equal(new Set(Object.values(kids).map(b => b.w.toFixed(3) + 'x' + b.h.toFixed(3))).size, 1);
+      for (const [user, used] of dag) assert(kids[user].row > kids[used].row, user + ' ' + used);
+      assert.equal(kids.c0.row, 0);
+      // The routes are the kept links, through the gaps; the hub's routes leave it from one port, as one trunk.
+      const routes = kids.$routes;
+      assert.deepEqual(routes.map(r => r.from + '>' + r.to).sort(), dag.map(e => e[1] + '>' + e[0]).sort());
+      assert(!routes.some(r => r.from === 'c5' && r.to === 'c9'));
+      checkRoutes(routes, kids);
+      const hub = routes.filter(r => r.from === 'c0');
+      assert(hub.length >= 10 && new Set(hub.map(r => r.points[0] + ',' + r.points[1])).size === 1);
+      // Children with no link between them stay strips by their size, with no routes.
+      const flat = L.packPart({part: summary('q', 1000), children, edges: []}, parent, stage);
+      assert.equal(flat.$routes.length, 0);
+      assert.equal(new Set(Object.values(flat).map(b => b.w.toFixed(3) + 'x' + b.h.toFixed(3))).size > 1, true);
+    }
     """)
 
 

@@ -259,6 +259,7 @@
     if (!record || !record.box || !record.data) return;
     var boxes = L.packPart(record.data, record.box, stageSize);
     record.kids.forEach(function (id) { part(id).box = boxes[id] || null; });
+    record.routes = boxes.$routes;
     record.ownBox = boxes[record.id + "#results"] || null;
     var widths = record.kids.map(function (id) { return part(id).box ? part(id).box.w : 0; }).sort(function (a, b) { return a - b; });
     record.kidW = widths.length ? widths[widths.length >> 1] : null;
@@ -661,7 +662,7 @@
     if (state.local) { drawLocal(); sweep(); return; }
     deepestAtCenter = part(ROOT);
     var onPath = state.selected && model.results.get(state.selected) ? new Set(chainOf(model.results.get(state.selected).home)) : null;
-    var labelBoxes = {}, closed = {}, communities = [], drawn = new Set(), tiles = [];
+    var labelBoxes = {}, closed = {}, communities = [], layered = [], drawn = new Set(), tiles = [];
     // start: the opened part's opening (above); keeps: whether the opened part keeps the view; inside: whether the part
     // visited lies inside it.
     var start = openedAt && openedAt.id === state.opened ? openedAt : null, keeps = false;
@@ -681,6 +682,7 @@
         if (!open) closed[record.id] = true;
       }
       if (!open) return;
+      if (record.routes && record.routes.length) layered.push(record);
       record.kids.forEach(function (id) { visit(part(id), inside || opened); });
       var ownTile = drawOwnBox(record);
       if (ownTile) tiles.push(ownTile);
@@ -695,6 +697,7 @@
     // Titles keep below the pinned title, in the room the layout module leaves for it.
     var pinnedPart = pinned(), slots = L.placeLabels(labelBoxes, cornerCamera(),
       pinnedPart ? {w: size.w, h: size.h, top: L.constants.TITLE_ROOM, pinned: pinnedPart.id} : size, closed);
+    layered.forEach(drawPartRoutes);
     communities.forEach(function (record) { if (drawCommunity(record)) drawn.add(record.id + "#results"); });
     drawLinks(tiles);
     drawLabels(slots);
@@ -1035,6 +1038,23 @@
         if (involved && !route.both && !implied) keep(cardRouteLayer, "cflow:" + route.from + ">" + route.to, "path", {d: path.getAttribute("d"), class: "pm-route pm-involved pm-flowing"});
       });
     return shown > 0;
+  }
+  // The links an open part's children show at rest, the few the layout keeps of the many between them (partDag), each
+  // from a child to what uses it, thicker for more results. A child the reader picks draws its own arrows (drawLinks),
+  // so while a part is picked or a result selected these stay faint behind.
+  function drawPartRoutes(record) {
+    var most = record.routes.reduce(function (top, route) { return Math.max(top, route.weight); }, 1);
+    var faint = Boolean(state.picked || state.selected);
+    function titleOf(id) { var p = part(id); return plain(p ? p.summary.title : id); }
+    record.routes.forEach(function (route) {
+      if (!route.points || !routeVisible(route.points)) return;
+      var path = keep(cardRouteLayer, "proute:" + route.from + ">" + route.to, "path", {
+        d: routePath(route.points, route.radius),
+        class: "pm-route pm-part-route" + (route.kind === "proof" ? " pm-proof" : "") + (faint ? " pm-dimmed" : ""),
+        "stroke-width": (1 + 2 * Math.sqrt(route.weight / most)).toFixed(2), "marker-end": arrow(false),
+        "marker-start": route.both ? arrow(false) : "none"});
+      setText(path.firstChild || path.appendChild(svg("title")), linkWords(route, titleOf));
+    });
   }
   // A card's text, in pixels: padding, the title's lines 17 apart from a baseline 13 below the padding, and a status
   // line 18 below the last when there is one.
@@ -1937,9 +1957,11 @@
       });
       sideInner.append(legend);
     }
-    // The links the map draws: a picked part's arrows to its neighbours, and the routes between a part's results.
+    // The links the map draws: a picked part's arrows to its neighbours, the routes between a part's parts, and those
+    // between its results.
     var key = el("div", "pm-edge-key");
-    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route", 1.25, "a result, to what uses it"], ["pm-route pm-proof", 1.25, "used only in proofs"],
+    [["pm-key-link", 2.5, "a picked part, to what uses it"], ["pm-route pm-part-route", 2, "a part, to the parts that use it most"],
+      ["pm-route", 1.25, "a result, to what uses it"], ["pm-route pm-proof", 1.25, "used only in proofs"],
       ["pm-route pm-involved pm-implied", 1.25, "implied by other links"]].forEach(function (row) {
       var item = el("span"), sample = svg("svg", {width: 30, height: 10, "aria-hidden": "true"});
       sample.appendChild(svg("path", {d: "M2,5H24", class: row[0], "stroke-width": row[1], "marker-end": arrow(row[0] === "pm-key-link" || row[0].indexOf("pm-involved") >= 0)}));
