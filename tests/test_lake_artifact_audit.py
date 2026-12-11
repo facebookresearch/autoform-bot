@@ -4186,33 +4186,42 @@ def test_both_probes_audit_every_module_they_load_from_the_root_package_s_build(
             assert "kernel trust clean" not in output
 
 
-# Rewrites the module data of an .olean with the toolchain's own Lean: `import` adds an import of
-# Fixture.«.».B to its header, and `rename` lists its first constant as Fixture.other.
-_REWRITE_MODULE = """import Lean
+# Writes two copies of Fixture.A's .olean, rewritten with the toolchain's own Lean: TARGET.import adds an
+# import of Fixture.«.».B to its header, and TARGET.rename lists its first constant as Fixture.other.
+_REWRITE_MODULE = """import Lean.Environment
 
 open Lean
 
 def main : List String → IO Unit
-  | [source, target, change] => do
+  | [source, target] => do
     let (data, _) ← readModuleData ⟨source⟩
-    let data ← match change with
-      | "import" => pure { data with imports := data.imports.push { module := Name.str (Name.str `Fixture ".") "B" } }
-      | "rename" => pure { data with constNames := data.constNames.setIfInBounds 0 `Fixture.other }
-      | _ => throw <| IO.userError s!"unknown change {change}"
-    saveModuleData ⟨target⟩ `Fixture.A data
-  | _ => throw <| IO.userError "usage: lean --run rewrite.lean SOURCE TARGET CHANGE"
+    saveModuleData ⟨target ++ ".import"⟩ `Fixture.A
+      { data with imports := data.imports.push { module := Name.str (Name.str `Fixture ".") "B" } }
+    saveModuleData ⟨target ++ ".rename"⟩ `Fixture.A
+      { data with constNames := data.constNames.setIfInBounds 0 `Fixture.other }
+  | _ => throw <| IO.userError "usage: lean --run rewrite.lean SOURCE TARGET"
 """
 
+_A_OLEAN = Path(".lake/build/lib/lean/Fixture/A.olean")
 
-def _rewrite_module(work: Path, olean: Path, change: str) -> None:
-    """Rewrite the module data in *olean* as *change* says, in *work*."""
 
+@pytest.fixture(scope="module")
+def rewritten_project(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """A build of Fixture.A and Fixture.B, with each rewrite of Fixture.A's .olean beside the project."""
+
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    work = tmp_path_factory.mktemp("rewritten")
+    files = {
+        "Fixture/A.lean": "theorem Fixture.a : True := trivial\n",
+        "Fixture/B.lean": "theorem Fixture.b : True := trivial\n",
+    }
+    project = _build_roots(work / "project", ["Fixture.A", "Fixture.B"], files, "root.tgz")
     _write(work / "lean-toolchain", _TOOLCHAIN)
     _write(work / "rewrite.lean", _REWRITE_MODULE)
-    rewritten = olean.with_name(olean.name + ".rewritten")
     without = {key: value for key, value in os.environ.items() if key not in {"LEAN_PATH", "AUTOFORM_AUDIT_LEAN_PATH"}}
     run = subprocess.run(
-        ["lean", "--run", "rewrite.lean", str(olean), str(rewritten), change],
+        ["lean", "--run", "rewrite.lean", str(project[0] / _A_OLEAN), str(work / "A.olean")],
         cwd=work,
         env=without,
         capture_output=True,
@@ -4220,22 +4229,27 @@ def _rewrite_module(work: Path, olean: Path, change: str) -> None:
         timeout=300,
     )
     assert run.returncode == 0, run.stdout + run.stderr
-    os.replace(rewritten, olean)
+    return project
+
+
+def _both_probes_on(
+    helper: ModuleType, project: tuple[Path, Path], rewrite: str, articles: list[dict[str, object]]
+) -> list[tuple[subprocess.CompletedProcess[str], str]]:
+    """Run both probes with Fixture.A's .olean replaced by its *rewrite*, then put the build back."""
+
+    olean = project[0] / _A_OLEAN
+    built = olean.read_bytes()
+    shutil.copyfile(project[0].parent / f"A.olean.{rewrite}", olean)
+    try:
+        return _both_probes(helper, project, articles)
+    finally:
+        olean.write_bytes(built)
 
 
 def test_both_probes_refuse_a_build_that_loads_a_module_whose_name_is_not_plain(
-    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+    helper: ModuleType, rewritten_project: tuple[Path, Path]
 ) -> None:
-    if not _REAL_LEAN:
-        pytest.skip("needs lake and the fixture's Lean toolchain")
-    work = tmp_path_factory.mktemp("not-plain")
-    files = {
-        "Fixture/A.lean": "theorem Fixture.a : True := trivial\n",
-        "Fixture/B.lean": "theorem Fixture.b : True := trivial\n",
-    }
-    project = _build_roots(work / "project", ["Fixture.A", "Fixture.B"], files, "root.tgz")
-    _rewrite_module(work / "rewrite", project[0] / ".lake/build/lib/lean/Fixture/A.olean", "import")
-    for audited, _ in _both_probes(helper, project, [_article("a", ["Fixture.a"])]):
+    for audited, _ in _both_probes_on(helper, rewritten_project, "import", [_article("a", ["Fixture.a"])]):
         output = audited.stdout + audited.stderr
         assert audited.returncode != 0, output
         assert "which is not a plain module name" in output, output
@@ -4243,15 +4257,9 @@ def test_both_probes_refuse_a_build_that_loads_a_module_whose_name_is_not_plain(
 
 
 def test_both_probes_refuse_a_root_module_whose_constant_names_do_not_match_its_constants(
-    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+    helper: ModuleType, rewritten_project: tuple[Path, Path]
 ) -> None:
-    if not _REAL_LEAN:
-        pytest.skip("needs lake and the fixture's Lean toolchain")
-    work = tmp_path_factory.mktemp("constant-names")
-    files = {"Fixture/A.lean": "theorem Fixture.a : True := trivial\n"}
-    project = _build_roots(work / "project", ["Fixture.A"], files, "root.tgz")
-    _rewrite_module(work / "rewrite", project[0] / ".lake/build/lib/lean/Fixture/A.olean", "rename")
-    for audited, _ in _both_probes(helper, project, [_article("a", ["Fixture.a"])]):
+    for audited, _ in _both_probes_on(helper, rewritten_project, "rename", [_article("a", ["Fixture.a"])]):
         output = audited.stdout + audited.stderr
         assert audited.returncode != 0, output
         assert "the constant names of root module Fixture.A do not match its constants" in output, output
