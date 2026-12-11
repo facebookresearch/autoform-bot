@@ -109,9 +109,8 @@ The audits' errors, each naming what to change:
   is outside the root package and depends on unexpected axiom AX`, and, in the
   open-statement audit, `NAME [ID] is outside the root package and depends on
   sorry`.
-- `NAME depends on X, which no module of the build declares`, or for a `lean:`
-  name outside the root package `NAME [ID] is outside the root package and
-  depends on X, which no module of the build declares`.
+- `NAME depends on X, which no module of the build declares`, or `NAME [ID] is
+  outside the root package and depends on X, ...` for a `lean:` name.
 - `unsafe or partial declaration: NAME`, with a `partial def` under its name.
 - `NAME [ID] is Lean's compiled copy of a recursive definition; name the
   definition itself`, for a `lean:` name that is a `NAME._unsafe_rec` copy.
@@ -120,13 +119,11 @@ The audits' errors, each naming what to change:
 - `environment already contains 'propext'`: the build redeclares a core name.
 - `M declares a theorem N in place of the axiom K declares; rename one of them
   so the audit can run`.
-- `root module M shares its first component R with the toolchain's library;
-  rename the module so the audit can run`, or `root module M shares its first
-  component R with another library on the search path (DIRS); rename the module
-  so the audit can run`, where DIRS lists the library directories that hold R.
-- `the build imports M, which is no plain module name; ...` or `the build loads
-  M from the root package's build, but the audit was not given that module;
-  ...`: rebuild from a clean checkout.
+- `root module M shares its first component R with the toolchain's library; ...`
+  or `... with another library on the search path (DIRS); ...`, DIRS listing the
+  library directories that hold R: rename the module.
+- `the build imports M, which is not a plain module name; ...` or `M loads
+  from the root package's build, ...`: rebuild from a clean checkout.
 - `AUTOFORM_AUDIT_LEAN_PATH is not set; ...` or `LEAN_PATH is set, ...`: run
   the probe as the local reproduction below does.
 

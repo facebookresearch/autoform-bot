@@ -43,10 +43,9 @@ is not the one the build keeps, since a full replay checks only that one. Each
 run prints its own record; main's audit job uploads it.
 
 A declaration is the root package's when the first module, in import order,
-that declares it as a constant is a root module; what a module declares only
-for the compiler does not count. Every module the probe loads has a plain name,
-which names one file below the search-path entry Lean takes for its first
-component, and every one loaded from the root package's build is a root module.
+that declares it as a constant is a root module. Every module the probe loads
+has a plain name, and every one loaded from the root package's build is a root
+module.
 
 For every computable recursive definition, structural, well-founded, or
 ``partial``, Lean adds a partial copy ``NAME._unsafe_rec`` for the compiler to
@@ -1637,9 +1636,8 @@ def autoformOpenAuditNameList (names : Array Name) : MessageData :=
   MessageData.joinSep (names.toList.map MessageData.ofName) ", "
 
 /-- The declarations of the build that belong to the root package: those whose
-first declaring module, in import order, is one of its modules. Each module's own
-list of the constants it declares answers this; Lean's map from a name to its
-module also holds names a module declares only for the compiler. -/
+first declaring module, in import order, is one of its modules, read from each
+module's own list of the constants it declares. -/
 def autoformAuditRootNames (env : Environment) (targetModules : List Name) : Std.HashSet Name := Id.run do
   let moduleNames := env.header.moduleNames
   let mut seen : Std.HashSet Name := {}
@@ -1655,15 +1653,15 @@ def autoformAuditRootNames (env : Environment) (targetModules : List Name) : Std
           roots := roots.insert declName
   return roots
 
-/-- Whether `moduleName` names one file below a search-path entry: each of its
-components is a non-empty string that is neither `.` nor `..` and holds no path
-separator and no control character. -/
+/-- Whether `moduleName` names one file below a search-path entry: it has a
+component, and each is a non-empty string that is neither `.` nor `..` and
+holds no path separator, no colon and no ASCII control character. -/
 def autoformAuditPlainModuleName (moduleName : Name) : Bool :=
-  moduleName.components.all fun part =>
+  !moduleName.isAnonymous && moduleName.components.all fun part =>
     match part with
     | .str .anonymous text =>
       !text.isEmpty && text != "." && text != ".." &&
-        !text.any fun c => c.val < 0x20 || c.val == 0x7f || System.FilePath.pathSeparators.contains c
+        !text.any fun c => c.val < 0x20 || c.val == 0x7f || c == ':' || System.FilePath.pathSeparators.contains c
     | _ => false
 
 /-- Whether Lean loads the modules whose first component is `root` from one of
@@ -1726,22 +1724,21 @@ def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environm
   -- axiom, or is refused below, instead of passing the allowlist by name.
   let env ← importModules (#[({ module := `Init } : Import)] ++ targetModules.toArray.map ({ module := · }))
     {} (loadExts := false)
-  -- A root `.olean` header can import any name. A plain name maps to one file
-  -- below the entry Lean takes for its first component, so every module loaded
-  -- from the root package's build is one the audit was given. The file system
-  -- answers which entry that is, whether or not it tells cases apart.
+  -- Every loaded module must have a plain name, and every module loaded from
+  -- the root package's build, found as Lean's own lookup finds it, must be one
+  -- the audit was given.
   let targets : Std.HashSet Name := targetModules.foldl (·.insert ·) {}
   let mut fromRootBuild : Std.HashMap String Bool := {}
   for moduleName in env.header.moduleNames do
     unless autoformAuditPlainModuleName moduleName do
-      throwError "the build imports {moduleName}, which is no plain module name; rebuild from a clean checkout so the audit can run"
+      throwError "the build imports {moduleName}, which is not a plain module name; rebuild from a clean checkout so the audit can run"
     let root := moduleName.getRoot.toString (escape := false)
     let loaded ← match fromRootBuild.get? root with
       | some known => pure known
       | none => autoformAuditLoadsFromRootBuild (libDir :: projectEntries) rootBuilds root
     fromRootBuild := fromRootBuild.insert root loaded
     if loaded && !targets.contains moduleName then
-      throwError "the build loads {moduleName} from the root package's build, but the audit was not given that module; rebuild from a clean checkout so the audit can run"
+      throwError "{moduleName} loads from the root package's build, but the audit was not given that module; rebuild from a clean checkout so the audit can run"
   -- Lean keeps one of two same-named theorems, for the equation lemmas several
   -- modules generate, and lets a theorem stand in for an axiom of the same
   -- type, for the theorems the module system exports as axioms. A theorem
