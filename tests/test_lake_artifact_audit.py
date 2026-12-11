@@ -4187,7 +4187,7 @@ def test_both_probes_audit_every_module_they_load_from_the_root_package_s_build(
 
 
 # Rewrites the module data of an .olean with the toolchain's own Lean: `import` adds an import of
-# Fixture.«.».B to its header.
+# Fixture.«.».B to its header, and `rename` lists its first constant as Fixture.other.
 _REWRITE_MODULE = """import Lean
 
 open Lean
@@ -4197,6 +4197,7 @@ def main : List String → IO Unit
     let (data, _) ← readModuleData ⟨source⟩
     let data ← match change with
       | "import" => pure { data with imports := data.imports.push { module := Name.str (Name.str `Fixture ".") "B" } }
+      | "rename" => pure { data with constNames := data.constNames.setIfInBounds 0 `Fixture.other }
       | _ => throw <| IO.userError s!"unknown change {change}"
     saveModuleData ⟨target⟩ `Fixture.A data
   | _ => throw <| IO.userError "usage: lean --run rewrite.lean SOURCE TARGET CHANGE"
@@ -4238,6 +4239,22 @@ def test_both_probes_refuse_a_build_that_loads_a_module_whose_name_is_not_plain(
         output = audited.stdout + audited.stderr
         assert audited.returncode != 0, output
         assert "which is not a plain module name" in output, output
+        assert "kernel trust clean" not in output
+
+
+def test_both_probes_refuse_a_root_module_whose_constant_names_do_not_match_its_constants(
+    helper: ModuleType, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    if not _REAL_LEAN:
+        pytest.skip("needs lake and the fixture's Lean toolchain")
+    work = tmp_path_factory.mktemp("constant-names")
+    files = {"Fixture/A.lean": "theorem Fixture.a : True := trivial\n"}
+    project = _build_roots(work / "project", ["Fixture.A"], files, "root.tgz")
+    _rewrite_module(work / "rewrite", project[0] / ".lake/build/lib/lean/Fixture/A.olean", "rename")
+    for audited, _ in _both_probes(helper, project, [_article("a", ["Fixture.a"])]):
+        output = audited.stdout + audited.stderr
+        assert audited.returncode != 0, output
+        assert "the constant names of root module Fixture.A do not match its constants" in output, output
         assert "kernel trust clean" not in output
 
 

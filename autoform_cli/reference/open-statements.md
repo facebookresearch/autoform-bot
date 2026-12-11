@@ -117,13 +117,13 @@ The audits' errors, each naming what to change:
 - `kernel replay of the root package failed: ...`, naming the first
   declaration the kernel rejects.
 - `environment already contains 'propext'`: the build redeclares a core name.
-- `M declares a theorem N in place of the axiom K declares; rename one of them
-  so the audit can run`.
+- `M declares a theorem N in place of the axiom K declares; ...`: rename one.
 - `root module M shares its first component R with the toolchain's library; ...`
   or `... with another library on the search path (DIRS); ...`, DIRS listing the
   library directories that hold R: rename the module.
-- `the build imports M, which is not a plain module name; ...` or `M loads
-  from the root package's build, ...`: rebuild from a clean checkout.
+- `the build imports M, which is not a plain module name; ...`, `M loads from
+  the root package's build, ...` or `the constant names of root module M do not
+  match its constants; ...`: rebuild from a clean checkout.
 - `AUTOFORM_AUDIT_LEAN_PATH is not set; ...` or `LEAN_PATH is set, ...`: run
   the probe as the local reproduction below does.
 

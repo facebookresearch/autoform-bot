@@ -45,7 +45,7 @@ run prints its own record; main's audit job uploads it.
 A declaration is the root package's when the first module, in import order,
 that declares it as a constant is a root module. Every module the probe loads
 has a plain name, and every one loaded from the root package's build is a root
-module.
+module whose constant names match its constants.
 
 For every computable recursive definition, structural, well-founded, or
 ``partial``, Lean adds a partial copy ``NAME._unsafe_rec`` for the compiler to
@@ -1677,8 +1677,8 @@ def autoformAuditLoadsFromRootBuild (searchPath : List System.FilePath)
 /-- The build: the root package's modules and what they import, loaded from the
 search path in `AUTOFORM_AUDIT_LEAN_PATH` once nothing on it can stand in for the
 toolchain's library or for a root module, once every module loaded from the root
-package's build is a root module, and once no theorem of the build stands in for
-an axiom. -/
+package's build is a root module whose constant names match its constants, and
+once no theorem of the build stands in for an axiom. -/
 def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environment := do
   -- `lake env` puts the project's libraries ahead of the toolchain's, so a
   -- root module under `Lean` or `Init` could have replaced this header.
@@ -1724,12 +1724,13 @@ def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environm
   -- axiom, or is refused below, instead of passing the allowlist by name.
   let env ← importModules (#[({ module := `Init } : Import)] ++ targetModules.toArray.map ({ module := · }))
     {} (loadExts := false)
-  -- Every loaded module must have a plain name, and every module loaded from
-  -- the root package's build, found as Lean's own lookup finds it, must be one
-  -- the audit was given.
+  -- Every loaded module must have a plain name, every module loaded from the
+  -- root package's build, found as Lean's own lookup finds it, must be one the
+  -- audit was given, and each root module's list of constant names must name
+  -- its constants.
   let targets : Std.HashSet Name := targetModules.foldl (·.insert ·) {}
   let mut fromRootBuild : Std.HashMap String Bool := {}
-  for moduleName in env.header.moduleNames do
+  for moduleName in env.header.moduleNames, data in env.header.moduleData do
     unless autoformAuditPlainModuleName moduleName do
       throwError "the build imports {moduleName}, which is not a plain module name; rebuild from a clean checkout so the audit can run"
     let root := moduleName.getRoot.toString (escape := false)
@@ -1739,6 +1740,8 @@ def autoformAuditImportBuild (targetModules : List Name) : CommandElabM Environm
     fromRootBuild := fromRootBuild.insert root loaded
     if loaded && !targets.contains moduleName then
       throwError "{moduleName} loads from the root package's build, but the audit was not given that module; rebuild from a clean checkout so the audit can run"
+    if targets.contains moduleName && data.constNames != data.constants.map (·.name) then
+      throwError "the constant names of root module {moduleName} do not match its constants; rebuild from a clean checkout so the audit can run"
   -- Lean keeps one of two same-named theorems, for the equation lemmas several
   -- modules generate, and lets a theorem stand in for an axiom of the same
   -- type, for the theorems the module system exports as axioms. A theorem
