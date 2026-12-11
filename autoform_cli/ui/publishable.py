@@ -242,11 +242,14 @@ def publishable_article(text: str) -> tuple[str, tuple[str, ...], tuple[str, ...
     return visible, tuple(dict.fromkeys(errors)), notation
 
 
-#: What stands for a formula, and for code, in the text :class:`_Layout` reads.
+#: What stands for a formula, and for code, in the text :class:`_Layout` reads;
+#: the author's own are read as spaces.
 _FORMULA, _CODE = "\x00", "\x01"
 #: A line CommonMark lets interrupt a paragraph to start a list, which the
 #: site's converter leaves in the paragraph: a bullet with content, or ``1.``.
-_GLUED_ITEM = re.compile(r" {0,3}(?:[-*+]|1\.)[ \t]+\S")
+_GLUED_ITEM = re.compile(r" {0,3}([-*+]|1\.)[ \t]+(\S.*)")
+#: A ``$$`` as written, not escaped.
+_DOLLARS = r"(?<!\\)\$\$"
 
 
 def layout_warnings(text: str, pieces: Iterable[str]) -> tuple[str, ...]:
@@ -256,84 +259,110 @@ def layout_warnings(text: str, pieces: Iterable[str]) -> tuple[str, ...]:
     the text around it, a list glued to the line above it, and a numbered
     list that does not start at 1, which the site numbers from 1. One warning
     for each, naming the lines of ``text`` where it is found; none stops
-    render."""
+    render. A ``$$`` or a list marker the page prints is counted only where
+    ``text`` writes it, unescaped and outside code."""
 
-    folded: list[tuple[str, re.Pattern[str]]] = []
-    untypeset: list[tuple[str, re.Pattern[str]]] = []
-    glued: list[re.Pattern[str]] = []
-    starts: list[tuple[str, re.Pattern[str]]] = []
+    lines = _Lines(text)
+    folded: list[tuple[str, int | None]] = []
+    glued: list[int] = []
+    starts: list[tuple[str, int | None]] = []
     for markdown in pieces:
         reading = _Layout()
         reading.feed(_rendered_article(markdown)[0])
         reading.close()
         printed = reading.text
-        displays: list[tuple[int, str, re.Pattern[str], bool]] = []
         # A $ on either side of a formula: an inline one inside a display's $$.
+        marks: list[tuple[int, str | None, re.Pattern[str]]] = []
         for match in re.finditer(re.escape(f"${_FORMULA}$"), reading.text):
             tex = reading.formulas[reading.text.count(_FORMULA, 0, match.start() + 2) - 1]
             tex = tex.strip().removeprefix("\\(").removesuffix("\\)").strip()
-            pattern = re.compile(r"\$\$\s*" + re.escape(tex.splitlines()[0][:30] if tex else ""))
-            displays.append((match.start(), f"$${tex}$$", pattern, False))
+            written = re.escape(tex.splitlines()[0][:30] if tex else "")
+            marks.append((match.start(), f"$${tex}$$", re.compile(rf"{_DOLLARS}{written}[\s\S]*?\$\$")))
             printed = printed[: match.start()] + "   " + printed[match.end() :]
-        # $$ in what the page prints: a display it never typeset.
-        marks = [match.start() for match in re.finditer(re.escape("$$"), printed)]
-        for opening, closing in zip(marks[::2], [*marks[1::2], len(printed)]):
-            between = printed[opening + 2 : closing]
-            shown = " ".join(between.replace(_FORMULA, " ").replace(_CODE, " ").split())
-            displays.append((opening, f"$$ {shown} $$", _written(between), True))
-        for _at, quote, pattern, never in sorted(displays, key=lambda display: display[0]):
-            (untypeset if never else folded).append((quote, pattern))
-        for paragraph in reading.paragraphs:
-            lines = paragraph.splitlines()[1:]
-            glued.extend(
-                re.compile(r"^[ \t>]*" + _written(line.lstrip()).pattern) for line in lines if _GLUED_ITEM.match(line)
-            )
+        # A $$ left in what the page prints: a display it never typeset.
+        dollars = [match.start() for match in re.finditer(re.escape("$$"), printed)]
+        for at, after in zip(dollars, [*dollars[1:], len(printed)]):
+            marks.append((at, None, re.compile(rf"{_DOLLARS}[\s>]*" + _written(printed[at + 2 : after]).pattern)))
+        found: list[tuple[int, str | None, int | None]] = []
+        for at, quote, pattern in sorted(marks, key=lambda mark: mark[0]):
+            line = lines.find("displays", pattern)
+            if quote is not None or line is not None:
+                found.append((at, quote, line))
+        # The $$ written in the text, paired in order.
+        written_marks = [(at, line) for at, quote, line in found if quote is None]
+        pairs = list(zip(written_marks[::2], [*(at for at, _line in written_marks[1::2]), len(printed)]))
+        for (opening, line), closing in pairs:
+            shown = " ".join(printed[opening + 2 : closing].replace(_FORMULA, " ").replace(_CODE, " ").split())
+            found.append((opening, f"$$ {shown} $$", line))
+        folded.extend((quote, line) for _at, quote, line in sorted(found, key=lambda each: each[0]) if quote)
+        for at, paragraph in reading.paragraphs:
+            for index, line_text in enumerate(paragraph.splitlines(keepends=True)):
+                item = _GLUED_ITEM.match(line_text) if index else None
+                # A line of an untypeset display is TeX, not a list.
+                if item and not any(opening < at < closing for (opening, _line), closing in pairs):
+                    marker, rest = item.groups()
+                    pattern = re.compile(rf"^[ \t>]*{re.escape(marker)}[ \t]+" + _written(rest).pattern, re.M)
+                    if (line := lines.find("glued", pattern)) is not None:
+                        glued.append(line)
+                at += len(line_text)
         for start, item in reading.starts:
-            pattern = re.compile(rf"(?<![^\s>]){re.escape(start)}\.[ \t]+" + _written(item).pattern)
-            starts.append((str(int(start)), pattern))
-    # A $$ the page prints only because it is escaped, as \$\$, or in code is no display.
-    if any(re.search(r"(?<!\\)\$\$", INLINE_CODE.sub("", line)) for line in content_lines(text)):
-        folded.extend(untypeset)
+            pattern = re.compile(rf"^[ \t>]*{re.escape(start)}\.[ \t]+" + _written(item).pattern, re.M)
+            starts.append((start.lstrip("0") or "0", lines.find("starts", pattern)))
     warnings: list[str] = []
     if folded:
-        named = list(dict.fromkeys(quote for quote, _pattern in folded))
+        named = list(dict.fromkeys(quote for quote, _line in folded))
         quoted = ", ".join(quote if len(quote) <= 40 else quote[:37] + "..." for quote in named[:3])
         warnings.append(
-            _lines_in_order(text, [pattern for _quote, pattern in folded])
+            _named_lines(line for _quote, line in folded)
             + f"display formulas print as text: {quoted}{f' and {len(named) - 3} more' if len(named) > 3 else ''}; "
             + "the site typesets $$...$$ only as a block of its own, so give each a blank line above and below, "
-            + "with nothing else on its $$ lines, indented as its list item's text when in one"
+            + "with $$ at the start of its line and nothing after the closing $$; in a list item, indent it four "
+            + "spaces past the item's marker"
         )
     if glued:
         warnings.append(
-            _lines_in_order(text, glued)
+            _named_lines(glued)
             + "a list directly under a line of text prints as that paragraph's text, markers included; "
             + "put a blank line above the list"
         )
     if starts:
-        numbers = ", ".join(dict.fromkeys(number for number, _pattern in starts))
+        numbers = ", ".join(dict.fromkeys(number for number, _line in starts))
         warnings.append(
-            _lines_in_order(text, [pattern for _number, pattern in starts])
+            _named_lines(line for _number, line in starts)
             + f"numbered lists that start at {numbers} are numbered from 1 on the site; number each from 1"
         )
     return tuple(warnings)
 
 
-def _lines_in_order(text: str, patterns: list[re.Pattern[str]]) -> str:
-    """A ``line N: `` or ``lines N, M: `` prefix naming, for each of
-    ``patterns`` in turn, the first line of ``text`` outside code and
-    comments that it matches, at or after the line the one before matched;
-    empty when none matches."""
+class _Lines:
+    """The lines of a text outside its frontmatter, code and comments, which
+    each kind of finding searches in order: each search starts past what the
+    kind's last one found."""
 
-    lines = content_lines(text)
-    numbers: list[int] = []
-    at = 0
-    for pattern in patterns:
-        found = next((index for index in range(at, len(lines)) if pattern.search(lines[index])), None)
-        if found is not None:
-            numbers.append(found + 1)
-            at = found
-    shown = [str(number) for number in sorted(set(numbers))]
+    def __init__(self, text: str) -> None:
+        lines = content_lines(text)
+        body = frontmatter_end(lines)
+        self.text = "\n".join(
+            "" if index < body else INLINE_CODE.sub(lambda code: " " * len(code[0]), line)
+            for index, line in enumerate(lines)
+        )
+        self._at: dict[str, int] = {}
+
+    def find(self, kind: str, pattern: re.Pattern[str]) -> int | None:
+        """The number of the line where ``pattern`` next matches for ``kind``."""
+
+        match = pattern.search(self.text, self._at.get(kind, 0))
+        if match is None:
+            return None
+        self._at[kind] = match.end()
+        return self.text.count("\n", 0, match.start()) + 1
+
+
+def _named_lines(numbers: Iterable[int | None]) -> str:
+    """A ``line N: `` or ``lines N, M: `` prefix for ``numbers``, or empty
+    when none is known."""
+
+    shown = [str(number) for number in sorted({number for number in numbers if number is not None})]
     return f"{'line' if len(shown) == 1 else 'lines'} {', '.join(shown)}: " if shown else ""
 
 
@@ -356,39 +385,41 @@ _MARKUP = r"(?:\]\([^)\n]*\)|[\\*_`~\[\]])*"
 
 class _Layout(HTMLParser):
     """What the site's converter prints of a text, with :data:`_FORMULA` for
-    each formula MathJax reads and :data:`_CODE` for each piece of code: the
-    whole text, each paragraph's, and each numbered list that does not start
-    at 1, with the text of its first item."""
+    each formula MathJax reads and :data:`_CODE` for each piece of code or
+    diagram: the whole text, each paragraph's with where it starts, and each
+    numbered list that does not start at 1, with the text of its first item."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.text = ""
         #: The TeX of each formula, in order.
         self.formulas: list[str] = []
-        self.paragraphs: list[str] = []
+        self.paragraphs: list[tuple[int, str]] = []
         self.starts: list[tuple[str, str]] = []
         self._formula: list[str] = []
         self._code: list[str] = []
-        self._paragraph: str | None = None
+        self._paragraph: tuple[int, str] | None = None
         #: The numbered list whose first item is being read: its start, and the item's text so far.
         self._list: list[str] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        classes = (dict(attrs).get("class") or "").split()
         if self._formula:
             self._formula.append(tag)
-        elif FORMULA_CLASS in (dict(attrs).get("class") or "").split():
+        elif FORMULA_CLASS in classes:
             self._formula.append(tag)
             self.formulas.append("")
             self._add(_FORMULA)
-        elif self._code or tag in {"code", "pre"}:
+        elif self._code or tag in {"code", "pre"} or "mermaid" in classes:
             if not self._code:
                 self._add(_CODE)
             self._code.append(tag)
         elif tag == "p":
-            self._paragraph = ""
+            self._paragraph = (len(self.text), "")
         elif tag == "ol" and self._list is None:
+            # Compared as text: Python converts no number of more than 4300 digits.
             start = dict(attrs).get("start") or "1"
-            if start.isdigit() and int(start) != 1:
+            if start.isdigit() and (start.lstrip("0") or "0") != "1":
                 self._list = [start, ""]
 
     def handle_endtag(self, tag: str) -> None:
@@ -407,12 +438,12 @@ class _Layout(HTMLParser):
         if self._formula:
             self.formulas[-1] += data
         elif not self._code:
-            self._add(data)
+            self._add(data.replace(_FORMULA, " ").replace(_CODE, " "))
 
     def _add(self, data: str) -> None:
         self.text += data
         if self._paragraph is not None:
-            self._paragraph += data
+            self._paragraph = (self._paragraph[0], self._paragraph[1] + data)
         if self._list is not None:
             self._list[1] += data
 

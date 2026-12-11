@@ -58,8 +58,8 @@ dependency link: the graph loses those edges, one opened in the statement puts
 the rest of the article in the theorem box; `check` warns about one outside
 code, and the audit about a formalizable article's hidden `## Depends on`.
 
-Unlike Obsidian, the site typesets `$$` only as a block of its own and numbers a
-list from 1, starting it only after a blank line; `check` and `render` warn.
+Unlike Obsidian, the site typesets `$$` only as a block of its own, starts no
+list under a line of text, and numbers each from 1; `check` and `render` warn.
 
 `## Depends on` lists what the article needs to be *stated*,
 `## Proof depends on` what only its *proof* needs, and `## Informally uses` what

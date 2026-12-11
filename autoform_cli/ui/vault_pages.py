@@ -293,8 +293,10 @@ def _publication(
         found = tuple(dict.fromkeys(found))
         label = node_sources.get(_resolve(source)) or _relative(source, blueprint).as_posix()
         warnings.extend(f"{label}: {issue}" for issue in (*found, *notation))
-        if not found:
-            # What the site prints: a chapter's stretches, a leaf's boxes, any other page whole.
+        landing = source.parent == blueprint and source.name == "README.md"
+        if not found and not landing:
+            # What the site prints: a chapter's stretches, a leaf's boxes, any
+            # other page whole. The landing page prints only the README's title and lead.
             if group is not None:
                 printed = stretches
             else:
@@ -314,7 +316,7 @@ def _publication(
             "only the link's text"
             for target in dict.fromkeys(dropped)
         )
-        if found and source.parent == blueprint and source.name == "README.md":
+        if found and landing:
             # The landing page takes only the title and the lead, and escapes both.
             warnings.append(f"{label}: the landing page shows only its title and lead, as text")
         elif found:
